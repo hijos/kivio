@@ -686,8 +686,14 @@ where
     };
 
     let cancel_token = cancel_handle.token.clone();
-    let resolve =
-        |level| resolve_thinking(level, settings.chat.thinking_enabled, Some(&provider), &model);
+    let resolve = |level| {
+        resolve_thinking(
+            level,
+            settings.chat.thinking_enabled,
+            Some(&provider),
+            &model,
+        )
+    };
     // A remembered effort can have become unavailable after a model or provider update.
     let (thinking_enabled, thinking_level) =
         resolve(requested_thinking_level).or_else(|_| resolve(None))?;
