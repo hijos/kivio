@@ -284,7 +284,9 @@ pub fn on_network_proxy_changed(app: &AppHandle) {
 mod tests {
     use serde_json::json;
 
-    use crate::chat::commands::send::{im_turn_outcome, ImSendOutcome as ChatImSendOutcome};
+    use crate::chat::commands::send::{
+        im_turn_outcome, im_turn_outcome_with_outputs, ImSendOutcome as ChatImSendOutcome,
+    };
 
     fn im_reply(
         text: &str,
@@ -324,6 +326,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["art_report", "art_final"]
         );
+    }
+
+    #[test]
+    fn completed_turn_delivers_linked_files_from_its_own_output_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("im-output-question");
+        std::fs::create_dir(&output).unwrap();
+        let image = output.join("chart.png");
+        let report = output.join("report final.pdf");
+        let draft = output.join("draft.txt");
+        let previous = root.path().join("private.pdf");
+        std::fs::write(&image, include_bytes!("../../icons/32x32.png")).unwrap();
+        std::fs::write(&report, b"%PDF-1.4").unwrap();
+        std::fs::write(&draft, b"unlinked").unwrap();
+        std::fs::write(&previous, b"private").unwrap();
+        let url = |path: &std::path::Path| url::Url::from_file_path(path).unwrap();
+        let reply = json!({"conversation":{"messages":[
+            {"id":"question","role":"user"},
+            {"id":"answer","role":"assistant","content":format!(
+                "完成。\n![图片]({})\n[报告]({})\n[历史文件]({})",
+                url(&image), url(&report).path(), url(&previous)
+            )}
+        ]}});
+        let base = im_turn_outcome(&reply, "question", |_| None).unwrap();
+        assert!(matches!(base, ChatImSendOutcome::Sent { artifacts, .. } if artifacts.is_empty()));
+        let ChatImSendOutcome::Sent {
+            reply_text,
+            artifacts,
+        } = im_turn_outcome_with_outputs(&reply, "question", Some(&output), |_| {
+            panic!("unexpected history lookup")
+        })
+        .unwrap()
+        else {
+            panic!("expected a completed reply")
+        };
+        assert_eq!(
+            artifacts
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["chart.png", "report final.pdf"],
+        );
+        assert_eq!(artifacts[0].mime_type, "image/png");
+        assert_eq!(artifacts[1].mime_type, "application/pdf");
+        assert!(!reply_text.contains("file:"));
+        assert!(!reply_text.contains("chart.png"));
+        assert!(!reply_text.contains("report final.pdf"));
     }
 
     #[test]
