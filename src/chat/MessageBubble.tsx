@@ -26,6 +26,7 @@ import {
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
+import { parseChatQuoteSource, requestChatQuoteSource } from './chatQuote'
 import { api } from '../api/tauri'
 import {
   botDirectMessageRef,
@@ -1989,6 +1990,11 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
       <div id={bodyId} className={`chat-user-message-text whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-relaxed${collapsible && !expanded ? ' is-collapsed' : ''}`}>
         {displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
           const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
+          const source = link && parseChatQuoteSource(link[2])
+          if (link && source !== undefined) return <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)} onClick={event => {
+            event.preventDefault()
+            if (!source || !requestChatQuoteSource(conversationId, source)) notifyError(t.chatQuoteSourceUnavailable)
+          }}>{link[1]}</a>
           return link
             ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
             : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, conversations, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
@@ -1996,7 +2002,7 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
       </div>
       {collapsible && (
         <div className="mt-1.5 flex justify-end">
-          <Button size="sm" variant="ghost" aria-expanded={expanded} aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
+          <Button size="sm" variant="ghost" data-chat-quote-expand aria-expanded={expanded} aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
             {expanded ? t.chatShowLess : t.chatMessageExpand}
           </Button>
         </div>

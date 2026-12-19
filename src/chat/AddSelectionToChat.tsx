@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { MessageCircleQuestion, TextQuote } from 'lucide-react'
 import { insertIntoComposer } from './composerInsert'
+import { captureChatQuoteSource, isChatQuoteHighlightSelection } from './chatQuote'
 import { canRequestDockSideAsk, requestDockSideAsk } from './dock/dockPreview'
 import { isMac } from './platform'
 import { i18n, type Lang } from '../components/i18n'
@@ -14,6 +15,8 @@ const SELECTION_GAP = 8
 type SelectionAnchor = {
   text: string
   sourceMessageId?: string
+  message: Element
+  range: Range
   anchorX: number
   top: number
   bottom: number
@@ -33,7 +36,9 @@ function resolveSelectionRect(range: Range): DOMRect | null {
  * 划词浮动胶囊：在消息区选中文字后，于选区下方浮出「引用 / 旁路提问」双按钮胶囊，
  * 并支持 Cmd/Ctrl+L 引用、Cmd/Ctrl+E 旁路提问。仅对落在消息气泡（[data-message-id]）内的选区生效。
  */
-export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLElement | null; lang: Lang }) {
+export function AddSelectionToChat({ containerEl, conversationId, lang }: {
+  containerEl: HTMLElement | null; conversationId?: string | null; lang: Lang
+}) {
   const [state, setState] = useState<SelectionAnchor | null>(null)
   const stateRef = useRef(state)
   stateRef.current = state
@@ -49,9 +54,8 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
   const handleQuote = useCallback(() => {
     const current = stateRef.current
     if (!current?.text) return
-    insertIntoComposer(current.text)
-    clearSelectionAndHide()
-  }, [clearSelectionAndHide])
+    if (insertIntoComposer(current.text, captureChatQuoteSource(current.message, current.range), conversationId)) clearSelectionAndHide()
+  }, [clearSelectionAndHide, conversationId])
 
   const handleSideAsk = useCallback(() => {
     const current = stateRef.current
@@ -72,7 +76,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
     const resolveFromSelection = () => {
       const sel = window.getSelection()
       const text = sel?.toString().trim() ?? ''
-      if (!text || !sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      if (!text || !sel || sel.rangeCount === 0 || sel.isCollapsed || isChatQuoteHighlightSelection(sel.getRangeAt(0))) {
         setState(null)
         return
       }
@@ -87,7 +91,8 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         setState(null)
         return
       }
-      const rect = resolveSelectionRect(sel.getRangeAt(0))
+      const range = sel.getRangeAt(0)
+      const rect = resolveSelectionRect(range)
       if (!rect) {
         setState(null)
         return
@@ -96,6 +101,8 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
       setState({
         text,
         sourceMessageId,
+        message: inMessage,
+        range,
         anchorX: rect.right,
         top: rect.top,
         bottom: rect.bottom,

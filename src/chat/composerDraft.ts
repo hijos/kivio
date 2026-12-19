@@ -1,4 +1,5 @@
 import { environmentView } from '../api/environmentView'
+import type { ChatQuote } from './chatQuote'
 import type { PendingAttachment } from './types'
 
 export type ComposerAttachment = PendingAttachment & { offset?: number }
@@ -11,7 +12,7 @@ export type BotDirectReplyQuote = { messageId: string; label: string }
  */
 export interface ComposerDraft {
   input: string
-  quotes: string[]
+  quotes: ChatQuote[]
   attachments: ComposerAttachment[]
   attachmentError?: string
   botDirectReply?: BotDirectReplyQuote
