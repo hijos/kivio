@@ -1281,12 +1281,16 @@ export function ImChannelModal({
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <div className="font-medium text-[var(--text)]">
-                    {zh ? '主动推送定时任务与待拍板事项' : 'Proactive Push (Schedules & NeedsYou)'}
+                    {zh ? '主动推送' : 'Proactive Push'}
                   </div>
                   <p className="m-0 mt-0.5 text-[11px] text-[var(--text-muted)]">
-                    {zh
-                      ? '当 Bot 的定时任务完成或有事项需要你拍板时，主动推送到此 IM。'
-                      : 'Pushes completed schedules and NeedsYou items to this IM channel.'}
+                    {platform === 'qq'
+                      ? (zh
+                        ? '推送 Bot 协作唤醒后发给你的消息、定时任务结果和待拍板事项。'
+                        : 'Pushes user-facing messages from Bot collaboration, scheduled results and NeedsYou items.')
+                      : (zh
+                        ? '推送定时任务结果和待拍板事项。'
+                        : 'Pushes scheduled results and NeedsYou items.')}
                   </p>
                 </div>
                 <Toggle

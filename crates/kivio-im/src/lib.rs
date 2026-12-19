@@ -1075,7 +1075,17 @@ impl ImGateway {
         title: &str,
         body: &str,
     ) {
-        router::notify_proactive_for_bot(self, host, bot_id, title, body);
+        router::push_bot_text(
+            self,
+            host,
+            bot_id,
+            format!("📌 **{title}**\n\n{}", body.trim()),
+            false,
+        );
+    }
+
+    pub fn push_qq_bot_text(&self, host: &Arc<dyn ImBotHost>, bot_id: &str, message: String) {
+        router::push_bot_text(self, host, bot_id, message, true);
     }
 
     pub fn shutdown_all(&self) {

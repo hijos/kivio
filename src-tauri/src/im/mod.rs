@@ -274,6 +274,12 @@ pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body
     }
 }
 
+pub(crate) fn push_qq_bot_text(app: &AppHandle, bot_id: &str, message: String) {
+    if let Some(gw) = app.try_state::<ImGateway>() {
+        gw.push_qq_bot_text(&host_arc(app), bot_id, message);
+    }
+}
+
 pub fn on_network_proxy_changed(app: &AppHandle) {
     if let Some(gw) = app.try_state::<ImGateway>() {
         gw.reconcile_network_channels(&host_arc(app));

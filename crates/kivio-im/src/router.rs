@@ -1,5 +1,5 @@
 //! Inbound message routing, streaming delta forwarding, interactive tool approval bridging,
-//! and proactive Bot notifications (scheduled tasks & NeedsYou items).
+//! and proactive Bot notifications.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -2363,6 +2363,7 @@ fn format_im_status(
 fn proactive_target(
     store: &super::store::ImStore,
     ch: &ImChannelConfig,
+    qq_wake_reply: bool,
 ) -> Option<ImOutboundTarget> {
     let explicit_chat = ch
         .proactive_chat_id
@@ -2373,6 +2374,15 @@ fn proactive_target(
     if explicit_chat.is_none() {
         let sender = &binding.as_ref()?.last_sender_id;
         if !is_sender_allowed(ch, sender) || is_sender_blocked(&ch.platform_options, sender) {
+            return None;
+        }
+        // A local Bot wake contains user-facing content from outside QQ.
+        // An open inbox or wildcard alone does not identify its recipient.
+        if qq_wake_reply
+            && !ch.allowed_senders.iter().any(|allowed| {
+                allowed.trim() != "*" && allowed.trim().eq_ignore_ascii_case(sender.trim())
+            })
+        {
             return None;
         }
     }
@@ -2404,13 +2414,12 @@ fn proactive_target(
     })
 }
 
-/// Proactive push for Bot scheduled tasks & NeedsYou items.
-pub(crate) fn notify_proactive_for_bot(
+pub(crate) fn push_bot_text(
     gateway: &ImGateway,
     host: &Arc<dyn ImBotHost>,
     bot_id: &str,
-    title: &str,
-    body: &str,
+    message: String,
+    qq_wake_reply: bool,
 ) {
     let Ok(channels) = gateway.store.channels_for_bot(bot_id) else {
         return;
@@ -2418,7 +2427,10 @@ pub(crate) fn notify_proactive_for_bot(
     let channel_ids: Vec<_> = channels
         .into_iter()
         .filter(|channel| {
-            channel.enabled && channel.proactive_push && channel.platform.supports_proactive_push()
+            channel.enabled
+                && channel.proactive_push
+                && channel.platform.supports_proactive_push()
+                && (!qq_wake_reply || channel.platform == ImPlatform::Qq)
         })
         .map(|channel| channel.id)
         .collect();
@@ -2426,7 +2438,6 @@ pub(crate) fn notify_proactive_for_bot(
         return;
     }
 
-    let message = format!("📌 **{title}**\n\n{}", body.trim());
     let gateway = gateway.clone();
     let bot_id = bot_id.to_owned();
     host.runtime_handle().spawn(async move {
@@ -2441,16 +2452,19 @@ pub(crate) fn notify_proactive_for_bot(
                         .get_channel(&channel_id)
                         .ok()
                         .flatten()
-                        .filter(|ch| ch.bot_id == bot_id && ch.proactive_push)?;
-                    proactive_target(&gateway.store, &ch)
+                        .filter(|ch| ch.bot_id == bot_id && ch.enabled && ch.proactive_push)?;
+                    proactive_target(&gateway.store, &ch, qq_wake_reply)
                 })
             else {
                 continue;
             };
-            let _ = running
+            if let Some(Err(_)) = running
                 .cancel
                 .run_until_cancelled(running.outbound.send_text(&target, &message))
-                .await;
+                .await
+            {
+                eprintln!("[im] proactive delivery failed for {channel_id}");
+            }
         }
     });
 }
@@ -2523,21 +2537,74 @@ mod tests {
                 .unwrap()
         };
         bind("group", true, 20);
-        assert!(proactive_target(&store, &channel).is_none());
+        assert!(proactive_target(&store, &channel, true).is_none());
         bind("direct", false, 10);
         assert_eq!(
-            proactive_target(&store, &channel).unwrap().chat_id,
+            proactive_target(&store, &channel, true).unwrap().chat_id,
             "direct"
         );
         channel.platform_options.blocked_senders = vec!["owner".into()];
-        assert!(proactive_target(&store, &channel).is_none());
+        assert!(proactive_target(&store, &channel, true).is_none());
         channel.platform_options.blocked_senders.clear();
         channel.allowed_senders.clear();
-        assert!(proactive_target(&store, &channel).is_none());
+        assert!(proactive_target(&store, &channel, true).is_none());
+        channel.require_pairing = false;
+        assert!(proactive_target(&store, &channel, true).is_none());
+        channel.allowed_senders.push("*".into());
+        assert!(proactive_target(&store, &channel, true).is_none());
         channel.proactive_chat_id = Some("group".into());
-        let target = proactive_target(&store, &channel).unwrap();
+        let target = proactive_target(&store, &channel, true).unwrap();
         assert!(target.is_group);
         assert_eq!(target.chat_id, "group");
+    }
+
+    #[tokio::test]
+    async fn qq_bot_push_reaches_its_paired_direct_chat_without_an_inbound_message_id() {
+        use reqwest::StatusCode;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let gateway = ImGateway::load(root.path().to_owned()).unwrap();
+        let host: Arc<dyn ImBotHost> =
+            Arc::new(crate::host::test_support::MockImBotHost::default());
+        let mut channel = qq_channel();
+        channel.allowed_senders = vec!["owner".into()];
+        gateway.store.insert_channel(&channel).unwrap();
+        gateway
+            .store
+            .upsert_thread_binding(&ImThreadBinding {
+                channel_id: channel.id.clone(),
+                external_thread_key: "owner-chat".into(),
+                conversation_id: "home".into(),
+                last_chat_id: "owner-chat".into(),
+                last_sender_id: "owner".into(),
+                last_reply_token: Some("expired-inbound".into()),
+                is_group: false,
+                updated_at: 1,
+            })
+            .unwrap();
+        let (outbound, mut requests) = super::super::adapters::qq::tests::mock_qq(vec![(
+            StatusCode::OK,
+            json!({"id":"sent"}),
+        )])
+        .await;
+        gateway.runtime_lock().running.insert(
+            channel.id,
+            crate::RunningChannel {
+                generation: 1,
+                cancel: CancellationToken::new(),
+                outbound: Arc::new(outbound),
+            },
+        );
+
+        gateway.push_qq_bot_text(&host, &channel.bot_id, "hello".into());
+        let (route, message) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(route, "/v2/users/owner-chat/messages");
+        assert_eq!(message["markdown"]["content"], "hello");
+        assert!(message.get("msg_id").is_none());
     }
 
     #[test]
