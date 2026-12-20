@@ -351,6 +351,7 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     local_admin_ipc("import_settings", false),
     local_admin_ipc("export_chat_backup", false),
     local_admin_ipc("restore_chat_backup", false),
+    local_admin_ipc("merge_chat_backup", false),
     local_admin_ipc("media_station_export", false),
     local_admin_ipc("chat_export_conversation_markdown", false),
     local_admin_ipc("chat_export_set_backup", false),

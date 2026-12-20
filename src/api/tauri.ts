@@ -2046,6 +2046,7 @@ export const api = {
   exportSettings: (path: string, share?: boolean) => invoke<void>('export_settings', { path, share }),
   exportChatBackup: (path: string) => invoke<void>('export_chat_backup', { path }),
   restoreChatBackup: (path: string, downloadId?: string) => invoke<void>('restore_chat_backup', { path, downloadId }),
+  mergeChatBackup: (path: string, downloadId?: string) => invoke<number>('merge_chat_backup', { path, downloadId }),
   importSettings: async (path: string, expectedVersion: SettingsVersion, trusted?: boolean) =>
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
