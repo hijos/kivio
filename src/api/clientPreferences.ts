@@ -5,16 +5,18 @@ import { environmentView } from './environmentView'
 // In particular, providers, credentials, model defaults and CLI configuration never do.
 type Presentation = Pick<Settings, 'theme' | 'themeColor' | 'customThemes' | 'translucentSidebar'
   | 'uiFontScale' | 'uiFontFamily' | 'uiFontMono' | 'settingsLanguage' | 'onboardingStatus'
-  | 'autoCheckUpdate' | 'seenReleaseHighlights'> & { chat?: Pick<Settings['chat'], 'userDisplayName' | 'userAvatar'> }
+  | 'autoCheckUpdate' | 'seenReleaseHighlights' | 'sidebarExtensionShortcuts'> & { chat?: Pick<Settings['chat'], 'userDisplayName' | 'userAvatar'> }
 
 export function clientPreferences(settings: Presentation) {
   const {
     theme, themeColor, customThemes, translucentSidebar, uiFontScale, uiFontFamily,
     uiFontMono, settingsLanguage, onboardingStatus, autoCheckUpdate, seenReleaseHighlights,
+    sidebarExtensionShortcuts,
   } = settings
   return {
     theme, themeColor, customThemes, translucentSidebar, uiFontScale, uiFontFamily,
     uiFontMono, settingsLanguage, onboardingStatus, autoCheckUpdate, seenReleaseHighlights,
+    sidebarExtensionShortcuts,
     chat: { userDisplayName: settings.chat?.userDisplayName, userAvatar: settings.chat?.userAvatar },
   }
 }

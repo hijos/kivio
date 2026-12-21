@@ -68,8 +68,8 @@ describe('useSettingsExit', () => {
     expect(action).toHaveBeenCalledOnce()
   })
 
-  it('refreshes when returning from assistants/knowledge/settings, but not notes', () => {
-    const { result, onReturnedToConversation } = setup('assistants')
+  it('refreshes when returning from knowledge/settings, but not notes', () => {
+    const { result, onReturnedToConversation } = setup('knowledge')
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledTimes(1)
 

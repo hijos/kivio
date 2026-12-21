@@ -16,6 +16,7 @@ export { isChatSettingsPath } from './routeCodec'
  * （会破坏 React Fast Refresh，见 settings/memoryLayers.ts 的同类处理）。
  */
 
+/** @deprecated 助手页已迁入设置 → 助手；保留判定用于旧 `#chat/assistants` 重定向。 */
 export function isChatAssistantCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'assistants'
 }
@@ -131,7 +132,6 @@ export type ChatExtensionsNavItem = 'assistants' | 'skill' | 'mcp' | 'knowledge'
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
   if (chatView === 'media') return 'media'
-  if (chatView === 'assistants') return 'assistants'
   if (chatView === 'knowledge') return 'knowledge'
   if (chatView === 'notes') return 'notes'
   if (chatView === 'automations' || chatView === 'schedules') return 'tasks'

@@ -19,6 +19,7 @@ export function getChatSettingsRoute(hash: string): ChatSettingsRoute | null {
   const path = pathFromHash(hash)
   switch (chatRouteKind(path)) {
     case 'sessions': return { tab: 'sessions' }
+    case 'assistants': return { tab: 'assistants' }
     case 'skill': return { tab: 'plugins', section: 'skill' }
     case 'mcp': return { tab: 'plugins', section: 'mcp' }
     case 'plugins': return { tab: 'plugins', pluginId: decodeChatRouteId('chat/plugins/', path) }

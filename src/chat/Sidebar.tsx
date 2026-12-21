@@ -8,7 +8,7 @@ import { save } from '../api/environmentDialog'
 import { api } from '../api/tauri'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
-import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
+import { ComposeIcon, ExtensionsIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
 import { watchPendingDelegationParents } from './subagents/delegation'
 import { useTauriEvent } from './hooks/useTauriEvent'
@@ -23,7 +23,12 @@ import { CliImportDialog } from './CliImportDialog'
 import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
-import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
+import { getSettingsCached, peekSettingsSnapshot, subscribeSettings } from '../api/settingsCache'
+import {
+  getSidebarExtensionShortcutMeta,
+  resolveSidebarExtensionShortcuts,
+  type SidebarExtensionShortcutId,
+} from '../settings/public/sidebarExtensions'
 import { IconButton } from '../components/Button'
 import { Select } from '../settings/public/controls'
 import { getSharedAppUpdateStore } from '../settings/public/updates'
@@ -46,7 +51,7 @@ import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
 import { useRemoteWebSession } from '../components/remoteWebSession'
 import { UserAvatar } from './UserAvatar'
-import { i18n, useT, type I18n, type Lang } from '../components/i18n'
+import { i18n, useT, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
 import { setComposerConversationsLocal } from './composer/composerConversationsStore'
@@ -118,17 +123,6 @@ export interface ConversationSelectionScope {
   project: ChatProject | null
   set: ChatSet | null
 }
-
-const extensionSubItems: Array<{
-  id: ExtensionsNavItem
-  label: (t: I18n) => string
-  icon: (props: { size?: number; strokeWidth?: number; className?: string }) => React.JSX.Element
-}> = [
-  { id: 'assistants', label: (t) => t.chatNavAssistants, icon: AgentIcon },
-  { id: 'knowledge', label: (t) => t.chatNavKnowledge, icon: KnowledgeIcon },
-  { id: 'media', label: (t) => t.chatNavMedia, icon: MediaIcon },
-  { id: 'notes', label: (t) => t.chatNavNotes, icon: NotesIcon },
-]
 
 const PROJECT_PREVIEW_LIMIT = 5
 
@@ -429,20 +423,31 @@ export function SettingsNavFooter({ lang, onOpenSettings, onSelectLang, onOpenUs
 
 
 function ExtensionsNav({
+  shortcuts,
   activeItem,
   onSelectItem,
 }: {
+  shortcuts: readonly SidebarExtensionShortcutId[]
   activeItem?: ExtensionsNavItem | null
   onSelectItem: (item: ExtensionsNavItem) => void
 }) {
   const t = useT()
-  const [expanded, setExpanded] = useState(() => Boolean(activeItem))
+  const items = useMemo(
+    () => shortcuts
+      .map((id) => getSidebarExtensionShortcutMeta(id))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+    [shortcuts],
+  )
+  const effectiveActiveItem = items.some((item) => item.id === activeItem) ? activeItem : null
+  const [expanded, setExpanded] = useState(() => Boolean(effectiveActiveItem))
 
   useEffect(() => {
-    if (activeItem) setExpanded(true)
-  }, [activeItem])
+    if (effectiveActiveItem) setExpanded(true)
+  }, [effectiveActiveItem])
 
-  const highlighted = expanded || !!activeItem
+  if (items.length === 0) return null
+
+  const highlighted = expanded || !!effectiveActiveItem
 
   return (
     <div className="py-0.5">
@@ -470,8 +475,8 @@ function ExtensionsNav({
       </button>
       {expanded && (
         <div className="ml-[12px] mt-0.5 grid grid-cols-2 gap-x-1">
-          {extensionSubItems.map((item) => {
-            const active = activeItem === item.id
+          {items.map((item) => {
+            const active = effectiveActiveItem === item.id
             const Icon = item.icon
             return (
               <button
@@ -786,6 +791,9 @@ export const Sidebar = memo(function Sidebar({
   }
   const sectionMenuButtonRef = useRef<HTMLButtonElement>(null)
   const [userProfile, setUserProfile] = useState(() => resolveChatUserProfile())
+  const [extensionShortcuts, setExtensionShortcuts] = useState<SidebarExtensionShortcutId[]>(() =>
+    resolveSidebarExtensionShortcuts(peekSettingsSnapshot?.()?.settings.sidebarExtensionShortcuts),
+  )
   useChatPerfRenderProbe('Sidebar', {
     collapsed,
     settingsActive,
@@ -795,13 +803,21 @@ export const Sidebar = memo(function Sidebar({
 
   useEffect(() => {
     let cancelled = false
+    const unsubscribe = subscribeSettings?.((settings) => {
+      if (cancelled) return
+      setUserProfile(resolveChatUserProfile(settings.chat))
+      setExtensionShortcuts(resolveSidebarExtensionShortcuts(settings.sidebarExtensionShortcuts))
+    })
     void getSettingsCached().then((settings) => {
-      if (!cancelled) setUserProfile(resolveChatUserProfile(settings.chat))
+      if (cancelled) return
+      setUserProfile(resolveChatUserProfile(settings.chat))
+      setExtensionShortcuts(resolveSidebarExtensionShortcuts(settings.sidebarExtensionShortcuts))
     }).catch((err) => {
       console.error('Failed to load chat user profile:', err)
     })
     return () => {
       cancelled = true
+      unsubscribe?.()
     }
   }, [profileRefreshKey])
 
@@ -1755,6 +1771,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
         )}
         <ExtensionsNav
+          shortcuts={extensionShortcuts}
           activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
           onSelectItem={onOpenExtensionsItem}
         />

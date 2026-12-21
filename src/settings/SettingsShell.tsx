@@ -37,7 +37,7 @@ import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
 import { LangContext, useLocale, type Lang } from '../components/i18n'
-import { KivioMarkIcon, ComputerIcon } from './NavIcons'
+import { AgentIcon, KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
 import { ProviderModelsPicker } from './ProviderModelsPicker'
@@ -55,7 +55,7 @@ import { ChatTab } from './tabs/ChatTab'
 import { ProvidersTab } from './tabs/ProvidersTab'
 import { HooksTab } from './tabs/HooksTab'
 import { ComputerControlTab } from './tabs/ComputerControlTab'
-import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup } from './tabs/GeneralTab'
+import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup, SidebarExtensionShortcutsRow } from './tabs/GeneralTab'
 import type { CustomProxyDraft } from './tabs/GeneralTab'
 import { AppInfoGroup, UpdateGroup } from './tabs/AboutTab'
 import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
@@ -112,6 +112,7 @@ export interface SettingsShellProps {
   /** Chat 宿主提供的领域视图；设置只决定它们出现的位置。 */
   renderSessionCenter?: (lang: Lang) => ReactNode
   renderPluginCenter?: (lang: Lang) => ReactNode
+  renderAssistantCenter?: (lang: Lang) => ReactNode
   renderReleaseNotes: (markdown: string) => ReactNode
   onOpenReleaseHighlights?: (appVersion: string) => void
   resolveReleaseHighlightsLabel?: (appVersion: string, lang: Lang) => string | undefined
@@ -158,7 +159,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
+  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderAssistantCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -924,6 +925,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
         { id: 'hooks' as const, label: t.tabHooks, icon: Workflow },
         { id: 'plugins' as const, label: t.chatNavPlugins, icon: Plug },
+        { id: 'assistants' as const, label: t.chatNavAssistants, icon: AgentIcon },
       ],
     },
     {
@@ -1028,6 +1030,10 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       title: t.chatNavPlugins,
       subtitle: '',
     },
+    assistants: {
+      title: t.chatNavAssistants,
+      subtitle: '',
+    },
     sessions: {
       title: t.tabSessions,
       subtitle: t.chatSessionSubtitle,
@@ -1117,10 +1123,10 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       </>
     )
 
-  const isPluginsTab = activeTab === 'plugins'
+  const isCenterTab = activeTab === 'plugins' || activeTab === 'assistants'
   const settingsMain = (
-        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isPluginsTab ? ' kv-content--plugins' : ''}`}>
-          {isPluginsTab ? (
+        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isCenterTab ? ' kv-content--plugins' : ''}`}>
+          {isCenterTab ? (
             <div className="settings-plugins-drag-strip" onMouseDown={handleSettingsDragMouseDown} />
           ) : (
             <header
@@ -1196,7 +1202,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
           )}
 
           <div
-            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
+            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isCenterTab ? ' kv-scroll--fill' : ''}${isCenterTab ? ' kv-scroll--plugins' : ''}`}
           >
             {isLocalAdmin && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
@@ -1240,6 +1246,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 />
 
                 <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>
+                  <SidebarExtensionShortcutsRow
+                    settings={settings}
+                    t={t}
+                    lang={lang}
+                    onUpdateSettings={updateSettings}
+                  />
                   <SettingRow
                     label={lang === 'zh' ? '首次使用引导' : 'Setup wizard'}
                     description={t.onboardingRestartDesc}
@@ -1412,6 +1424,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             {activeTab === 'plugins' && renderPluginCenter && (
               <LangContext.Provider value={lang}>
                 {renderPluginCenter(lang)}
+              </LangContext.Provider>
+            )}
+
+            {activeTab === 'assistants' && renderAssistantCenter && (
+              <LangContext.Provider value={lang}>
+                {renderAssistantCenter(lang)}
               </LangContext.Provider>
             )}
 

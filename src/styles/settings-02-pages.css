@@ -332,10 +332,14 @@
   height: 24px;
   z-index: 10;
 }
-.kv-content--plugins .kv-market-scroll {
+.kv-content--plugins .kv-market-scroll,
+.kv-content--plugins .kv-ext-header,
+.kv-content--plugins .kv-ext-page > .kv-ext-scroll:first-child {
   padding-top: 24px;
 }
-.settings-embedded-under-strip .kv-content--plugins .kv-market-scroll {
+.settings-embedded-under-strip .kv-content--plugins .kv-market-scroll,
+.settings-embedded-under-strip .kv-content--plugins .kv-ext-header,
+.settings-embedded-under-strip .kv-content--plugins .kv-ext-page > .kv-ext-scroll:first-child {
   padding-top: 44px;
 }
 

@@ -1465,7 +1465,18 @@ export type Settings = {
   favoriteModels: string[]
   /** 已查看过的重大版本更新弹窗 ID 列表 */
   seenReleaseHighlights?: string[]
+  /** 侧边栏「扩展」区域显示的快捷入口列表（按显示顺序）。 */
+  sidebarExtensionShortcuts?: SidebarExtensionShortcutId[]
 }
+
+export type SidebarExtensionShortcutId =
+  | 'plugins'
+  | 'skill'
+  | 'mcp'
+  | 'knowledge'
+  | 'media'
+  | 'notes'
+  | 'assistants'
 
 /** Monotonic identity for one canonical settings snapshot.
  * `epoch` changes whenever the backend process restarts; `revision` is only
