@@ -548,8 +548,8 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
                       ? `已绑定 ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}，可在上方配对地址选择 Tailscale HTTPS 给手机/电脑扫码直连。`
                       : `Active on ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}. Pick Tailscale HTTPS above for direct Mobile/Desktop QR pairing.`)
                     : (zh
-                      ? `本机已接入 Tailnet${tailscale.tailscaleIps[0] ? `（${tailscale.tailscaleIps[0]}）` : ''}。开启 Tailscale Serve 可在仅监听本机回环的情况下签发受信任 HTTPS，供手机与跨网电脑直连。`
-                      : `Connected to your Tailnet${tailscale.tailscaleIps[0] ? ` (${tailscale.tailscaleIps[0]})` : ''}. Enable Tailscale Serve to expose trusted HTTPS from loopback for Mobile and cross-network direct access.`)
+                      ? `本机已接入 Tailnet${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}。开启 Tailscale Serve 可在仅监听本机回环的情况下签发受信任 HTTPS，供手机与跨网电脑直连。`
+                      : `Connected to your Tailnet${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}. Enable Tailscale Serve to expose trusted HTTPS from loopback for Mobile and cross-network direct access.`)
             }
           >
             <div className="flex flex-wrap items-center gap-2">
@@ -795,7 +795,7 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
       <SettingsGroup
         title={
           snapshot.sessions.length > 0
-            ? (zh ? `已连接设备（${onlineCount}/${snapshot.sessions.length} 在线）` : `Connected devices (${onlineCount}/${snapshot.sessions.length} online)`)
+            ? (zh ? `已连接设备 · ${onlineCount}/${snapshot.sessions.length} 在线` : `Connected devices · ${onlineCount}/${snapshot.sessions.length} online`)
             : (zh ? '已连接设备' : 'Connected devices')
         }
       >
@@ -809,12 +809,14 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
           <SettingRow
             key={session.sessionId}
             label={
-              <span className="flex flex-wrap items-center gap-2">
+              <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
                 <DeviceGlyph size={17} />
-                <span className="font-medium wrap-anywhere">{session.deviceLabel}</span>
-                <StatusBadge active={session.online}>
-                  {session.online ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline')}
-                </StatusBadge>
+                <span className="min-w-0 truncate font-medium" title={session.deviceLabel}>{session.deviceLabel}</span>
+                <span className="shrink-0">
+                  <StatusBadge active={session.online}>
+                    {session.online ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline')}
+                  </StatusBadge>
+                </span>
               </span>
             }
             description={[

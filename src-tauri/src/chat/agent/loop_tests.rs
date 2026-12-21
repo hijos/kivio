@@ -2410,7 +2410,7 @@ async fn run_loop_stream_synthesis_failure_preserves_tool_records_with_fallback(
     assert_display_only_failure(&result, &host, "invalid_request");
     assert_eq!(
         result.degraded.unwrap().detail.as_deref(),
-        Some("400 Bad Request - mock synthesis failure (attempt 1/1)"),
+        Some("400 Bad Request - mock synthesis failure"),
         "raw provider error must survive into the card"
     );
 }
@@ -8336,8 +8336,6 @@ async fn reported_overflow_past_hard_limit_compacts_before_send_and_surfaces_sum
     assert_eq!(degraded.kind, "invalid_request");
     assert_eq!(
         degraded.detail.as_deref(),
-        Some(
-            "400 Bad Request - Summary model quota or parameter rejected by upstream (attempt 1/2)"
-        )
+        Some("400 Bad Request - Summary model quota or parameter rejected by upstream")
     );
 }

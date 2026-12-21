@@ -721,6 +721,15 @@ pub mod pricing;
 pub mod store;
 pub use store::UsageLedger;
 
+fn price_refresh_backoff_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => 5 * 60,
+        2 => 15 * 60,
+        3 => 60 * 60,
+        _ => 6 * 60 * 60,
+    }
+}
+
 pub fn start_price_refresh(
     dir: PathBuf,
     usage_ledger: &UsageLedger,
@@ -734,6 +743,7 @@ pub fn start_price_refresh(
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_regular = std::time::Instant::now();
+        let mut consecutive_failures: u32 = 0;
         let mut pending = std::collections::BTreeSet::new();
         let mut checked = std::collections::BTreeSet::new();
         let mut backfilled = false;
@@ -742,15 +752,25 @@ pub fn start_price_refresh(
                 request = requests.recv() => {
                     let Some(model) = request else { break; };
                     if checked.contains(&model) || !pending.insert(model) { continue; }
+                    if consecutive_failures > 0 && std::time::Instant::now() < next_regular {
+                        continue;
+                    }
                 }
                 _ = timer.tick() => {
-                    if pending.is_empty() && std::time::Instant::now() < next_regular { continue; }
+                    if (pending.is_empty() || consecutive_failures > 0)
+                        && std::time::Instant::now() < next_regular
+                    {
+                        continue;
+                    }
                 }
             }
             let prices_ready = match pricing::refresh(&dir, !pending.is_empty()).await {
                 Ok(fetched) => {
+                    consecutive_failures = 0;
                     let age = Local::now().timestamp().saturating_sub(fetched).max(0);
                     if !pending.is_empty() && age >= 60 {
+                        next_regular =
+                            std::time::Instant::now() + std::time::Duration::from_secs(60);
                         false
                     } else {
                         checked.append(&mut pending);
@@ -760,7 +780,11 @@ pub fn start_price_refresh(
                     }
                 }
                 Err(error) => {
-                    eprintln!("Failed to refresh model prices: {error}");
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let backoff = price_refresh_backoff_secs(consecutive_failures);
+                    next_regular =
+                        std::time::Instant::now() + std::time::Duration::from_secs(backoff);
+                    eprintln!("Failed to refresh model prices (next retry in {backoff}s): {error}");
                     false
                 }
             };
@@ -777,7 +801,8 @@ pub fn start_price_refresh(
                 Ok(Ok(())) => backfilled = true,
                 result => {
                     eprintln!("Failed to backfill model prices: {result:?}");
-                    next_regular = std::time::Instant::now();
+                    next_regular = std::time::Instant::now()
+                        + std::time::Duration::from_secs(price_refresh_backoff_secs(1));
                 }
             }
         }

@@ -456,11 +456,19 @@ impl From<&Conversation> for ConversationListItem {
             .rev()
             .find(|m| {
                 (m.role == "user" || m.role == "assistant")
-                    && !(m.role == "user" && crate::util::is_bot_kickoff_message(&m.content))
+                    && m.delegation_task_id.is_none()
+                    && m.irc_message.is_none()
+                    && !m.id.starts_with("subagent-result-")
+                    && !(m.role == "user"
+                        && (crate::util::is_bot_kickoff_message(&m.content)
+                            || m.content.trim_start().starts_with("Delegated task ")
+                            || m.content
+                                .trim_start()
+                                .starts_with("Kivio task completion notification.")))
             })
             .map(|m| {
-                let text = m.content.trim();
-                crate::util::truncate_chars(text, 100)
+                let text = crate::util::preview_text_for_message(&m.role, &m.content);
+                crate::util::truncate_chars(&text, 100)
             })
             .unwrap_or_default();
 
@@ -636,6 +644,87 @@ mod tests {
         assert_eq!(
             conv.group_selections.get("grp_1").map(String::as_str),
             Some("msg_a")
+        );
+    }
+
+    #[test]
+    fn conversation_preview_skips_delegation_wakes_and_sanitizes_synthetic_user_envelopes() {
+        let make_msg = |id: &str, role: &str, content: &str| -> ChatMessage {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "role": role,
+                "content": content,
+                "timestamp": 1
+            }))
+            .unwrap()
+        };
+        let mut conv: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_preview",
+            "title": "t",
+            "provider_id": "p",
+            "model": "m",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 2
+        }))
+        .unwrap();
+
+        let mut wake = make_msg("m_wake", "user", "Delegated task task-1 needs answer");
+        wake.delegation_task_id = Some("task-1".into());
+        let sub_res = make_msg("subagent-result-1", "assistant", "raw subagent dump");
+        let q_wake = make_msg("m_qwake", "user", "Delegated task abc asked a question");
+        let dm = make_msg(
+            "m_dm",
+            "user",
+            "[Bot 私聊]\n> 来自「邮件管家」 · 核对账单\n> 请确认 3 月份发票是否已入账。\n\n本条消息 ID：msg_dm_1234",
+        );
+        conv.messages = vec![dm, wake, sub_res, q_wake];
+        let item = ConversationListItem::from(&conv);
+        assert_eq!(item.preview, "请确认 3 月份发票是否已入账。");
+
+        conv.messages = vec![make_msg(
+            "m_remote",
+            "user",
+            "[跨设备 Bot 协作回执 · completed · 来自「Host-B 助手」(id: `bot_b`) · 5dd3652c · deadbeef]\n以下是对方的协作回执\n\n<peer_bot_reply from=\"Host-B 助手\">\n远端构建已通过，全部 42 项测试绿色。\n</peer_bot_reply>",
+        )];
+        let item = ConversationListItem::from(&conv);
+        assert_eq!(item.preview, "远端构建已通过，全部 42 项测试绿色。");
+
+        conv.messages = vec![make_msg(
+            "m_ext",
+            "user",
+            "[外部渠道消息 · 飞书 · 张三]\n<external_message>\n明天上午十点开会别忘了\n</external_message>",
+        )];
+        let item = ConversationListItem::from(&conv);
+        assert_eq!(item.preview, "明天上午十点开会别忘了");
+
+        conv.messages = vec![make_msg(
+            "m_wh",
+            "user",
+            "<webhook-data-123456>{\"event\":\"deploy.ok\"}</webhook-data-123456>",
+        )];
+        let item = ConversationListItem::from(&conv);
+        assert_eq!(item.preview, "{\"event\":\"deploy.ok\"}");
+    }
+
+    #[test]
+    fn local_completion_task_id_supports_singular_and_plural_headers() {
+        let id1 = crate::util::completion_message_id("task-alpha");
+        let single =
+            "Kivio task completion notification. Delegated task task-alpha has ended.\nbody";
+        assert_eq!(
+            crate::util::local_completion_task_id(&id1, single),
+            Some("task-alpha")
+        );
+        let plural = "Kivio task completion notification. Delegated tasks task-alpha, task-beta have ended.\nbody";
+        assert_eq!(
+            crate::util::local_completion_task_id(&id1, plural),
+            Some("task-alpha")
+        );
+        let id2 = crate::util::completion_message_id("task-beta");
+        assert_eq!(
+            crate::util::local_completion_task_id(&id2, plural),
+            Some("task-beta")
         );
     }
 }

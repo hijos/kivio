@@ -59,8 +59,8 @@ pub fn query_conversations(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
-    let live_ids: Option<HashSet<String>> = (query.full_text && needle.is_some())
-        .then(|| items.iter().map(|c| c.id.clone()).collect());
+    let live_ids: Option<HashSet<String>> =
+        (query.full_text && needle.is_some()).then(|| items.iter().map(|c| c.id.clone()).collect());
     items.retain(|c| c.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID));
 
     if !query.exclude_ids.is_empty() {
@@ -346,13 +346,11 @@ pub fn search_conversations(
                 continue;
             }
         }
-        if let Some(hit) = match_conversation_body(
-            item.clone(),
-            &needle,
-            &tokens,
-            &required,
-            |id, hint| load_conversation_for_search(app, id, hint),
-        ) {
+        if let Some(hit) =
+            match_conversation_body(item.clone(), &needle, &tokens, &required, |id, hint| {
+                load_conversation_for_search(app, id, hint)
+            })
+        {
             hits.push(hit);
             if hits.len() >= limit {
                 break;

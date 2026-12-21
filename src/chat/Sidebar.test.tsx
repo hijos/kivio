@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getSettingsCached } from '../api/settingsCache'
 import { chatApi } from './api'
+import * as chatApiModule from './api'
 import { api, type UpdateInfo } from '../api/tauri'
 import * as dialogs from '../components/dialogQueue'
 import * as nativeDialog from '@tauri-apps/plugin-dialog'
@@ -12,6 +13,7 @@ import { mockIPC } from '@tauri-apps/api/mocks'
 import { AppNoticeHost } from '../components/AppNotice'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
+import { selectEnvironmentView } from '../api/environmentView'
 import {
   getSharedEnvironmentRegistry,
   isListScrolling,
@@ -1394,6 +1396,217 @@ describe('Sidebar view choice', () => {
     })
     expect(setChat.id).toBeTruthy()
     view.unmount()
+  })
+
+  it('keeps the scroll container, list DOM, scrollTop, row order, and active selection stable across A -> B -> A device switches', async () => {
+    const user = userEvent.setup()
+    const { props } = setup()
+    const localSession = {}
+    const studioSession = {}
+    const hosts = ['Local', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), defaultEnvironmentId: 'Local', entries: hosts }
+    const localConv: ConversationListItem = {
+      ...conversation('conv-a', '本地对齐对话', project1),
+      project_id: undefined,
+      folder: undefined,
+      updated_at: 100,
+      environmentId: 'Local',
+    }
+    const studioConv: ConversationListItem = {
+      ...conversation('conv-b', '远端对齐对话', project1),
+      project_id: undefined,
+      folder: undefined,
+      updated_at: 100,
+      environmentId: 'Studio',
+    }
+    const localHost = {
+      environmentId: 'Local', label: 'Local', ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [],
+      snapshot: normalizeShellSnapshot({
+        projects: [{ id: project1.id, name: project1.name }],
+        threads: [{ id: localConv.id, title: localConv.title, updatedAt: 100 }],
+      }),
+    }
+    const studioHost = {
+      environmentId: 'Studio', label: 'Studio', ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [],
+      snapshot: normalizeShellSnapshot({
+        projects: [{ id: 'studio-proj', name: '远端项目' }],
+        threads: [{ id: studioConv.id, title: studioConv.title, updatedAt: 100 }],
+      }),
+    }
+    const catalog = [localHost, studioHost]
+    let activeOwner = 'Local'
+    vi.spyOn(sidebarDevices, 'useSidebarDevices').mockImplementation(() => ({
+      runtime,
+      owner: activeOwner,
+      hosts,
+      catalog,
+      devices: catalog.filter(host => host.environmentId !== activeOwner),
+      refresh: vi.fn(),
+    }))
+
+    let resolveStudioRows!: (value: { conversations: ConversationListItem[]; delegatedParents: Record<string, ConversationListItem> }) => void
+    let studioReadCount = 0
+    vi.spyOn(chatApiModule, 'chatApiFor').mockImplementation((targetView) => {
+      const envId = targetView?.environmentId ?? 'Local'
+      const base = {
+        ...chatApi,
+        getAssistants: vi.fn().mockResolvedValue([]),
+        getSets: vi.fn().mockResolvedValue([]),
+        getConversationPins: vi.fn().mockResolvedValue({}),
+      }
+      if (envId === 'Studio') {
+        return {
+          ...base,
+          getProjects: vi.fn().mockResolvedValue([{ id: 'studio-proj', name: '远端项目', created_at: 1, updated_at: 1, environmentId: 'Studio' }]),
+          getSidebarConversations: vi.fn().mockImplementation(() => {
+            studioReadCount += 1
+            if (studioReadCount === 1) {
+              return new Promise((resolve) => { resolveStudioRows = resolve })
+            }
+            return Promise.resolve({ conversations: [studioConv], delegatedParents: {} })
+          }),
+        } as unknown as ReturnType<typeof chatApiModule.chatApiFor>
+      }
+      return {
+        ...base,
+        getProjects: vi.fn().mockResolvedValue([{ ...project1, environmentId: 'Local' }]),
+        getSidebarConversations: vi.fn().mockResolvedValue({ conversations: [localConv], delegatedParents: {} }),
+      } as unknown as ReturnType<typeof chatApiModule.chatApiFor>
+    })
+
+    const onSelectProject = vi.fn()
+    const navigate = vi.fn()
+    selectEnvironmentView('Local', true, localSession)
+    window.history.replaceState(null, '', '/?env=Local#chat/conv-a')
+
+    try {
+      const rendered = render(
+        <Sidebar
+          {...props}
+          ownerEnvironmentId="Local"
+          currentConversationId="conv-a"
+          selectedProject={{ ...project1, environmentId: 'Local' }}
+          onSelectProject={onSelectProject}
+          onNavigateDevice={navigate}
+        />,
+      )
+      await screen.findByRole('button', { name: localConv.title })
+      const scroller = rendered.container.querySelector('.kv-sidebar-groups') as HTMLElement
+      const listRoot = rendered.container.querySelector('.mt-1\\.5 > div') as HTMLElement
+      expect(scroller).toBeTruthy()
+      expect(listRoot).toBeTruthy()
+
+      // Simulate a scrolled sidebar list and record user scrollTop.
+      let mockScrollTop = 240
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1200 })
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 })
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get: () => mockScrollTop,
+        set: (value: number) => { mockScrollTop = value },
+      })
+      fireEvent.scroll(scroller)
+
+      const orderBefore = screen.getAllByRole('button', { name: /对齐对话/ }).map(el => el.textContent)
+      expect(orderBefore).toHaveLength(2)
+
+      // 1. Click Studio conversation while scrolled: routes to Studio.
+      await user.click(screen.getByRole('button', { name: studioConv.title }))
+      expect(navigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'Studio', id: studioConv.id })
+
+      // 2. Switch environment A -> B (first visit, Studio rows still pending).
+      // Simulate browser attempting to clamp scrollTop to 0 during switch; layout restoration must preserve 240.
+      act(() => {
+        mockScrollTop = 0
+        activeOwner = 'Studio'
+        window.history.replaceState(null, '', '/?env=Studio#chat/conv-b')
+        selectEnvironmentView('Studio', false, studioSession)
+      })
+      rendered.rerender(
+        <Sidebar
+          {...props}
+          ownerEnvironmentId="Studio"
+          transitionConversationId="conv-b"
+          currentConversationId={undefined}
+          selectedProject={null}
+          onSelectProject={onSelectProject}
+          onNavigateDevice={navigate}
+        />,
+      )
+
+      // Scroll container and ConversationList root must stay mounted (never recreated!) and scrollTop restored.
+      expect(rendered.container.querySelector('.kv-sidebar-groups')).toBe(scroller)
+      expect(rendered.container.querySelector('.mt-1\\.5 > div')).toBe(listRoot)
+      expect(scroller.scrollTop).toBe(240)
+      // Studio row is immediately highlighted even before getSidebarConversations resolves.
+      const pendingStudioBtn = screen.getByRole('button', { name: studioConv.title })
+      expect(pendingStudioBtn).toHaveClass('is-active')
+      expect(pendingStudioBtn).toHaveAttribute('aria-current', 'page')
+      // Deterministic order with equal updated_at does not shuffle across devices.
+      expect(screen.getAllByRole('button', { name: /对齐对话/ }).map(el => el.textContent)).toEqual(orderBefore)
+
+      // 3. Finish Studio hydration: scrollTop, DOM container, order, and selection stay intact; stale Local project never clears route.
+      await act(async () => {
+        resolveStudioRows({ conversations: [studioConv], delegatedParents: {} })
+      })
+      expect(rendered.container.querySelector('.kv-sidebar-groups')).toBe(scroller)
+      expect(rendered.container.querySelector('.mt-1\\.5 > div')).toBe(listRoot)
+      expect(scroller.scrollTop).toBe(240)
+      expect(screen.getByRole('button', { name: studioConv.title }).closest('.kv-conv-row')).toHaveClass('is-active')
+      expect(screen.getAllByRole('button', { name: /对齐对话/ }).map(el => el.textContent)).toEqual(orderBefore)
+      expect(onSelectProject).not.toHaveBeenCalled()
+
+      // 4. Switch back B -> A: scroll container, list DOM, and scrollTop remain intact.
+      await user.click(screen.getByRole('button', { name: localConv.title }))
+      expect(navigate).toHaveBeenLastCalledWith({ kind: 'conversation', environmentId: 'Local', id: localConv.id })
+      act(() => {
+        activeOwner = 'Local'
+        window.history.replaceState(null, '', '/?env=Local#chat/conv-a')
+        selectEnvironmentView('Local', true, localSession)
+      })
+      rendered.rerender(
+        <Sidebar
+          {...props}
+          ownerEnvironmentId="Local"
+          transitionConversationId="conv-a"
+          currentConversationId="conv-a"
+          selectedProject={null}
+          onSelectProject={onSelectProject}
+          onNavigateDevice={navigate}
+        />,
+      )
+      expect(rendered.container.querySelector('.kv-sidebar-groups')).toBe(scroller)
+      expect(rendered.container.querySelector('.mt-1\\.5 > div')).toBe(listRoot)
+      expect(scroller.scrollTop).toBe(240)
+      expect(screen.getByRole('button', { name: localConv.title }).closest('.kv-conv-row')).toHaveClass('is-active')
+      expect(screen.getAllByRole('button', { name: /对齐对话/ }).map(el => el.textContent)).toEqual(orderBefore)
+      rendered.unmount()
+    } finally {
+      window.history.replaceState(null, '', '/')
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('does not let project group drag hijack a conversation click inside Projects when pointer jitters horizontally', async () => {
+    const user = userEvent.setup()
+    const { props, projectChat } = setup()
+    const onSelectConversation = vi.fn()
+    render(<Sidebar {...props} onSelectConversation={onSelectConversation} />)
+    await user.click(await screen.findByRole('button', { name: '项目', current: false }))
+    const convButton = await screen.findByRole('button', { name: projectChat.title })
+
+    fireEvent.pointerDown(convButton, { button: 0, clientX: 50, clientY: 100 })
+    // 8px horizontal jitter exceeds projectDrag's 5px threshold, but stays below conversationDrag's 12px vertical threshold.
+    fireEvent.pointerMove(document, { clientX: 58, clientY: 101 })
+    fireEvent.pointerUp(document)
+    fireEvent.click(convButton)
+
+    expect(onSelectConversation).toHaveBeenCalledOnce()
+    expect(onSelectConversation).toHaveBeenCalledWith(projectChat.id, projectChat, { project: project1, set: null })
   })
 
 })

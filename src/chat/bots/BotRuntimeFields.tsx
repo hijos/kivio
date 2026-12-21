@@ -15,7 +15,9 @@ import type { BotRuntimeSelection } from '../../api/botContracts'
 import { AgentIcon } from '../../components/AgentIcon'
 import { useLang, useT } from '../../components/i18n'
 import { providerModelLabel } from '../../data/modelCatalog'
+import { matchModelExact } from '../../data/modelMatching'
 import { DoubleZapIcon, KivioMark, type EffortStep } from '../AgentModelPicker'
+import { externalAgentLabel } from '../externalAgentLabels'
 import { BuiltinModelList, ModelRowCheck } from '../ModelSelector'
 import { modelRowButtonClass, modelRowClass, useBuiltinModelCatalog } from '../builtinModelCatalog'
 import { withExternalModel } from '../externalModelEffort'
@@ -539,7 +541,10 @@ function BotExternalTriggerInfo({
 
   const detailParts: string[] = []
   if (explicitModel) {
-    detailParts.push(external.displayName || explicitModel)
+    const modelDisplay = external.activeModelId
+      ? external.displayName
+      : (matchModelExact(explicitModel)?.displayName ?? explicitModel)
+    detailParts.push(modelDisplay || explicitModel)
   }
   if (explicitReasoning && explicitReasoning !== 'default') {
     detailParts.push(formatEffortLabel(explicitReasoning, explicitReasoning))
@@ -1049,7 +1054,7 @@ export function BotRuntimeFields({
               <BotExternalTriggerInfo
                 runtime={value.agentRuntime}
                 agents={agents}
-                agentName={currentExternalAgent?.name ?? externalId}
+                agentName={currentExternalAgent?.name ?? externalAgentLabel(externalId)}
                 unavailable={currentExternalUnavailable}
               />
             </>

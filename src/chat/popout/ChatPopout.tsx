@@ -93,26 +93,28 @@ function ChatPopoutBody({
           {session.streamError}
         </div>
       )}
-      {session.hookWarning && (
-        <div className="flex items-start gap-2 px-4 pt-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
-            <span className="min-w-0 flex-1">
-              {t.chatHookFailed
-                .replace('{name}', session.hookWarning.hookName || session.hookWarning.event)
-                .replace('{event}', session.hookWarning.event)}
-              {` — ${session.hookWarning.message}`}
-            </span>
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={t.chatHookDismiss}
-              onClick={session.dismissHookWarning}
-            >
-              <X size={12} />
-            </IconButton>
+      {session.hookWarning && (() => {
+        const hookText = `${t.chatHookFailed
+          .replace('{name}', session.hookWarning.hookName || session.hookWarning.event)
+          .replace('{event}', session.hookWarning.event)} · ${session.hookWarning.message}`
+        return (
+          <div className="flex items-center gap-2 px-4 pt-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
+              <span className="min-w-0 flex-1 truncate whitespace-nowrap" title={hookText}>
+                {hookText}
+              </span>
+              <IconButton
+                size="xs"
+                variant="ghost"
+                label={t.chatHookDismiss}
+                onClick={session.dismissHookWarning}
+              >
+                <X size={12} />
+              </IconButton>
+            </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
       <Suspense fallback={<MessageListLoading />}>
         <MessageList key={conversationId} {...session.messageListProps} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
       </Suspense>

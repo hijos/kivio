@@ -1124,6 +1124,51 @@ pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<crate::host::State<
     app.try_state::<Bots>()
 }
 
+/// Host-level RAII lease for an active Bot turn/workflow.
+/// Ensures `running_count` transitions are published both on 0->1 start and
+/// on drop, while allowing `release_for_emit` to decrement `running_count`
+/// immediately before a caller's own `on_bot_turn_finished` / `emit_changed`.
+pub struct AppBotActivityGuard<'a> {
+    app: &'a AppHandle,
+    inner: Option<BotActivityGuard<'a>>,
+    emit_on_drop: bool,
+}
+
+impl AppBotActivityGuard<'_> {
+    pub fn release_for_emit(mut self) {
+        self.emit_on_drop = false;
+        drop(self.inner.take());
+    }
+}
+
+impl Drop for AppBotActivityGuard<'_> {
+    fn drop(&mut self) {
+        if self.inner.take().is_some() && self.emit_on_drop {
+            emit_changed(self.app);
+        }
+    }
+}
+
+pub fn begin_activity<'a>(
+    app: &'a AppHandle,
+    bot_id: &str,
+    conversation_id: &str,
+) -> Result<AppBotActivityGuard<'a>, String> {
+    let bots = try_service(app)
+        .ok_or_else(|| "Bots 服务尚未初始化".to_string())?
+        .inner();
+    let was_running = !bots.active_conversations(bot_id).is_empty();
+    let inner = bots.begin_activity(bot_id, conversation_id)?;
+    if !was_running {
+        emit_changed(app);
+    }
+    Ok(AppBotActivityGuard {
+        app,
+        inner: Some(inner),
+        emit_on_drop: true,
+    })
+}
+
 pub fn emit_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(bots) = try_service(app) {
         if let Ok(snapshot) = bots.snapshot() {
@@ -1844,4 +1889,59 @@ fn bot_runtime_switch_reaches_next_reserved_turn() {
         assert_eq!(edited.model, "after");
         assert_eq!(edited.agent_runtime.kind, AgentRuntimeKind::Chat);
     });
+}
+
+#[cfg(test)]
+#[test]
+fn bot_activity_guard_publishes_running_then_idle_without_stale_running_count() {
+    use crate::host::Listener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(Bots::load(dir.path().join("bots")).unwrap());
+    let bots = service(&app);
+    let (bot, _) = bots
+        .store
+        .create_bot(BotCreateInput {
+            name: "Radar Bot".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let emitted = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+    let sink = std::sync::Arc::clone(&emitted);
+    let bot_id_for_listener = bot.id.clone();
+    let listener_id = app.listen(CHANGED_EVENT, move |event| {
+        if let Ok(snap) = serde_json::from_str::<types::BotsSnapshot>(event.payload()) {
+            if let Some(summary) = snap.bots.iter().find(|s| s.bot.id == bot_id_for_listener) {
+                sink.lock().push(summary.running_count);
+            }
+        }
+    });
+
+    // Normal / failed turn path: release_for_emit before on_bot_turn_finished must emit 0, not 1.
+    let activity = begin_activity(&app, &bot.id, "conv_home").unwrap();
+    assert_eq!(emitted.lock().as_slice(), &[1]);
+    activity.release_for_emit();
+    runtime::on_bot_turn_finished(&app, &bot.id, "conv_home", None, false);
+    assert_eq!(emitted.lock().as_slice(), &[1, 0]);
+    assert_eq!(
+        bots.snapshot()
+            .unwrap()
+            .bots
+            .iter()
+            .find(|s| s.bot.id == bot.id)
+            .unwrap()
+            .running_count,
+        0
+    );
+
+    // Early-return / drop path without calling on_bot_turn_finished must still emit 0 on drop.
+    emitted.lock().clear();
+    {
+        let _activity = begin_activity(&app, &bot.id, "conv_topic").unwrap();
+        assert_eq!(emitted.lock().as_slice(), &[1]);
+    }
+    assert_eq!(emitted.lock().as_slice(), &[1, 0]);
+    app.unlisten(listener_id);
 }

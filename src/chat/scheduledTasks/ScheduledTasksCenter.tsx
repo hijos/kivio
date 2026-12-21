@@ -32,6 +32,7 @@ import { SearchInput, Select, Toggle } from '../../settings/public/controls'
 import { BotAvatar } from '../bots/BotAvatar'
 import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { chatApi, normalizeAgentRuntime } from '../api'
+import { externalAgentLabel } from '../externalAgentLabels'
 import {
   conversationHash,
   getScheduleRoute,
@@ -49,6 +50,7 @@ import { ScheduledTaskEditor, type RegisterTaskLeaveGuard } from './ScheduledTas
 import {
   buildScheduledTaskTemplates,
   formatCountdownUntil,
+  formatScheduledErrorForDisplay,
   formatScheduleTime,
   friendlyScheduleTime,
   getRememberedWebhookUrl,
@@ -352,7 +354,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
         ? t.chatAutomationKivioAgent
         : dest.agentKey === 'chat'
           ? t.chatAutomationKivioChat
-          : dest.agentKey
+          : externalAgentLabel(dest.agentKey)
       map.set(dest.agentKey, label)
     }
     return [...map.entries()].map(([key, label]) => ({ key, label }))
@@ -591,7 +593,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                   >
                     <Filter size={13} strokeWidth={1.75} />
                     {t.chatSchedulesFilterButton}
-                    {activeFilterCount > 0 && ` (${activeFilterCount})`}
+                    {activeFilterCount > 0 && ` · ${activeFilterCount}`}
                   </Button>
                   <div className="kv-tasks-sort-wrap">
                     <Select
@@ -699,7 +701,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                           ? (destination.model ? `${t.chatAutomationKivioChat} · ${destination.model}` : t.chatAutomationKivioChat)
                           : destination.agentKey === 'builtin'
                             ? (destination.model ? `${t.chatAutomationKivioAgent} · ${destination.model}` : t.chatAutomationKivioAgent)
-                            : destination.agentKey || ''
+                            : destination.agentKey ? externalAgentLabel(destination.agentKey) : ''
                       )
                       : ''
                     const iconTone = task.status === 'completed' ? 'is-completed' : task.enabled ? 'is-active' : ''
@@ -731,7 +733,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                                   {running.status === 'queued' ? t.chatSchedulesQueued : t.chatSchedulesRunning}
                                 </span>
                               ) : task.lastError ? (
-                                <span title={task.lastError} className="kv-task-pill is-failed">
+                                <span title={formatScheduledErrorForDisplay(task.lastError, lang)} className="kv-task-pill is-failed">
                                   <AlertCircle size={11} strokeWidth={2} aria-hidden="true" />
                                   {t.chatSchedulesFailed}
                                 </span>

@@ -4,7 +4,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
+use super::peer::PeerReplyKind;
 use super::routing::SendDestination;
+use super::store::direct::DirectKind;
 use super::templates::builtin_templates;
 use super::types::BotSummary;
 
@@ -14,7 +16,8 @@ pub const BOT_SEND_TOOL: &str = "bot_send";
 
 pub const BOT_ITEMS_DESCRIPTION: &str = "管理当前数字员工的事项看板（Items）：list 查看开放或全部事项；get 读取单条 #number 详情与事件历史；save 新建或更新事项（planned / working / waiting / needs_you / done / canceled，设为 needs_you 时附带结构化问题与选项请主人拍板）；comment 添加进展备注；link 绑定或解绑子代理任务(delegation)、定时任务(schedule)、自动化工作流(automation)、链接(url)或本地文件(file)。";
 pub const BOT_MEMORY_FORGET_DESCRIPTION: &str = "显式移除家目录 MEMORY.md 中已过时或被新事实替代的旧记录（同时授权本轮移除，避免回合末防误删守卫将其自动放回）。传入要移除的原句片段数组 facts。";
-pub const BOT_SEND_DESCRIPTION: &str = "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录和已授权的跨设备连接。可自行按工作需要协作，跨设备时先带 environment_id 执行 list，再用同一 environment_id 和目标 Bot ID 执行 send，答复自动唤醒发起话题，无需用户中转；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。";
+pub const BOT_SEND_LOCAL_DESCRIPTION: &str = "管理与协作本机数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看本机名录；chats 查询可用话题；items 查看对方事项；send 向已有本机 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；reply 统一使用 reply_to（消息/请求 ID）、body 与可选 kind（默认 answer/completed）回复本机私聊或工作会话咨询。每次发信使用独立 operation_key，重试复用原键。";
+pub const BOT_SEND_DESCRIPTION: &str = "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看本机名录和已授权的跨设备连接（linkedEnvironments）。给本机 Bot 发信时切勿传入 environment_id；仅跨设备时先带 linkedEnvironments 中的 environment_id 执行 list，再用同一 environment_id 和目标 Bot ID 执行 send，答复自动唤醒发起话题，无需用户中转；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；reply 统一使用 reply_to（消息/请求 ID）、body 与可选 kind（默认 answer/completed）回复私聊或工作会话咨询。每次发信使用独立 operation_key，重试复用原键。";
 
 pub fn is_bot_tool_name(name: &str) -> bool {
     matches!(
@@ -117,7 +120,11 @@ pub fn bot_memory_forget_input_schema() -> Value {
 }
 
 pub fn bot_send_input_schema() -> Value {
-    json!({
+    bot_send_input_schema_with_remote(true)
+}
+
+pub fn bot_send_input_schema_with_remote(include_remote: bool) -> Value {
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "action": {
@@ -196,22 +203,93 @@ pub fn bot_send_input_schema() -> Value {
                 "type": "boolean",
                 "description": "question、handoff 或带初始任务的 create 可以新建对方的独立子话题。省略目的地时发往主对话。"
             },
-            "environment_id": { "type": "string", "format": "uuid", "description": "仅用于跨设备 list/send，取自 linkedEnvironments。send 需目标 Bot ID、question 或 handoff、subject、body 和 operation_key，发送到其主话题。" },
             "operation_key": { "type": "string", "description": "本次显式操作的唯一键。重试必用原键，新消息须用新键；无键且结果不明时请先查回执。" },
-            "reply_to": { "type": "string", "description":"要回复或更正的私聊消息 ID。" },
-            "kind": { "type": "string", "enum": ["follow_up", "answer", "correction", "blocked", "progress", "acknowledged", "completed"] },
-            "request_id": { "type": "string", "description": "工作会话咨询请求 ID。" },
+            "reply_to": { "type": "string", "description": "action=reply 时要回复的消息或请求 ID（同时支持本机 Bot 私聊 msg_dm_* 与工作会话咨询 msg_peer_*）。" },
+            "kind": {
+                "type": "string",
+                "enum": ["answer", "completed", "follow_up", "needs_input", "correction", "blocked", "failed", "progress", "acknowledged", "accepted"],
+                "description": "action=reply 时可选（省略时默认 answer/completed）。progress、acknowledged/accepted 只静默记录，其余自动唤醒发起方。"
+            },
+            "request_id": { "type": "string", "description": "reply_to 的兼容别名（无需与 reply_to 同时传入）。" },
             "reply_kind": {
                 "type": "string",
-                "enum": ["accepted", "progress", "needs_input", "completed", "failed"],
-                "description": "回复工作会话咨询时必填。accepted、progress 静默更新；其余回传并唤醒发起对话。"
+                "enum": ["accepted", "progress", "needs_input", "completed", "failed", "answer", "follow_up", "correction", "blocked", "acknowledged"],
+                "description": "kind 的兼容别名（省略时默认 completed/answer）。"
             }
         },
         "required": ["action"]
-    })
+    });
+    if include_remote {
+        if let Some(props) = schema["properties"].as_object_mut() {
+            props.insert(
+                "environment_id".to_string(),
+                json!({
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "仅用于跨设备 list/send，必须取自 action=list 返回的 linkedEnvironments；给本机 Bot 发信时必须省略此参数（切勿传入本机 ID、Bot ID 或虚构 UUID）。send 需目标 Bot ID、question 或 handoff、subject、body 和 operation_key，发送到其主话题。"
+                }),
+            );
+        }
+    }
+    schema
 }
 
-pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot & workflow tools on Kivio-server (use `tool_search` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link with delegation/schedule/automation/url/file), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), `bot_send` (list Bots, inspect templates, create a new Bot and optionally dispatch initial work immediately, inspect chats/items, send a question/handoff/silent item note, or explicitly reply to a private message with reply_to, kind and body; reuse operation_key on retries), and `automation` (list, get, upsert, set_enabled, run, runs, delete canvas automations). When referring to a Bot in user-facing replies, write `@BotName` directly without internal `@slug` or `id` in parentheses.";
+/// Normalizes optional `environment_id` / `environmentId` on `bot_send`.
+///
+/// Returns `Ok(None)` when the call targets the local host (omitted, `null`, blank,
+/// `"local"` / `"self"`, or explicitly equal to `self_environment_id`), `Ok(Some(uuid))`
+/// for a remote environment, and `Err(...)` for malformed or conflicting values.
+pub fn parse_bot_send_environment_id(
+    input: &Value,
+    self_environment_id: Option<uuid::Uuid>,
+) -> Result<Option<uuid::Uuid>, String> {
+    let parse_one = |value: &Value| -> Result<Option<uuid::Uuid>, String> {
+        match value {
+            Value::Null => Ok(None),
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("local")
+                    || trimmed.eq_ignore_ascii_case("self")
+                {
+                    return Ok(None);
+                }
+                let parsed = trimmed.parse::<uuid::Uuid>().map_err(|_| {
+                    "需要有效的 environment_id（UUID）；给本机 Bot 发信请省略 environment_id"
+                        .to_string()
+                })?;
+                if self_environment_id == Some(parsed) {
+                    return Ok(None);
+                }
+                Ok(Some(parsed))
+            }
+            _ => Err(
+                "需要有效的 environment_id（UUID）；给本机 Bot 发信请省略 environment_id"
+                    .to_string(),
+            ),
+        }
+    };
+
+    let snake = input
+        .get("environment_id")
+        .map(parse_one)
+        .transpose()?
+        .flatten();
+    let camel = input
+        .get("environmentId")
+        .map(parse_one)
+        .transpose()?
+        .flatten();
+    match (snake, camel) {
+        (Some(a), Some(b)) if a != b => Err(
+            "environment_id 与 environmentId 不一致；给本机 Bot 发信请省略 environment_id".into(),
+        ),
+        (Some(env), _) | (_, Some(env)) => Ok(Some(env)),
+        (None, None) => Ok(None),
+    }
+}
+
+pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot & workflow tools on Kivio-server (use `tool_search` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link with delegation/schedule/automation/url/file), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), `bot_send` (list Bots, inspect templates, create a new Bot and optionally dispatch initial work immediately, inspect chats/items, send a question/handoff/silent item note, or reply to any DM or consultation request with reply_to, body, and optional kind; reuse operation_key on retries), and `automation` (list, get, upsert, set_enabled, run, runs, delete canvas automations). When referring to a Bot in user-facing replies, write `@BotName` directly without internal `@slug` or `id` in parentheses.";
 
 pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
     let action = arguments
@@ -281,16 +359,125 @@ pub struct BotSendCallArgs {
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub new_topic: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "requestId")]
     pub request_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "replyKind")]
     pub reply_kind: Option<String>,
+    #[serde(default, alias = "replyTo")]
     pub reply_to: Option<String>,
+    #[serde(default)]
     pub kind: Option<String>,
     pub operation_key: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTarget<'a> {
+    Direct(&'a str),
+    Peer(&'a str),
+}
+
+fn normalize_direct_reply_kind(raw: &str) -> Result<DirectKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "answer" => Ok(DirectKind::Answer),
+        "completed" | "done" => Ok(DirectKind::Completed),
+        "follow_up" | "followup" | "question" | "needs_input" => Ok(DirectKind::FollowUp),
+        "correction" => Ok(DirectKind::Correction),
+        "blocked" | "failed" | "declined" | "cancelled" | "canceled" => Ok(DirectKind::Blocked),
+        "progress" => Ok(DirectKind::Progress),
+        "acknowledged" | "ack" | "accepted" => Ok(DirectKind::Acknowledged),
+        _ => Err("不支持的私聊回复类型".into()),
+    }
+}
+
+fn normalize_peer_reply_kind(raw: &str) -> Result<PeerReplyKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "answer" | "correction" | "done" => Ok(PeerReplyKind::Completed),
+        "needs_input" | "question" | "follow_up" | "followup" => Ok(PeerReplyKind::NeedsInput),
+        "failed" | "blocked" | "declined" | "cancelled" | "canceled" => Ok(PeerReplyKind::Failed),
+        "progress" => Ok(PeerReplyKind::Progress),
+        "accepted" | "acknowledged" | "ack" => Ok(PeerReplyKind::Accepted),
+        _ => Err("未知的工作会话咨询回复类型".into()),
+    }
+}
+
 impl BotSendCallArgs {
+    pub fn resolve_reply_target(&self) -> Result<ReplyTarget<'_>, String> {
+        let reply_to = self
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let request_id = self
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id = match (reply_to, request_id) {
+            (Some(a), Some(b)) if a != b => {
+                return Err("reply_to 与 request_id 不一致，请只传入其中一个".into());
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Err("reply 需要 reply_to（或 request_id）".into()),
+        };
+        if id.starts_with(super::direct::PREFIX) {
+            Ok(ReplyTarget::Direct(id))
+        } else if id.starts_with(super::peer::PEER_MESSAGE_PREFIX) {
+            Ok(ReplyTarget::Peer(id))
+        } else if reply_to.is_some() && request_id.is_none() {
+            Ok(ReplyTarget::Direct(id))
+        } else {
+            Ok(ReplyTarget::Peer(id))
+        }
+    }
+
+    pub fn resolve_direct_reply_kind(&self) -> Result<DirectKind, String> {
+        let kind = self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_direct_reply_kind)
+            .transpose()?;
+        let reply_kind = self
+            .reply_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_direct_reply_kind)
+            .transpose()?;
+        match (kind, reply_kind) {
+            (Some(a), Some(b)) if a != b => {
+                Err("kind 与 reply_kind 不一致，请只传入其中一个".into())
+            }
+            (Some(k), _) | (_, Some(k)) => Ok(k),
+            (None, None) => Ok(DirectKind::Answer),
+        }
+    }
+
+    pub fn resolve_peer_reply_kind(&self) -> Result<PeerReplyKind, String> {
+        let kind = self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_peer_reply_kind)
+            .transpose()?;
+        let reply_kind = self
+            .reply_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_peer_reply_kind)
+            .transpose()?;
+        match (kind, reply_kind) {
+            (Some(a), Some(b)) if a != b => {
+                Err("kind 与 reply_kind 不一致，请只传入其中一个".into())
+            }
+            (Some(k), _) | (_, Some(k)) => Ok(k),
+            (None, None) => Ok(PeerReplyKind::Completed),
+        }
+    }
     pub fn destination(&self) -> Result<SendDestination, String> {
         SendDestination::from_args(
             self.conversation_id.as_deref(),
@@ -842,5 +1029,213 @@ mod send_argument_tests {
         .unwrap_err();
         assert!(!err.contains("Secret Finance"));
         assert!(!err.contains("Public Docs"));
+    }
+
+    #[test]
+    fn parse_bot_send_environment_id_handles_local_aliases_camel_case_and_schema_toggle() {
+        let self_id = uuid::Uuid::new_v4();
+        let remote_id = uuid::Uuid::new_v4();
+        let other_id = uuid::Uuid::new_v4();
+
+        for local_case in [
+            json!({"action": "send", "to": "监控喵"}),
+            json!({"action": "send", "to": "监控喵", "environment_id": null}),
+            json!({"action": "send", "to": "监控喵", "environment_id": ""}),
+            json!({"action": "send", "to": "监控喵", "environment_id": "   "}),
+            json!({"action": "send", "to": "监控喵", "environmentId": null}),
+            json!({"action": "send", "to": "监控喵", "environmentId": ""}),
+            json!({"action": "send", "to": "监控喵", "environment_id": "local"}),
+            json!({"action": "send", "to": "监控喵", "environment_id": "SELF"}),
+            json!({"action": "send", "to": "监控喵", "environment_id": self_id}),
+            json!({"action": "send", "to": "监控喵", "environmentId": self_id}),
+        ] {
+            assert_eq!(
+                parse_bot_send_environment_id(&local_case, Some(self_id)).unwrap(),
+                None,
+                "expected local routing for {local_case}"
+            );
+        }
+
+        assert_eq!(
+            parse_bot_send_environment_id(
+                &json!({"action": "send", "environment_id": remote_id}),
+                Some(self_id),
+            )
+            .unwrap(),
+            Some(remote_id)
+        );
+        assert_eq!(
+            parse_bot_send_environment_id(
+                &json!({"action": "send", "environmentId": remote_id}),
+                Some(self_id),
+            )
+            .unwrap(),
+            Some(remote_id)
+        );
+        assert_eq!(
+            parse_bot_send_environment_id(
+                &json!({"action": "send", "environment_id": remote_id, "environmentId": remote_id}),
+                Some(self_id),
+            )
+            .unwrap(),
+            Some(remote_id)
+        );
+        assert!(parse_bot_send_environment_id(
+            &json!({"action": "send", "environment_id": remote_id, "environmentId": other_id}),
+            Some(self_id),
+        )
+        .is_err());
+        assert!(parse_bot_send_environment_id(
+            &json!({"action": "send", "environment_id": "not-a-uuid"}),
+            Some(self_id),
+        )
+        .is_err());
+        assert!(parse_bot_send_environment_id(
+            &json!({"action": "send", "environment_id": 12345}),
+            Some(self_id),
+        )
+        .is_err());
+
+        let local_schema = bot_send_input_schema_with_remote(false);
+        assert!(local_schema["properties"].get("environment_id").is_none());
+        let remote_schema = bot_send_input_schema_with_remote(true);
+        assert!(remote_schema["properties"].get("environment_id").is_some());
+    }
+
+    #[test]
+    fn unified_reply_parameters_route_by_prefix_and_normalize_aliases() {
+        // 1. DM message routed via request_id + reply_kind aliases
+        let dm_via_peer_fields = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "request_id": "msg_dm_123",
+            "reply_kind": "completed",
+            "body": "已完成"
+        }))
+        .unwrap();
+        assert_eq!(
+            dm_via_peer_fields.resolve_reply_target().unwrap(),
+            ReplyTarget::Direct("msg_dm_123")
+        );
+        assert_eq!(
+            dm_via_peer_fields.resolve_direct_reply_kind().unwrap(),
+            DirectKind::Completed
+        );
+
+        let dm_needs_input = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "requestId": "msg_dm_456",
+            "replyKind": "needs_input",
+            "body": "请确认版本"
+        }))
+        .unwrap();
+        assert_eq!(
+            dm_needs_input.resolve_reply_target().unwrap(),
+            ReplyTarget::Direct("msg_dm_456")
+        );
+        assert_eq!(
+            dm_needs_input.resolve_direct_reply_kind().unwrap(),
+            DirectKind::FollowUp
+        );
+
+        let dm_failed = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_dm_789",
+            "kind": "failed",
+            "body": "权限不足"
+        }))
+        .unwrap();
+        assert_eq!(
+            dm_failed.resolve_direct_reply_kind().unwrap(),
+            DirectKind::Blocked
+        );
+
+        // Omitted kind/reply_kind defaults to DirectKind::Answer on DM
+        let dm_default = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_dm_000",
+            "body": "默认答复"
+        }))
+        .unwrap();
+        assert_eq!(
+            dm_default.resolve_direct_reply_kind().unwrap(),
+            DirectKind::Answer
+        );
+
+        // 2. Peer consultation routed via reply_to + kind aliases
+        let peer_via_dm_fields = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_peer_abc",
+            "kind": "answer",
+            "body": "检查通过"
+        }))
+        .unwrap();
+        assert_eq!(
+            peer_via_dm_fields.resolve_reply_target().unwrap(),
+            ReplyTarget::Peer("msg_peer_abc")
+        );
+        assert_eq!(
+            peer_via_dm_fields.resolve_peer_reply_kind().unwrap(),
+            PeerReplyKind::Completed
+        );
+
+        let peer_blocked = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "replyTo": "msg_peer_def",
+            "kind": "blocked",
+            "body": "依赖缺失"
+        }))
+        .unwrap();
+        assert_eq!(
+            peer_blocked.resolve_reply_target().unwrap(),
+            ReplyTarget::Peer("msg_peer_def")
+        );
+        assert_eq!(
+            peer_blocked.resolve_peer_reply_kind().unwrap(),
+            PeerReplyKind::Failed
+        );
+
+        let peer_ack = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_peer_ghi",
+            "kind": "acknowledged",
+            "body": "已收到"
+        }))
+        .unwrap();
+        assert_eq!(
+            peer_ack.resolve_peer_reply_kind().unwrap(),
+            PeerReplyKind::Accepted
+        );
+
+        // Omitted kind/reply_kind defaults to PeerReplyKind::Completed on peer
+        let peer_default = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "request_id": "msg_peer_jkl",
+            "body": "完成"
+        }))
+        .unwrap();
+        assert_eq!(
+            peer_default.resolve_peer_reply_kind().unwrap(),
+            PeerReplyKind::Completed
+        );
+
+        // 3. Conflicting reply_to vs request_id or kind vs reply_kind is rejected
+        let id_conflict = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_dm_1",
+            "request_id": "msg_peer_2",
+            "body": "冲突"
+        }))
+        .unwrap();
+        assert!(id_conflict.resolve_reply_target().is_err());
+
+        let kind_conflict = BotSendCallArgs::parse(&json!({
+            "action": "reply",
+            "reply_to": "msg_dm_1",
+            "kind": "answer",
+            "reply_kind": "failed",
+            "body": "冲突"
+        }))
+        .unwrap();
+        assert!(kind_conflict.resolve_direct_reply_kind().is_err());
     }
 }

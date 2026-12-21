@@ -1128,7 +1128,9 @@ mod tests {
         assert!(yml.contains("- insert:"));
         assert!(yml.contains("name: './kivio-dsh-bridge.mjs'"));
         assert!(yml.contains("id: kivio-dsh-jsonrpc-bridge"));
-        assert!(yml.contains("- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard"));
+        assert!(yml.contains(
+            "- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard"
+        ));
         assert!(!yml.contains("@deepseek-ai/dsh-tool-cordis/host"));
         assert!(yml.contains("name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'"));
         assert!(yml.contains("name: '@deepseek-ai/dsh-workspace'"));
@@ -1751,7 +1753,9 @@ mod tests {
             .expect_err("legacy DSH without chat.patch.yml should fail clearly");
         assert!(err.contains("0.2.2-rc.5"), "{err}");
         assert!(err.contains("0.3.0"), "{err}");
-        assert!(ensure_builtin_preset_available(dir.path(), Some("standard"), "0.2.2-rc.5").is_ok());
+        assert!(
+            ensure_builtin_preset_available(dir.path(), Some("standard"), "0.2.2-rc.5").is_ok()
+        );
 
         std::fs::write(presets.join("chat.patch.yml"), "- insert: []\n").unwrap();
         assert!(ensure_builtin_preset_available(dir.path(), Some("chat"), "0.3.0-rc.4").is_ok());

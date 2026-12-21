@@ -225,13 +225,7 @@ impl GitCacheStore {
         let resolved = self.repo_paths.get_or_load(
             workdir_key.clone(),
             || discover_repo_paths_uncached(trimmed),
-            |value| {
-                Some(if value.is_some() {
-                    pos_ttl
-                } else {
-                    neg_ttl
-                })
-            },
+            |value| Some(if value.is_some() { pos_ttl } else { neg_ttl }),
             |_| 128,
         )?;
         if let Some(ref paths) = resolved {
@@ -417,10 +411,12 @@ impl GitCacheStore {
 
             if include_static {
                 self.repo_paths.invalidate_where(matches_worktree);
-                self.remotes
-                    .invalidate_where(|key| affected_commons.contains(key) || matches_worktree(key));
-                self.default_branch
-                    .invalidate_where(|key| affected_commons.contains(key) || matches_worktree(key));
+                self.remotes.invalidate_where(|key| {
+                    affected_commons.contains(key) || matches_worktree(key)
+                });
+                self.default_branch.invalidate_where(|key| {
+                    affected_commons.contains(key) || matches_worktree(key)
+                });
             }
         }
     }
@@ -472,7 +468,10 @@ fn git_mutation_invalidation_level(args: &[&str]) -> Option<bool> {
         if token == "--" {
             return None;
         }
-        if matches!(token, "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+        if matches!(
+            token,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
             index += 2;
             continue;
         }
@@ -489,8 +488,12 @@ fn git_mutation_invalidation_level(args: &[&str]) -> Option<bool> {
             "checkout" | "switch" | "push" | "pull" | "fetch" | "merge" | "rebase" | "init" => {
                 Some(true)
             }
-            "branch" => (!next.is_empty() && !matches!(next, "--list" | "-l" | "-a" | "-r" | "--show-current")).then_some(true),
-            "remote" => (!next.is_empty() && !matches!(next, "-v" | "--verbose" | "show" | "get-url")).then_some(true),
+            "branch" => (!next.is_empty()
+                && !matches!(next, "--list" | "-l" | "-a" | "-r" | "--show-current"))
+            .then_some(true),
+            "remote" => (!next.is_empty()
+                && !matches!(next, "-v" | "--verbose" | "show" | "get-url"))
+            .then_some(true),
             "worktree" => (!matches!(next, "" | "list")).then_some(true),
             "tag" => (!next.is_empty() && !matches!(next, "-l" | "--list")).then_some(true),
             "config" => (!matches!(
@@ -3352,7 +3355,10 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs
     #[test]
     fn git_mutation_classifier_distinguishes_reads_from_writes() {
         assert_eq!(git_mutation_invalidation_level(&["status", "-z"]), None);
-        assert_eq!(git_mutation_invalidation_level(&["diff", "--numstat"]), None);
+        assert_eq!(
+            git_mutation_invalidation_level(&["diff", "--numstat"]),
+            None
+        );
         assert_eq!(
             git_mutation_invalidation_level(&["rev-parse", "--show-toplevel"]),
             None
@@ -3423,7 +3429,10 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs
 
         let (second_status, cmds2) = capture_git_commands(|| git_status_cached(&root).unwrap());
         assert_eq!(second_status.head, first_status.head);
-        assert!(cmds2.is_empty(), "cached status must spawn zero git calls: {cmds2:?}");
+        assert!(
+            cmds2.is_empty(),
+            "cached status must spawn zero git calls: {cmds2:?}"
+        );
 
         // 2. snapshot 区分 include_diff_stat=false 与 true 两个独立键。
         let (snap_false, cmds_false) =
@@ -3472,13 +3481,19 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs
 
         // 预热 status 缓存。
         let before_stage = git_status_cached(&root).unwrap();
-        assert!(before_stage.entries.iter().any(|e| e.path == "a.txt" && e.untracked));
+        assert!(before_stage
+            .entries
+            .iter()
+            .any(|e| e.path == "a.txt" && e.untracked));
 
         // 变更命令（stage -> commit -> create_branch）立即失效缓存。
         let staged = git_stage_sync(&root, "a.txt".into()).unwrap();
         assert!(staged.ok);
         let after_stage = git_status_cached(&root).unwrap();
-        assert!(after_stage.entries.iter().any(|e| e.path == "a.txt" && e.staged));
+        assert!(after_stage
+            .entries
+            .iter()
+            .any(|e| e.path == "a.txt" && e.staged));
 
         let committed = git_commit_sync(&root, "initial".into()).unwrap();
         assert!(committed.ok);
@@ -3489,7 +3504,10 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs
         let created = git_create_branch_sync(&root, "feat/cache".into(), None).unwrap();
         assert!(created.ok);
         let branches = git_cache_store().git_branch_refs(&root, false).unwrap();
-        assert!(branches.branches.iter().any(|b| b.name == "feat/cache" && b.current));
+        assert!(branches
+            .branches
+            .iter()
+            .any(|b| b.name == "feat/cache" && b.current));
 
         // 外部写入文件后：短 TTL 内仍命中旧缓存；收到 dock::watch fs 事件立即失效。
         let _ = git_status_cached(&root).unwrap();

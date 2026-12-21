@@ -8,12 +8,10 @@ use crate::external_agents::detection::{
 use crate::external_agents::discovery_state::EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION;
 use crate::external_agents::registry::{get_agent_def, AGENT_DEFS};
 use crate::external_agents::slash::{
-    cache_key, list_external_cli_slash_commands, workspace_command_key,
-    SLASH_COMMANDS_CACHE_TTL, SLASH_COMMANDS_EMPTY_CACHE_TTL,
+    cache_key, list_external_cli_slash_commands, workspace_command_key, SLASH_COMMANDS_CACHE_TTL,
+    SLASH_COMMANDS_EMPTY_CACHE_TTL,
 };
-use crate::external_agents::types::{
-    CachedAgentModels, DetectedAgent, ModelSource, SlashStrategy,
-};
+use crate::external_agents::types::{CachedAgentModels, DetectedAgent, ModelSource, SlashStrategy};
 use crate::external_agents::workspace::resolve_detection_cwd;
 use crate::state::AppState;
 
@@ -207,7 +205,10 @@ pub(crate) async fn refresh_single_availability(
     agent_id: &str,
 ) -> Option<DetectedAgent> {
     let def = get_agent_def(agent_id)?;
-    let _guard = state.external_discovery().acquire_availability_probe().await;
+    let _guard = state
+        .external_discovery()
+        .acquire_availability_probe()
+        .await;
     let discovery = state.external_discovery();
     let mut list = discovery
         .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
@@ -220,8 +221,9 @@ pub(crate) async fn refresh_single_availability(
     {
         crate::external_agents::spawn::invalidate_probe_cache(std::path::Path::new(prev_path));
     }
-    let updated =
-        crate::external_agents::detection::detect_availability_single(def).await.ok()?;
+    let updated = crate::external_agents::detection::detect_availability_single(def)
+        .await
+        .ok()?;
     if let Some(slot) = list.iter_mut().find(|agent| agent.id == agent_id) {
         *slot = updated.clone();
     } else if !list.is_empty() {
@@ -603,9 +605,8 @@ pub async fn chat_list_external_cli_slash_commands(
 ) -> Result<serde_json::Value, String> {
     let cwd = super::slash::picker_cwd(&app, conversation_id.as_deref(), project_id.as_deref())?;
     let def = get_agent_def(&agent_id);
-    let cacheable = def.is_some_and(|d| {
-        !matches!(d.slash_strategy, SlashStrategy::None | SlashStrategy::Dsh)
-    });
+    let cacheable =
+        def.is_some_and(|d| !matches!(d.slash_strategy, SlashStrategy::None | SlashStrategy::Dsh));
 
     let mut persist_target: Option<(std::path::PathBuf, String)> = None;
     let mut warm_in_memory_or_live = false;
@@ -613,7 +614,8 @@ pub async fn chat_list_external_cli_slash_commands(
     if cacheable {
         let cwd_text = cwd.to_string_lossy();
         let snapshot_key = slash_snapshot_key(&agent_id, &cwd_text);
-        let snapshot_paths = external_cli_snapshot_paths(&app, &state, SLASH_COMMANDS_SNAPSHOT_FILE);
+        let snapshot_paths =
+            external_cli_snapshot_paths(&app, &state, SLASH_COMMANDS_SNAPSHOT_FILE);
         let discovery = state.external_discovery();
         let revision = super::overrides::launch_revision(&agent_id);
         let has_live = revision.is_some_and(|rev| {
@@ -673,9 +675,11 @@ pub async fn chat_list_external_cli_slash_commands(
             .await?;
     if supports && !commands.is_empty() && !warm_in_memory_or_live {
         if let Some((path, snapshot_key)) = persist_target {
-            state
-                .external_discovery()
-                .save_slash_commands_snapshot(&path, snapshot_key, commands.clone());
+            state.external_discovery().save_slash_commands_snapshot(
+                &path,
+                snapshot_key,
+                commands.clone(),
+            );
         }
     }
     Ok(serde_json::json!({

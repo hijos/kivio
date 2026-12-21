@@ -558,9 +558,9 @@ impl WorkspaceSearchIndexCache {
     }
 
     fn sweep_idle_locked(&self, inner: &mut SearchIndexInner, now: Instant) {
-        inner
-            .entries
-            .retain(|_, record| now.saturating_duration_since(record.last_accessed) < self.idle_ttl);
+        inner.entries.retain(|_, record| {
+            now.saturating_duration_since(record.last_accessed) < self.idle_ttl
+        });
     }
 
     fn evict_overflow_locked(&self, inner: &mut SearchIndexInner) {
@@ -627,12 +627,8 @@ impl WorkspaceSearchIndexCache {
                     };
                     #[cfg(test)]
                     self.build_count.fetch_add(1, Ordering::SeqCst);
-                    let built = build_workspace_index(
-                        workdir,
-                        show_hidden,
-                        self.max_entries,
-                        watch_before,
-                    );
+                    let built =
+                        build_workspace_index(workdir, show_hidden, self.max_entries, watch_before);
                     let watch_after = watch::watch_snapshot(workdir);
                     let result = built.map(Arc::new);
                     {
@@ -1241,11 +1237,7 @@ fn fs_rename_impl(
     }
     fs::rename(&source, &target).map_err(|e| format!("重命名失败：{e}"))?;
     let from_logical = from_rel.to_string_lossy().replace('\\', "/");
-    invalidate_after_fs_mutation(
-        workdir,
-        &[from_logical.as_str(), to_logical.as_str()],
-        true,
-    );
+    invalidate_after_fs_mutation(workdir, &[from_logical.as_str(), to_logical.as_str()], true);
     Ok(FsWriteResponse {
         path: to_logical,
         kind: kind.to_string(),
@@ -2177,12 +2169,8 @@ mod tests {
 
         // 2. 有 watcher 但超出空闲淘汰时长时自动释放并重建。
         watch::set_watched_for_test(&workdir, true);
-        let idle_cache = WorkspaceSearchIndexCache::new(
-            3,
-            4,
-            Duration::from_millis(40),
-            Duration::from_secs(3),
-        );
+        let idle_cache =
+            WorkspaceSearchIndexCache::new(3, 4, Duration::from_millis(40), Duration::from_secs(3));
         let capped =
             fs_search_with_cache(&idle_cache, &workdir, "item".into(), None, Some(false)).unwrap();
         assert!(capped.truncated, "index entry cap must mark truncated");
@@ -2289,7 +2277,10 @@ mod tests {
         watch::record_watch_activity(&workdir, true, false, &["logo.svg".to_string()], false);
         assert_eq!(
             project_icon_cached(&workdir).unwrap(),
-            Some(format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg2)))
+            Some(format!(
+                "data:image/svg+xml;base64,{}",
+                STANDARD.encode(svg2)
+            ))
         );
 
         fs::remove_dir_all(&workdir).ok();

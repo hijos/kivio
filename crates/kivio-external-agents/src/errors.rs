@@ -80,6 +80,8 @@ pub const ACP_COMPACT_NOT_ADVERTISED: &str = "ACP compact command not advertised
 pub const CODEX_TERMINAL_COMMAND_PREFIX: &str = "Codex terminal-only command: ";
 pub const ACP_CONTENT_REFUSED_PREFIX: &str = "ACP content refused: ";
 pub const DSH_CONTENT_REFUSED_PREFIX: &str = "dsh CONTENT_REFUSED: ";
+pub const ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE: &str =
+    "Antigravity upstream model catalog unavailable";
 
 /// These host-side rejections occur before dispatch. The resident session can serve the next turn.
 pub fn command_rejection(raw: &str, name: &str) -> Option<String> {
@@ -282,11 +284,14 @@ fn detect_kind(
         || hay.contains("connection reset by peer")
         || hay.contains("broken pipe")
         || hay.contains("unexpected eof")
+        || raw.contains(ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE)
         || hay
             .lines()
             .any(|line| line.contains("request failed:") && line.trim_end().ends_with(": eof"))
     {
         ExternalAgentErrorKind::Transport
+    } else if hay.contains("unknown model id") {
+        ExternalAgentErrorKind::Protocol
     } else if hay.contains("exited")
         || hay.contains("eof")
         || matches!(exit_code, Some(code) if code != 0)
@@ -514,9 +519,15 @@ pub fn classify_with_delivery(
                 format!("{name} 握手或响应超时。可能是网络缓慢或 CLI 无响应，请稍后重试。")
             }
         }
-        ExternalAgentErrorKind::Transport => format!(
-            "{name} 的模型流式响应中途断开，本轮未完成。通常是模型中转站、上游服务或网络连接暂时异常，请重试。"
-        ),
+        ExternalAgentErrorKind::Transport => {
+            if raw.contains(ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE) {
+                format!("{name} 启动时未能拉取上游模型目录，请检查网络或代理后重试。")
+            } else {
+                format!(
+                    "{name} 的模型流式响应中途断开，本轮未完成。通常是模型中转站、上游服务或网络连接暂时异常，请重试。"
+                )
+            }
+        }
         ExternalAgentErrorKind::Exited => match (possibly_sent, exit_code) {
             (false, Some(code)) => format!(
                 "{name} 进程在发送前意外退出（退出码 {code}），本轮消息尚未发出。请确认 CLI 可正常启动后重试。"
@@ -561,6 +572,10 @@ pub fn classify_with_delivery(
             {
                 // 0.158：flex 服务档当前没有容量。
                 format!("{name} 的 Flex 服务档暂时不可用，请稍后重试或切换服务档。")
+            } else if lower.contains("unknown model id") {
+                format!(
+                    "{name} 当前无法识别所选模型，可能是上游模型目录拉取失败或该模型已下线，请重试或在设置中重新选择模型。"
+                )
             } else {
                 format!("{name} 通信出错，请重试；若持续失败请检查 CLI 版本与登录状态。")
             }
@@ -1180,5 +1195,41 @@ mod tests {
         );
         assert_eq!(config.kind, ExternalAgentErrorKind::Configuration);
         assert_eq!(config.user_message.matches("尚未发").count(), 1);
+    }
+
+    #[test]
+    fn antigravity_catalog_unavailable_and_unknown_model_do_not_blame_login() {
+        let catalog = classify_with_delivery(
+            ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE,
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(catalog.kind, ExternalAgentErrorKind::Transport);
+        assert!(catalog.user_message.contains("本轮消息尚未发出"));
+        assert!(catalog.user_message.contains("模型目录"));
+        assert!(!catalog.user_message.contains("登录"));
+
+        // If stderr indicates expired auth during catalog fetch, Auth still wins.
+        let catalog_auth = classify_with_delivery(
+            ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE,
+            None,
+            "Authentication expired. Please log back in.",
+            "antigravity",
+            false,
+        );
+        assert_eq!(catalog_auth.kind, ExternalAgentErrorKind::Auth);
+
+        let unknown = classify_with_delivery(
+            "Unknown model ID: gemini-4-neon",
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(unknown.kind, ExternalAgentErrorKind::Protocol);
+        assert!(unknown.user_message.contains("无法识别所选模型"));
+        assert!(!unknown.user_message.contains("登录"));
     }
 }

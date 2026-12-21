@@ -6264,13 +6264,14 @@ fn restore_bot_send_receipt(app: &AppHandle, conversation_id: &str, record: &mut
     let Some(args) = antigravity_mcp_arguments(&record.name, input, "bot_send") else {
         return;
     };
-    if !matches!(args["action"].as_str(), Some("send" | "reply" | "create")) {
+    let action = args["action"].as_str();
+    if !matches!(action, Some("send" | "reply" | "create")) {
         return;
     }
     let Some(bots) = crate::bots::try_service(app) else {
         return;
     };
-    if args["action"].as_str() == Some("reply") {
+    if action == Some("reply") {
         if let Some(request_id) = args["request_id"].as_str() {
             if let Some(receipt) = crate::bots::peer::restore_work_reply_receipt(
                 app,
@@ -6283,15 +6284,72 @@ fn restore_bot_send_receipt(app: &AppHandle, conversation_id: &str, record: &mut
             }
         }
     }
+    let chat = crate::chat::storage::load_conversation(app, conversation_id).ok();
+    let bot_id = chat.as_ref().and_then(|c| c.bot_id.clone());
+
+    // Work-chat `bot_send(action="send")` (when the calling conversation is not a Bot topic).
+    if action == Some("send") && bot_id.is_none() {
+        if let Ok(parsed) = crate::bots::tools::BotSendCallArgs::parse(args) {
+            if let (Some(to), Some(purpose), Some(subject), Some(body), Ok(destination)) = (
+                parsed.to.as_deref(),
+                parsed.purpose.as_deref(),
+                parsed.subject.as_deref(),
+                parsed.body.as_deref(),
+                parsed.destination(),
+            ) {
+                if let Some(receipt) = crate::bots::peer::restore_work_send_receipt(
+                    &bots.store,
+                    conversation_id,
+                    to,
+                    purpose,
+                    subject,
+                    body,
+                    &destination,
+                ) {
+                    if let Ok(value) = serde_json::to_value(receipt) {
+                        input["kivioMcpResult"] = value;
+                    }
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(bot_id) = bot_id else {
+        return;
+    };
     let Some(key) = args["operation_key"].as_str() else {
         return;
     };
-    let Some(bot_id) = crate::chat::storage::load_conversation(app, conversation_id)
-        .ok()
-        .and_then(|chat| chat.bot_id)
-    else {
-        return;
-    };
+
+    // Cross-device `bot_send(action="send", environment_id=...)` receipt restoration.
+    if action == Some("send")
+        && (args.get("environment_id").is_some() || args.get("environmentId").is_some())
+    {
+        let self_env = crate::peer_handoff::ensure_service(app)
+            .ok()
+            .map(|svc| svc.store().environment_id());
+        if let Ok(Some(_remote_env)) =
+            crate::bots::tools::parse_bot_send_environment_id(args, self_env)
+        {
+            let operation = crate::bots::remote::digest(&[conversation_id, &bot_id, key]);
+            if let Some(receipt) = crate::bots::remote::restore_remote_send_receipt(
+                app,
+                &bots.store,
+                conversation_id,
+                &bot_id,
+                &operation,
+                args["to"].as_str().unwrap_or_default(),
+                args["purpose"].as_str().unwrap_or("question"),
+                args["subject"].as_str().unwrap_or_default(),
+            ) {
+                input["kivioMcpResult"] = receipt;
+                return;
+            }
+        }
+    }
+
     if let Ok(Some(message)) = bots
         .store
         .direct_operation_receipt(conversation_id, &bot_id, key)
@@ -6517,18 +6575,39 @@ fn apply_external_tool_result(
     record.completed_at = Some(now);
 }
 
-fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
+const ACP_WRAPPED_PRESERVED_TOOLS: &[&str] = &[
+    "bot_send",
+    "kivio_schedule_webhook",
+    "schedule",
+    "delegate_task",
+    "kivio_thread_launch",
+    "create_threads",
+    "kivio_thread_transfer",
+];
+
+fn acp_wrapped_kivio_tool(input: &serde_json::Value) -> bool {
     if !matches!(
         input["sessionUpdate"].as_str(),
         Some("tool_call" | "tool_call_update")
     ) {
         return false;
     }
+    let is_preserved = |tool: &str| ACP_WRAPPED_PRESERVED_TOOLS.contains(&tool);
     let raw = &input["rawInput"];
     let grok = &input["_meta"]["x.ai/tool"];
     if grok["namespace"] == "grok_build" && grok["name"] == "use_tool" {
-        return raw["tool_name"] == "Kivio-server__tool_call"
-            && raw["tool_input"]["name"] == "schedule";
+        if raw["tool_name"] == "Kivio-server__tool_call" {
+            return raw["tool_input"]["name"].as_str().is_some_and(is_preserved);
+        }
+        if let Some(tool_name) = raw["tool_name"].as_str() {
+            let suffix = tool_name
+                .strip_prefix("Kivio-server__")
+                .or_else(|| tool_name.strip_prefix("kivio__"));
+            if suffix.is_some_and(is_preserved) {
+                return true;
+            }
+        }
+        return false;
     }
     // Gemini's generated ID repeats the dispatcher name before a timestamp and index.
     let qualified_id = input["toolCallId"]
@@ -6544,10 +6623,13 @@ fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
         return false;
     }
     if !raw.is_null() {
-        return raw["name"] == "schedule";
+        return raw["name"].as_str().is_some_and(is_preserved);
     }
     input["title"].as_str().is_some_and(|title| {
-        title == "tool_call(name: schedule)" || title.starts_with("tool_call(name: schedule,")
+        title
+            .strip_prefix("tool_call(name: ")
+            .and_then(|rest| rest.split([' ', ',', ')']).next())
+            .is_some_and(is_preserved)
     })
 }
 
@@ -6586,7 +6668,7 @@ fn preserve_kivio_mcp_result(
         Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
         name => name,
     };
-    if !acp_wrapped_schedule(input)
+    if !acp_wrapped_kivio_tool(input)
         && !matches!(
             name,
             Some(
@@ -6596,6 +6678,7 @@ fn preserve_kivio_mcp_result(
                     | "create_threads"
                     | "kivio_thread_transfer"
                     | "schedule"
+                    | "kivio_schedule_webhook"
                     | "kivio_web_search"
                     | "kivio_web_fetch"
                     | "kivio_knowledge_search"
@@ -7754,6 +7837,40 @@ mod tests {
         assert_eq!(
             grok_delegate.structured_content.as_ref().unwrap()["kivioMcpResult"],
             delegate_receipt
+        );
+
+        // Wrapped ACP `kivio_schedule_webhook` & `bot_send` receipts must also be preserved.
+        let webhook_receipt = serde_json::json!({"ok": true, "webhookId": "wh_1"});
+        let mut wrapped_webhook = render_test_record(
+            "tool_call",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1700000000_0",
+                "rawInput": { "name": "kivio_schedule_webhook", "arguments": { "action": "create" } }
+            }),
+        );
+        preserve_kivio_mcp_result(&mut wrapped_webhook, &webhook_receipt.to_string(), None);
+        assert_eq!(
+            wrapped_webhook.structured_content.as_ref().unwrap()["kivioMcpResult"],
+            webhook_receipt
+        );
+
+        let bot_receipt = serde_json::json!({"receiptKind": "remote_bot_send", "operation": "op1"});
+        let mut grok_bot = render_test_record(
+            "use_tool",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "use_tool"}},
+                "rawInput": {
+                    "tool_name": "Kivio-server__tool_call",
+                    "tool_input": { "name": "bot_send", "arguments": { "action": "send" } }
+                }
+            }),
+        );
+        preserve_kivio_mcp_result(&mut grok_bot, &bot_receipt.to_string(), None);
+        assert_eq!(
+            grok_bot.structured_content.as_ref().unwrap()["kivioMcpResult"],
+            bot_receipt
         );
     }
 

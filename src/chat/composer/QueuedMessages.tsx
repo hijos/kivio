@@ -32,30 +32,33 @@ export function QueuedMessages({
               id: message.id, role: 'user', content: message.content, timestamp: 0,
               attachments: message.attachments,
             }} />
-            {!submitted && (
-              <div className="flex flex-wrap items-center justify-end gap-1 pb-2 text-xs text-neutral-500">
-                <Clock3 size={12} aria-hidden="true" />
-                <span role="status">{message.needsReview
-                  ? lang === 'zh' ? '发送结果尚未确认，请先查看原对话，避免重复发送。' : 'Delivery is unconfirmed. Check the original conversation before retrying.'
-                  : message.steerRejected ? t.chatSteerRejected : message.followUpRejected ? t.chatFollowUpRejected : t.chatQueuedWaiting}</span>
-                {message.botDirectReply && <span className="max-w-full truncate" title={message.botDirectReply.label}>{message.botDirectReply.label}</span>}
-                {onInsert && !message.needsReview && message.kind !== 'compact' && (
-                  <IconButton size="xs" variant="ghost" label={t.chatQueueInsert}
-                    title={insertEnabled ? t.chatQueueInsert : t.chatQueueInsertUnavailable}
-                    disabled={!insertEnabled} onClick={() => onInsert(message.id)}>
-                    <ArrowUp size={13} />
-                  </IconButton>
-                )}
-                {onRestore && (
-                  <IconButton size="xs" variant="ghost" label={t.chatQueueRestore}
-                    onClick={() => onRestore(message.id)}><Pencil size={13} /></IconButton>
-                )}
-                {onRemove && (
-                  <IconButton size="xs" variant="ghost" label={t.chatQueueRemove}
-                    onClick={() => onRemove(message.id)}><X size={13} /></IconButton>
-                )}
-              </div>
-            )}
+            {!submitted && (() => {
+              const statusText = message.needsReview
+                ? lang === 'zh' ? '发送结果尚未确认，请先查看原对话，避免重复发送。' : 'Delivery is unconfirmed. Check the original conversation before retrying.'
+                : message.steerRejected ? t.chatSteerRejected : message.followUpRejected ? t.chatFollowUpRejected : t.chatQueuedWaiting
+              return (
+                <div className="flex min-w-0 items-center justify-end gap-1 pb-2 text-xs text-neutral-500">
+                  <Clock3 size={12} className="shrink-0" aria-hidden="true" />
+                  <span role="status" className="min-w-0 truncate whitespace-nowrap" title={statusText}>{statusText}</span>
+                  {message.botDirectReply && <span className="max-w-[40%] shrink-0 truncate whitespace-nowrap" title={message.botDirectReply.label}>· {message.botDirectReply.label}</span>}
+                  {onInsert && !message.needsReview && message.kind !== 'compact' && (
+                    <span className="shrink-0"><IconButton size="xs" variant="ghost" label={t.chatQueueInsert}
+                      title={insertEnabled ? t.chatQueueInsert : t.chatQueueInsertUnavailable}
+                      disabled={!insertEnabled} onClick={() => onInsert(message.id)}>
+                      <ArrowUp size={13} />
+                    </IconButton></span>
+                  )}
+                  {onRestore && (
+                    <span className="shrink-0"><IconButton size="xs" variant="ghost" label={t.chatQueueRestore}
+                      onClick={() => onRestore(message.id)}><Pencil size={13} /></IconButton></span>
+                  )}
+                  {onRemove && (
+                    <span className="shrink-0"><IconButton size="xs" variant="ghost" label={t.chatQueueRemove}
+                      onClick={() => onRemove(message.id)}><X size={13} /></IconButton></span>
+                  )}
+                </div>
+              )
+            })()}
           </div>
         )
       })}

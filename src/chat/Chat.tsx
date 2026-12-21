@@ -1984,7 +1984,7 @@ const ChatEditor = memo(function ChatEditor({
       } else {
         unlisten = dispose
       }
-    })
+    }).catch(() => {})
     return () => {
       cancelled = true
       unlisten?.()
@@ -2563,11 +2563,13 @@ const ChatEditor = memo(function ChatEditor({
       if (!cancelled) void drainExternalSends()
     }))
     // 2) 窗口获得焦点 —— 覆盖复用窗口被重新唤起、以及冷启动时就绪事件丢失的情况
-    register(
-      getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-        if (!cancelled && focused) void drainExternalSends()
-      }),
-    )
+    if (isTauriRuntime()) {
+      register(
+        getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+          if (!cancelled && focused) void drainExternalSends()
+        }),
+      )
+    }
 
     return () => {
       cancelled = true
@@ -2854,6 +2856,21 @@ const ChatEditor = memo(function ChatEditor({
     setDevicesOpen({ initialBot, inbox })
   }, [closeMobileDrawer])
   const navigateDevice = useCallback((target: DeviceWorkbenchTarget) => {
+    if (target.kind === 'conversation' && target.environmentId === view.environmentId) {
+      closeMobileDrawer()
+      setDevicesOpen(null)
+      runAfterLeavingEditors(() => {
+        if (popoutOwner.owns(target.id)) {
+          markConversationRead(target.id)
+          void chatApi.focusConversationPopout(target.id)
+          occupyConversationInMain(target.id, currentConversationRef.current)
+          return
+        }
+        markConversationRead(target.id)
+        void handleSelectConversation(target.id)
+      }, { restoreCurrentRoute: false })
+      return
+    }
     const hash = target.kind === 'schedule' ? scheduleHash(target.id)
       : target.kind === 'project' || target.kind === 'set' ? '#chat?' + target.kind + '=' + encodeURIComponent(target.id)
         : conversationHash(target.kind === 'bot' ? target.homeConversationId ?? null : target.id)
@@ -2869,8 +2886,11 @@ const ChatEditor = memo(function ChatEditor({
       } catch {
         notifyError(uiLang === 'zh' ? '目标设备不可用，请重新连接。' : 'Reconnect the target device first.')
       }
-    })
-  }, [closeMobileDrawer, navigationProbe, pendingPanel, runAfterLeavingEditors, uiLang])
+    }, { restoreCurrentRoute: false })
+  }, [
+    chatApi, closeMobileDrawer, handleSelectConversation, markConversationRead, navigationProbe,
+    occupyConversationInMain, pendingPanel, popoutOwner, runAfterLeavingEditors, uiLang, view.environmentId,
+  ])
 
   const inbox = useContext(DeviceInboxContext)
   const viewedTopic = chatView === 'conversation' && !conversationOccupied && !devicesOpen && !resuming
@@ -3605,6 +3625,7 @@ const ChatEditor = memo(function ChatEditor({
       showTab={dock.showTab}
       onRender={onChatPerfProfiler}
       lang={uiLang}
+      ownerEnvironmentId={view.environmentId}
       currentConversationId={currentConversation?.id}
       generatingConversationIds={generatingConversationIds}
       waitingConversations={interactionSnapshot.waitingConversations}

@@ -4,7 +4,7 @@ import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
-import { DelegationOrigin } from './subagents/DelegationConversationStatus'
+import { DelegationOrigin, DelegationPendingQuestionsBanner } from './subagents/DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import { conversationHash, getRouteConversationId } from './chatRoutes'
@@ -303,26 +303,28 @@ export const ChatConversationPane = memo(function ChatConversationPane({
                   <div className="flex-1" />
                 ) : (
                   <>
-                    {hookWarning && hookWarning.conversationId === currentConversationId && (
-                      <div className="chat-content-inset flex items-start gap-2 px-4 pt-2">
-                        <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
-                          <span className="min-w-0 flex-1">
-                            {i18n[lang].chatHookFailed
-                              .replace('{name}', hookWarning.hookName || hookWarning.event)
-                              .replace('{event}', hookWarning.event)}
-                            {` — ${hookWarning.message}`}
-                          </span>
-                          <IconButton
-                            size="xs"
-                            variant="ghost"
-                            label={i18n[lang].chatHookDismiss}
-                            onClick={onDismissHookWarning}
-                          >
-                            <X size={12} />
-                          </IconButton>
+                    {hookWarning && hookWarning.conversationId === currentConversationId && (() => {
+                      const hookText = `${i18n[lang].chatHookFailed
+                        .replace('{name}', hookWarning.hookName || hookWarning.event)
+                        .replace('{event}', hookWarning.event)} · ${hookWarning.message}`
+                      return (
+                        <div className="chat-content-inset flex items-center gap-2 px-4 pt-2">
+                          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
+                            <span className="min-w-0 flex-1 truncate whitespace-nowrap" title={hookText}>
+                              {hookText}
+                            </span>
+                            <IconButton
+                              size="xs"
+                              variant="ghost"
+                              label={i18n[lang].chatHookDismiss}
+                              onClick={onDismissHookWarning}
+                            >
+                              <X size={12} />
+                            </IconButton>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      )
+                    })()}
 
                     {importedHistoryStale && (
                       <div className="chat-content-inset flex justify-center px-4 pt-2">
@@ -352,6 +354,13 @@ export const ChatConversationPane = memo(function ChatConversationPane({
               {awaitingConversation && <ConversationLoadingState lang={lang} onRetry={retry} />}
             </div>
 
+            {!awaitingConversation && (
+              <DelegationPendingQuestionsBanner
+                conversationId={currentConversationId}
+                lang={lang}
+                onOpenConversation={messageListProps.onOpenConversation}
+              />
+            )}
             {!awaitingConversation && pendingSlot}
             {!awaitingConversation && syncStatus}
             {!awaitingConversation ? (

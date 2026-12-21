@@ -133,9 +133,9 @@ pub fn claim(store: &BotStore, operation: &str) -> Result<Option<Request>, Strin
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let request = tx
             .query_row(
-                "SELECT target_bot,target_home,purpose,original_body FROM bot_workbench_transfers w
+                "SELECT w.target_bot,w.target_home,w.purpose,w.original_body FROM bot_workbench_transfers w
              JOIN bot_remote_receipts r USING(operation)
-             WHERE operation=?1 AND phase='ready' AND original_body IS NOT NULL",
+             WHERE operation=?1 AND r.phase='ready' AND w.original_body IS NOT NULL",
                 [operation],
                 |row| {
                     Ok(Request::Send {
@@ -145,6 +145,10 @@ pub fn claim(store: &BotStore, operation: &str) -> Result<Option<Request>, Strin
                         purpose: row.get(2)?,
                         subject: SUBJECT.into(),
                         body: row.get(3)?,
+                        from_bot_id: None,
+                        from_bot_name: None,
+                        from_bot_avatar: None,
+                        from_bot_color: None,
                     })
                 },
             )
@@ -181,7 +185,7 @@ pub fn original_context(store: &BotStore, operation: &str) -> Result<String, Str
 pub fn receipts(store: &BotStore, operation: Option<&str>) -> Result<Vec<Value>, String> {
     store.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT request_id,operation,bot,conversation,environment,target_bot,target_home,purpose,created_at,phase
+            "SELECT w.request_id,operation,r.bot,r.conversation,r.environment,w.target_bot,w.target_home,w.purpose,r.created_at,r.phase
              FROM bot_workbench_transfers w JOIN bot_remote_receipts r USING(operation)
              WHERE ?1 IS NULL OR operation=?1 ORDER BY r.rowid DESC LIMIT 100"
         ).map_err(|e|e.to_string())?;

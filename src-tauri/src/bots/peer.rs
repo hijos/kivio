@@ -240,6 +240,9 @@ async fn advance_mail(
         if job.status == QueueStatus::Completed {
             if request {
                 finish_request_turn(store, mail, job.response.as_deref().unwrap_or_default())?;
+                if super::remote::is_remote_message(&mail.request_id) {
+                    super::direct::changed(app, &mail.request_id);
+                }
             } else {
                 finish_mail(store, mail, None)?;
             }

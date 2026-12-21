@@ -810,16 +810,74 @@ impl ShellStateStore {
             let status_str = row_obj.get("status").and_then(Value::as_str);
             match (explicit_running, status_str) {
                 (Some(true), _)
-                | (
-                    None,
-                    Some("running" | "waiting_for_approval" | "waiting_for_input"),
-                ) => {
+                | (None, Some("running" | "waiting_for_approval" | "waiting_for_input")) => {
                     running.insert(id);
                 }
                 (Some(false), _) | (None, Some("idle")) => {
                     running.remove(&id);
                 }
                 _ => {}
+            }
+        }
+        let mut out: Vec<String> = running.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Scans retained `shell_events` in chronological order and returns any bot IDs
+    /// whose latest persisted shell projection still reports `runningCount > 0`,
+    /// allowing host startup to append authoritative idle `bot.updated` events.
+    pub fn stale_running_bot_ids(&self) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock();
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT aggregate_id, event_type, payload_json
+                 FROM shell_events
+                 WHERE aggregate_kind = 'bot'
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|e| format!("prepare stale running shell bot scan: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query stale running shell bot events: {e}"))?;
+
+        let mut running = HashSet::new();
+        for item in rows {
+            let (id, event_type, payload_json) =
+                item.map_err(|e| format!("read stale running bot row: {e}"))?;
+            if id.is_empty() {
+                continue;
+            }
+            let lower = event_type.to_ascii_lowercase();
+            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            if lower.ends_with("deleted")
+                || lower.ends_with("removed")
+                || payload.get("deleted").and_then(Value::as_bool) == Some(true)
+            {
+                running.remove(&id);
+                continue;
+            }
+            let row_obj = payload
+                .get("bot")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if let Some(count) = row_obj
+                .get("runningCount")
+                .or_else(|| row_obj.get("running_count"))
+                .and_then(Value::as_u64)
+            {
+                if count > 0 {
+                    running.insert(id);
+                } else {
+                    running.remove(&id);
+                }
             }
         }
         let mut out: Vec<String> = running.into_iter().collect();
@@ -1654,5 +1712,83 @@ mod tests {
             )
             .unwrap();
         assert!(store.stale_running_conversation_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_running_bot_ids_detects_leftovers_and_clears_after_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShellStateStore::open_isolated(dir.path()).unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_stuck",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_stuck", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_idle",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_idle", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_idle",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_idle", "runningCount": 0 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_deleted",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_deleted", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_deleted",
+                "bot.deleted",
+                serde_json::json!({ "id": "bot_deleted", "deleted": true }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            store.stale_running_bot_ids().unwrap(),
+            vec!["bot_stuck".to_owned()]
+        );
+
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_stuck",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_stuck", "runningCount": 0 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(store.stale_running_bot_ids().unwrap().is_empty());
     }
 }

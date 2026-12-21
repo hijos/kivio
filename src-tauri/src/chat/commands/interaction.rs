@@ -214,6 +214,10 @@ async fn stop_generation(
     conversation_id: &str,
     target: StopTarget,
 ) -> Result<Option<StopOutcome>, String> {
+    let cascade_delegations = matches!(
+        target,
+        StopTarget::User(UserStopScope::Generation) | StopTarget::Run(_) | StopTarget::Conversation
+    );
     let app_for_stop = app.clone();
     let stopped_id = conversation_id.to_owned();
     let repository = crate::chat::repository::repository(app);
@@ -282,6 +286,10 @@ async fn stop_generation(
     let Some((goal, fence_result)) = stopped else {
         return Ok(None);
     };
+    if cascade_delegations {
+        crate::chat::orchestration::cancel_delegated_children_for_parent(app, conversation_id)
+            .await;
+    }
     let goal_result = match goal {
         Ok(Some(goal)) => pause_stopped_goal(app, conversation_id, &goal).await,
         Ok(None) => Ok(()),
@@ -1488,7 +1496,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
             | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
             | "enterplanmode" | "shell" | "apply_patch" | "glob" | "grep" | "powershell"
-            | "pwsh" | "run_code" | "exec_command" | "commandexecution" | "mcp tool approval"),
+            | "pwsh" | "run_code" | "exec_command" | "commandexecution"
+            | "mcp tool approval"),
             _,
         ) => name,
         (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,

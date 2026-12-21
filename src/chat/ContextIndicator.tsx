@@ -166,7 +166,7 @@ export function ContextIndicator({
   const displayMetric = reportedTokens == null && contextWindowTokens == null
     ? '—'
     : `${reportedTokens == null ? '—' : formatTokens(reportedTokens)}/${windowPart}`
-      + (usageRatio == null ? '' : ` (${percentFormat.format(usageRatio)})`)
+      + (usageRatio == null ? '' : ` · ${percentFormat.format(usageRatio)}`)
   const sourceLabel = reportedTokens == null
     ? ''
     : (usesLastRequestUsage ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextUsageLastPrompt)

@@ -104,49 +104,91 @@ fn build_shell_row_for_item(
     }
 }
 
-/// Reconciles any conversations left `isRunning: true` in `shell_state.sqlite` across
-/// an unclean host exit or restart before new turns begin.
+/// Reconciles any conversations (`isRunning: true`) or bots (`runningCount > 0`)
+/// left running in `shell_state.sqlite` across an unclean host exit or restart
+/// before new turns begin.
 pub(crate) async fn reconcile_shell_after_startup(
     app: &AppHandle,
     gateway: &Arc<RemoteWebGateway>,
 ) {
-    let stale_ids = match gateway.kivio_link().shell().stale_running_conversation_ids() {
-        Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return,
+    match gateway
+        .kivio_link()
+        .shell()
+        .stale_running_conversation_ids()
+    {
+        Ok(stale_ids) if !stale_ids.is_empty() => {
+            let wanted: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
+            let existing = crate::chat::repository::repository(app)
+                .list_by_ids(app, wanted)
+                .await
+                .unwrap_or_default();
+            let existing_ids: std::collections::HashSet<String> =
+                existing.iter().map(|item| item.id.clone()).collect();
+            if !existing.is_empty() {
+                record_shell_conversations_upserted(app, &existing);
+            }
+            for missing_id in stale_ids {
+                if existing_ids.contains(&missing_id) {
+                    continue;
+                }
+                let _ = gateway.kivio_link().shell().record_event(
+                    ShellAggregateKind::Conversation,
+                    &missing_id,
+                    "conversation.run_cancelled",
+                    json!({
+                        "id": missing_id,
+                        "conversationId": missing_id,
+                        "isRunning": false,
+                        "status": "idle",
+                        "waitKind": null,
+                    }),
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+        Ok(_) => {}
         Err(err) => {
             eprintln!("Failed to scan stale running shell conversations: {err}");
-            return;
         }
-    };
-    let wanted: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
-    let existing = crate::chat::repository::repository(app)
-        .list_by_ids(app, wanted)
-        .await
-        .unwrap_or_default();
-    let existing_ids: std::collections::HashSet<String> =
-        existing.iter().map(|item| item.id.clone()).collect();
-    if !existing.is_empty() {
-        record_shell_conversations_upserted(app, &existing);
     }
-    for missing_id in stale_ids {
-        if existing_ids.contains(&missing_id) {
-            continue;
+
+    match gateway.kivio_link().shell().stale_running_bot_ids() {
+        Ok(stale_bot_ids) if !stale_bot_ids.is_empty() => {
+            let Some(bots) = crate::bots::try_service(app) else {
+                return;
+            };
+            let Ok(snapshot) = bots.snapshot() else {
+                return;
+            };
+            let by_id: std::collections::HashMap<&str, &crate::bots::types::BotSummary> = snapshot
+                .bots
+                .iter()
+                .map(|summary| (summary.bot.id.as_str(), summary))
+                .collect();
+            for bot_id in stale_bot_ids {
+                if let Some(summary) = by_id.get(bot_id.as_str()) {
+                    if let Ok(payload) = serde_json::to_value(summary) {
+                        let _ = gateway.kivio_link().shell().record_event(
+                            ShellAggregateKind::Bot,
+                            &bot_id,
+                            "bot.updated",
+                            payload,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                } else {
+                    record_shell_bot_deleted(app, &bot_id);
+                }
+            }
         }
-        let _ = gateway.kivio_link().shell().record_event(
-            ShellAggregateKind::Conversation,
-            &missing_id,
-            "conversation.run_cancelled",
-            json!({
-                "id": missing_id,
-                "conversationId": missing_id,
-                "isRunning": false,
-                "status": "idle",
-                "waitKind": null,
-            }),
-            false,
-            false,
-            false,
-        );
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("Failed to scan stale running shell bots: {err}");
+        }
     }
 }
 

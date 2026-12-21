@@ -112,10 +112,14 @@ describe('Device workbench', () => {
       ready: Promise.resolve({ workspaceWatch: true }), probe,
     })
     const sidebar = observeDeviceWorkbench(getSharedEnvironmentRegistry(), () => {}, 'sidebar')
+    await waitFor(() => {
+      expect(invokeOnEnvironment).toHaveBeenCalledWith('pc', 'chat_get_conversations', { offset: 0, limit: 80, sidebar: true })
+    })
     sidebar.dispose()
     expect(probe).not.toHaveBeenCalled()
     open()
     const route = await screen.findByText(/Link · 4\.0\.6 · \d+ ms/)
+    expect(invokeOnEnvironment).toHaveBeenCalledWith('pc', 'chat_get_conversations', { offset: 0, limit: 150 })
     expect(route.closest('[title]')?.getAttribute('title')).toContain('Live file updates')
     expect(probe).toHaveBeenCalledOnce()
     act(() => devices.offline())
@@ -379,5 +383,59 @@ describe('Device workbench', () => {
       { ...entry, id: 'c', workspaceRoot: '/repo', repositoryIdentity: repo },
       { ...entry, id: 'd', workspaceRoot: '/other', repositoryIdentity: repo },
     ])).toHaveLength(4)
+  })
+
+  it('excludes paused failed tasks from inbox, filters archived/deleted notifications, and localizes Chinese running badges', async () => {
+    catalog()
+    vi.mocked(invokeOnEnvironment).mockImplementation(((id: string, cmd: string) => {
+      if (cmd === 'scheduled_tasks_snapshot') {
+        return Promise.resolve({
+          tasks: [
+            { id: 'paused-fail', name: '已暂停故障任务', enabled: false, lastRunStatus: 'failed' },
+            { id: 'active-run', name: '定时巡检', enabled: true },
+          ],
+          liveRuns: id === 'pc' ? [{ taskId: 'active-run', status: 'running' }] : [],
+        })
+      }
+      if (cmd === 'chat_get_conversations') {
+        return Promise.resolve({
+          conversations: [
+            { id: 'topic', title: 'Shared' },
+            { id: 'archived-conv', title: '已归档会话', archived: true },
+          ],
+        })
+      }
+      return read(id, cmd)
+    }) as typeof invokeOnEnvironment)
+
+    const center = createDeviceInbox()
+    const pc = {
+      items: [
+        { id: 'n-ok', conversationId: 'topic', kind: 'completed' as const, createdAt: Date.now(), read: false },
+        { id: 'n-arch', conversationId: 'archived-conv', kind: 'completed' as const, createdAt: Date.now(), read: false },
+        { id: 'n-del', conversationId: 'deleted-conv', kind: 'completed' as const, createdAt: Date.now(), read: false },
+      ],
+      unread: 3,
+      notificationsEnabled: false,
+    }
+    vi.spyOn(center, 'snapshot').mockReturnValue({ feeds: new Map([['pc', pc]]), unread: 3 })
+
+    render(
+      <DeviceInboxContext.Provider value={center}>
+        <DeviceWorkbench lang="zh" initialInbox onNavigate={vi.fn()} onClose={vi.fn()} />
+      </DeviceInboxContext.Provider>,
+    )
+
+    // Active conversation notification is kept; archived & deleted notifications are filtered out
+    expect(await screen.findByRole('button', { name: /Shared.*回复完成/ })).toBeVisible()
+    expect(screen.queryByText('已归档会话')).toBeNull()
+    expect(screen.queryByText('未命名对话')).toBeNull()
+    // Paused failed task is NOT pushed into Inbox
+    expect(screen.queryByText('已暂停故障任务')).toBeNull()
+
+    // Tasks tab shows localized "运行中" badge instead of hardcoded "Running"
+    fireEvent.click(button(/^任务$/))
+    expect(await screen.findByText('运行中')).toBeVisible()
+    expect(screen.queryByText('Running')).toBeNull()
   })
 })

@@ -462,7 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn native_sent_pushes_enqueue_e2ee_dismissal_on_read_or_resolve_without_affecting_browser_webpush() {
+    fn native_sent_pushes_enqueue_e2ee_dismissal_on_read_or_resolve_without_affecting_browser_webpush(
+    ) {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE notifications (
@@ -490,7 +491,9 @@ mod tests {
 
         let jobs = due(&db, i64::MAX).unwrap();
         assert_eq!(jobs.len(), 2);
-        assert!(jobs.iter().all(|j| j.dismiss && j.kind == "dismiss" && j.generation == "native_gen"));
+        assert!(jobs
+            .iter()
+            .all(|j| j.dismiss && j.kind == "dismiss" && j.generation == "native_gen"));
         let ids: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         assert!(ids.contains("n_done") && ids.contains("n_ask"));
     }

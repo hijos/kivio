@@ -85,7 +85,7 @@ describe('AgentInspector shared runtime catalog', () => {
     expect(await screen.findByText('扫描失败，请重试')).toBeInTheDocument()
     const retryBtn = screen.getByRole('button', { name: '重试' })
     // Bound unavailable CLI stays visible instead of being dropped
-    expect(screen.getByRole('radio', { name: /Codex（当前不可用）/ })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /Codex · 当前不可用/ })).toBeInTheDocument()
 
     // Clicking Retry re-runs detection and populates detected external CLIs
     fireEvent.click(retryBtn)

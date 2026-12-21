@@ -19,9 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use kivio_host_core::sqlite::{
-    open_owned_rw, OwnedSqliteOptions, DEFAULT_WAL_CACHE_SIZE_KIB,
-};
+use kivio_host_core::sqlite::{open_owned_rw, OwnedSqliteOptions, DEFAULT_WAL_CACHE_SIZE_KIB};
 use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 
 use crate::types::{Conversation, ConversationListItem};
@@ -286,9 +284,11 @@ fn with_search_index<T>(
             Err(err) if is_corruption_or_schema_error(&err) => {
                 *slot = None;
                 remove_sqlite_files(&path);
-                let mut conn = open_verified_connection(&path)
-                    .map_err(|rebuild_err| format!("rebuild search index after {err}: {rebuild_err}"))?;
-                let retry = op(&mut conn).map_err(|retry_err| format!("search index retry: {retry_err}"))?;
+                let mut conn = open_verified_connection(&path).map_err(|rebuild_err| {
+                    format!("rebuild search index after {err}: {rebuild_err}")
+                })?;
+                let retry = op(&mut conn)
+                    .map_err(|retry_err| format!("search index retry: {retry_err}"))?;
                 *slot = Some(CachedSearchConn { path, conn });
                 Ok(retry)
             }
@@ -307,8 +307,9 @@ fn with_search_index<T>(
             Err(err) if is_corruption_or_schema_error(&err) => {
                 drop(conn);
                 remove_sqlite_files(&path);
-                let mut rebuilt = open_verified_connection(&path)
-                    .map_err(|rebuild_err| format!("rebuild search index after {err}: {rebuild_err}"))?;
+                let mut rebuilt = open_verified_connection(&path).map_err(|rebuild_err| {
+                    format!("rebuild search index after {err}: {rebuild_err}")
+                })?;
                 op(&mut rebuilt).map_err(|retry_err| format!("search index retry: {retry_err}"))
             }
             Err(err) => Err(format!("search index query: {err}")),
@@ -416,7 +417,9 @@ fn query_body_token(conn: &Connection, token_lower: &str) -> rusqlite::Result<Ha
 
 fn load_indexed_revisions(conn: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
     let mut stmt = conn.prepare_cached(SELECT_REVISIONS_SQL)?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
     let mut map = HashMap::new();
     for row in rows {
         let (id, rev) = row?;
@@ -550,7 +553,13 @@ mod tests {
         search_conversations, write_conversation_file, ConversationIndex, ConversationSearchScope,
     };
 
-    fn make_conv(id: &str, revision: u64, title: &str, content: &str, reasoning: Option<&str>) -> Conversation {
+    fn make_conv(
+        id: &str,
+        revision: u64,
+        title: &str,
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> Conversation {
         let mut msg = serde_json::json!({
             "id": format!("msg_{id}"),
             "role": "assistant",
@@ -587,7 +596,13 @@ mod tests {
             let persisted = write_conversation_file(&root, conv.clone()).unwrap();
             rows.push(ConversationListItem::from(&persisted));
         }
-        save_index(&root, &ConversationIndex { conversations: rows }).unwrap();
+        save_index(
+            &root,
+            &ConversationIndex {
+                conversations: rows,
+            },
+        )
+        .unwrap();
     }
 
     fn assert_fts_integrity(root: &Path) {
@@ -636,41 +651,75 @@ mod tests {
             "AI 配置在 C:\\Users\\alice 且提到 foo-bar:baz",
             None,
         );
-        let c3 = make_conv("conv_other", 1, "无关会话", "completely unrelated body", None);
+        let c3 = make_conv(
+            "conv_other",
+            1,
+            "无关会话",
+            "completely unrelated body",
+            None,
+        );
         persist_with_index(&root, &[c1, c2, c3]);
 
         // 3+ char CJK substring via FTS5 trigram
-        let hits = search_conversations(&root, "知识库", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits =
+            search_conversations(&root, "知识库", 10, &ConversationSearchScope::All, || false)
+                .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_cjk");
         assert_eq!(hits[0].match_field, "content");
 
         // Mixed ASCII + <3 char CJK across reasoning
-        let hits = search_conversations(&root, "wasm 加载", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits = search_conversations(
+            &root,
+            "wasm 加载",
+            10,
+            &ConversationSearchScope::All,
+            || false,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_cjk");
         assert_eq!(hits[0].match_field, "reasoning");
 
         // Non-ASCII Unicode case folding (Cyrillic)
-        let hits = search_conversations(&root, "привет", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits =
+            search_conversations(&root, "привет", 10, &ConversationSearchScope::All, || false)
+                .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_cjk");
 
         // FTS5 punctuation / operators safely quoted
-        let hits = search_conversations(&root, "foo-bar:baz", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits = search_conversations(
+            &root,
+            "foo-bar:baz",
+            10,
+            &ConversationSearchScope::All,
+            || false,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_short");
 
-        let hits = search_conversations(&root, r"c:\users\alice", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits = search_conversations(
+            &root,
+            r"c:\users\alice",
+            10,
+            &ConversationSearchScope::All,
+            || false,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_short");
 
         // Short (<3 char) ASCII and CJK queries fall back cleanly with zero recall loss
-        let hits = search_conversations(&root, "ai", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits =
+            search_conversations(&root, "ai", 10, &ConversationSearchScope::All, || false).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_short");
 
-        let hits = search_conversations(&root, "配置", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits =
+            search_conversations(&root, "配置", 10, &ConversationSearchScope::All, || false)
+                .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_short");
 
@@ -685,7 +734,14 @@ mod tests {
         persist_with_index(&root, &[conv.clone()]);
 
         // Verify initial row exists in FTS5
-        let hits = search_conversations(&root, "alpha_token_v1", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits = search_conversations(
+            &root,
+            "alpha_token_v1",
+            10,
+            &ConversationSearchScope::All,
+            || false,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
 
         // Update body + title (revision 2) via write_conversation_file
@@ -695,12 +751,25 @@ mod tests {
         persist_with_index(&root, &[conv.clone()]);
 
         assert!(
-            search_conversations(&root, "alpha_token_v1", 10, &ConversationSearchScope::All, || false)
-                .unwrap()
-                .is_empty(),
+            search_conversations(
+                &root,
+                "alpha_token_v1",
+                10,
+                &ConversationSearchScope::All,
+                || false
+            )
+            .unwrap()
+            .is_empty(),
             "old body text must be removed on incremental update"
         );
-        let hits = search_conversations(&root, "beta_token_v2", 10, &ConversationSearchScope::All, || false).unwrap();
+        let hits = search_conversations(
+            &root,
+            "beta_token_v2",
+            10,
+            &ConversationSearchScope::All,
+            || false,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, "conv_sync");
 
@@ -860,13 +929,7 @@ mod tests {
             "这里分析知识库同步与本地检索",
             None,
         );
-        let c2 = make_conv(
-            "conv_beta",
-            1,
-            "日常记录",
-            "Kivio 支持 AI 配置",
-            None,
-        );
+        let c2 = make_conv("conv_beta", 1, "日常记录", "Kivio 支持 AI 配置", None);
         persist_with_index(&root, &[c1, c2]);
 
         // Cross-field multi-token: "kivio" in title, "知识库" in body
@@ -920,18 +983,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let good = make_conv("conv_good", 1, "Good", "surviving_keyword_hit", None);
-        let mut bad_row = ConversationListItem::from(&make_conv(
-            "conv_bad",
-            1,
-            "Bad",
-            "placeholder",
-            None,
-        ));
+        let mut bad_row =
+            ConversationListItem::from(&make_conv("conv_bad", 1, "Bad", "placeholder", None));
         bad_row.updated_at = 9999; // Ranked ahead of conv_good
 
         let persisted_good = write_conversation_file(&root, good).unwrap();
         let bad_path = conversations_dir(&root).unwrap().join("conv_bad.json");
-        fs::write(&bad_path, r#"{"id":"conv_bad","messages":[{"content":"surviving_keyword_hit""#).unwrap();
+        fs::write(
+            &bad_path,
+            r#"{"id":"conv_bad","messages":[{"content":"surviving_keyword_hit""#,
+        )
+        .unwrap();
         save_index(
             &root,
             &ConversationIndex {
@@ -979,14 +1041,11 @@ mod tests {
         ];
         let live_ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
         let refs: Vec<&ConversationListItem> = items.iter().collect();
-        let filter = FtsBodyFilter::prepare(
-            &root,
-            &live_ids,
-            &refs,
-            &["unique_trigram_target"],
-            &|| false,
-        )
-        .expect("FTS5 filter should activate for >=3 char token");
+        let filter =
+            FtsBodyFilter::prepare(&root, &live_ids, &refs, &["unique_trigram_target"], &|| {
+                false
+            })
+            .expect("FTS5 filter should activate for >=3 char token");
         assert!(filter.might_match_body("conv_hit", &["unique_trigram_target"]));
         assert!(!filter.might_match_body("conv_miss", &["unique_trigram_target"]));
 

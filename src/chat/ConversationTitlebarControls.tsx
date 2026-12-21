@@ -274,63 +274,81 @@ function ConversationTitlebarControlsBody({
             )}
           </span>
         ) : isBotConversation ? (
-          bot ? (
-            showDockTab ? (
-              <button
-                type="button"
-                data-bot-titlebar-pill
-                onClick={() => showDockTab('bot_items')}
-                title={
-                  bot.soulSummary
-                    ? `${bot.name} — ${bot.soulSummary}`
-                    : zh
-                      ? `${bot.name} · 打开数字员工面板`
-                      : `${bot.name} · Open Bot panel`
-                }
-                aria-label={zh ? `${bot.name}，打开数字员工面板` : `${bot.name}, open Bot panel`}
-                className={`${chatTitlebarPillButtonClass} max-w-full min-w-0 gap-2 px-2 text-[var(--text)]`}
-                data-tauri-drag-region="false"
-              >
-                <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
-                <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
-                  {bot.name}
-                </span>
-                {bot.paused && (
-                  <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
-                    {zh ? '已暂停' : 'Paused'}
+          <>
+            {bot ? (
+              showDockTab ? (
+                <button
+                  type="button"
+                  data-bot-titlebar-pill
+                  onClick={() => showDockTab('bot_items')}
+                  title={
+                    bot.soulSummary
+                      ? `${bot.name} — ${bot.soulSummary}`
+                      : zh
+                        ? `${bot.name} · 打开数字员工面板`
+                        : `${bot.name} · Open Bot panel`
+                  }
+                  aria-label={zh ? `${bot.name}，打开数字员工面板` : `${bot.name}, open Bot panel`}
+                  className={`${chatTitlebarPillButtonClass} max-w-full min-w-0 gap-2 px-2 text-[var(--text)]`}
+                  data-tauri-drag-region="false"
+                >
+                  <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                  <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                    {bot.name}
                   </span>
-                )}
-              </button>
+                  {bot.paused && (
+                    <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
+                      {zh ? '已暂停' : 'Paused'}
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <div
+                  data-bot-titlebar-pill
+                  className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text)]"
+                  data-tauri-drag-region="false"
+                >
+                  <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                  <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                    {bot.name}
+                  </span>
+                  {bot.paused && (
+                    <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
+                      {zh ? '已暂停' : 'Paused'}
+                    </span>
+                  )}
+                </div>
+              )
             ) : (
               <div
                 data-bot-titlebar-pill
-                className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text)]"
+                className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text-muted)]"
                 data-tauri-drag-region="false"
+                title={fallbackBotLabel}
               >
-                <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                <Bot size={16} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
                 <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
-                  {bot.name}
+                  {fallbackBotLabel}
                 </span>
-                {bot.paused && (
-                  <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
-                    {zh ? '已暂停' : 'Paused'}
-                  </span>
-                )}
               </div>
-            )
-          ) : (
-            <div
-              data-bot-titlebar-pill
-              className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text-muted)]"
-              data-tauri-drag-region="false"
-              title={fallbackBotLabel}
-            >
-              <Bot size={16} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
-              <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
-                {fallbackBotLabel}
-              </span>
-            </div>
-          )
+            )}
+            {showDeviceIdentity && (
+              <div className="shrink-0" data-tauri-drag-region="false">
+                <DeviceEmblem
+                  environmentId={view.environmentId}
+                  allIds={deviceAllIds}
+                  label={deviceLabel}
+                  online={deviceOnline}
+                  size={20}
+                  hitSize={28}
+                  showTooltip
+                  tooltipSide="bottom"
+                  className="chat-execution-device"
+                  testId="titlebar-device-emblem"
+                />
+              </div>
+            )}
+          </>
         ) : (
           <>
             <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">

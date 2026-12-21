@@ -126,7 +126,10 @@ pub(crate) async fn chat_get_conversations(
     };
     let state = app.state::<AppState>();
     let running_conversation_ids = state.chat_protocol().running_conversation_ids();
-    let running_set: HashSet<&str> = running_conversation_ids.iter().map(String::as_str).collect();
+    let running_set: HashSet<&str> = running_conversation_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let pending_interactions = state.chat_protocol().pending_interaction_refs();
     let mut conversations = serde_json::to_value(conversations).map_err(|e| e.to_string())?;
     if let Some(items) = conversations.as_array_mut() {

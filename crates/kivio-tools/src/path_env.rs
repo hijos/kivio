@@ -47,9 +47,9 @@
 //! On Linux this module compiles to just the shared pure helpers, which are
 //! unused there (the platform entry points are `#[cfg]`-gated to their OS).
 
+use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::collections::HashSet;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -251,7 +251,11 @@ fn resolve_shell_env_cache_path(
     system_cache_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if let Some(raw) = kivio_data_dir_env.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(raw).join("cache").join(SHELL_ENV_CACHE_FILENAME));
+        return Some(
+            PathBuf::from(raw)
+                .join("cache")
+                .join(SHELL_ENV_CACHE_FILENAME),
+        );
     }
     system_cache_dir.map(|dir| {
         dir.join(kivio_host_core::APP_IDENTIFIER)
@@ -282,12 +286,8 @@ pub fn load_shell_env_cache(
         return None;
     }
     // Defense-in-depth: re-enforce allowlist on read even if disk file was tampered with.
-    snapshot.env = filter_allowlisted_env(
-        snapshot
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-    );
+    snapshot.env =
+        filter_allowlisted_env(snapshot.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     if snapshot.env.is_empty() {
         return None;
     }
@@ -361,9 +361,7 @@ fn apply_cached_non_path_env(env: &BTreeMap<String, String>, inherited_keys: &Ha
             continue;
         }
         if matches!(key.as_str(), "LANG" | "LC_CTYPE") {
-            let current_is_utf8 = std::env::var(key)
-                .ok()
-                .is_some_and(|v| locale_is_utf8(&v));
+            let current_is_utf8 = std::env::var(key).ok().is_some_and(|v| locale_is_utf8(&v));
             if current_is_utf8 && !locale_is_utf8(value) {
                 continue;
             }
@@ -660,16 +658,18 @@ fn login_shell_env() -> Option<BTreeMap<String, String>> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_login_shell_env(shell: &str, timeout: std::time::Duration) -> Option<BTreeMap<String, String>> {
+fn read_login_shell_env(
+    shell: &str,
+    timeout: std::time::Duration,
+) -> Option<BTreeMap<String, String>> {
     use crate::proc::NoConsoleWindow;
     use std::process::{Command, Stdio};
 
     // Spawn the login+interactive shell so it sources rc files, then emit env
     // inside explicit markers. Only strictly allowlisted keys are parsed; all
     // other keys are discarded immediately.
-    let script = format!(
-        "printf '{ENV_CAPTURE_BEGIN}\\n'; /usr/bin/env; printf '{ENV_CAPTURE_END}\\n'"
-    );
+    let script =
+        format!("printf '{ENV_CAPTURE_BEGIN}\\n'; /usr/bin/env; printf '{ENV_CAPTURE_END}\\n'");
     let mut cmd = Command::new(shell);
     cmd.args(["-l", "-i", "-c", &script])
         .stdin(Stdio::null())
@@ -1758,7 +1758,10 @@ mod tests {
             filtered.get("PATH").map(String::as_str),
             Some("/opt/homebrew/bin:/usr/bin")
         );
-        assert_eq!(filtered.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(
+            filtered.get("LANG").map(String::as_str),
+            Some("en_US.UTF-8")
+        );
         assert_eq!(
             filtered.get("HTTP_PROXY").map(String::as_str),
             Some("http://127.0.0.1:7890")
@@ -1890,7 +1893,10 @@ mod tests {
         });
         std::fs::write(&cache_path, tampered.to_string()).unwrap();
         let sanitized = load_shell_env_cache(&cache_path, &fingerprint).expect("sanitized hit");
-        assert_eq!(sanitized.env.get("PATH").map(String::as_str), Some("/ok/bin"));
+        assert_eq!(
+            sanitized.env.get("PATH").map(String::as_str),
+            Some("/ok/bin")
+        );
         assert!(!sanitized.env.contains_key("AWS_SECRET_ACCESS_KEY"));
 
         // Wrong schemaVersion invalidates
@@ -1937,9 +1943,8 @@ mod tests {
         );
         assert!(!parsed.contains_key("API_KEY"));
 
-        let invalid_path = format!(
-            "{ENV_CAPTURE_BEGIN}\nPATH=not a valid windows path\n{ENV_CAPTURE_END}\n"
-        );
+        let invalid_path =
+            format!("{ENV_CAPTURE_BEGIN}\nPATH=not a valid windows path\n{ENV_CAPTURE_END}\n");
         assert!(parse_profile_env_output(&invalid_path).is_none());
     }
 

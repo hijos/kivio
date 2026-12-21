@@ -1849,16 +1849,23 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             ON bot_item_links(kind, ref);
 
         CREATE TABLE IF NOT EXISTS bot_requests (
-            message_id       TEXT PRIMARY KEY,
-            root_key         TEXT NOT NULL,
-            from_bot_id      TEXT REFERENCES bots(id) ON DELETE SET NULL,
-            to_bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-            purpose          TEXT NOT NULL CHECK(purpose IN ('question','handoff','status')),
-            depth            INTEGER NOT NULL,
-            send_key         TEXT,
-            awaiting         INTEGER NOT NULL DEFAULT 0,
-            outcome          TEXT CHECK(outcome IN ('answered','delivered','dropped')),
-            created_at       INTEGER NOT NULL
+            message_id        TEXT PRIMARY KEY,
+            root_key          TEXT NOT NULL,
+            from_bot_id       TEXT REFERENCES bots(id) ON DELETE SET NULL,
+            to_bot_id         TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            purpose           TEXT NOT NULL CHECK(purpose IN ('question','handoff','status')),
+            depth             INTEGER NOT NULL,
+            send_key          TEXT,
+            awaiting          INTEGER NOT NULL DEFAULT 0,
+            outcome           TEXT CHECK(outcome IN ('answered','delivered','dropped')),
+            created_at        INTEGER NOT NULL,
+            sender_bot_id     TEXT,
+            sender_bot_name   TEXT,
+            sender_bot_avatar TEXT,
+            sender_bot_color  TEXT,
+            sender_env_id     TEXT,
+            sender_env_label  TEXT,
+            subject           TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
             ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
@@ -1900,7 +1907,18 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             bot TEXT NOT NULL,
             phase TEXT NOT NULL,
             next_check INTEGER NOT NULL,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            to_bot_id TEXT,
+            to_bot_name TEXT,
+            to_bot_avatar TEXT,
+            to_bot_color TEXT,
+            peer_label TEXT,
+            purpose TEXT,
+            subject TEXT,
+            body TEXT,
+            reply_body TEXT,
+            reply_kind TEXT,
+            replied_at INTEGER
         );
         DROP INDEX IF EXISTS idx_bot_remote_pending;
         DROP INDEX IF EXISTS idx_bot_remote_poll;
@@ -1985,6 +2003,96 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             "tool_policy_json",
             "ALTER TABLE bots ADD COLUMN tool_policy_json TEXT",
         ),
+        (
+            "bot_remote_receipts",
+            "to_bot_id",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN to_bot_id TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "to_bot_name",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN to_bot_name TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "to_bot_avatar",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN to_bot_avatar TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "to_bot_color",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN to_bot_color TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "peer_label",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN peer_label TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "purpose",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN purpose TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "subject",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN subject TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "body",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN body TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "reply_body",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN reply_body TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "reply_kind",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN reply_kind TEXT",
+        ),
+        (
+            "bot_remote_receipts",
+            "replied_at",
+            "ALTER TABLE bot_remote_receipts ADD COLUMN replied_at INTEGER",
+        ),
+        (
+            "bot_requests",
+            "sender_bot_id",
+            "ALTER TABLE bot_requests ADD COLUMN sender_bot_id TEXT",
+        ),
+        (
+            "bot_requests",
+            "sender_bot_name",
+            "ALTER TABLE bot_requests ADD COLUMN sender_bot_name TEXT",
+        ),
+        (
+            "bot_requests",
+            "sender_bot_avatar",
+            "ALTER TABLE bot_requests ADD COLUMN sender_bot_avatar TEXT",
+        ),
+        (
+            "bot_requests",
+            "sender_bot_color",
+            "ALTER TABLE bot_requests ADD COLUMN sender_bot_color TEXT",
+        ),
+        (
+            "bot_requests",
+            "sender_env_id",
+            "ALTER TABLE bot_requests ADD COLUMN sender_env_id TEXT",
+        ),
+        (
+            "bot_requests",
+            "sender_env_label",
+            "ALTER TABLE bot_requests ADD COLUMN sender_env_label TEXT",
+        ),
+        (
+            "bot_requests",
+            "subject",
+            "ALTER TABLE bot_requests ADD COLUMN subject TEXT",
+        ),
     ] {
         let found: bool = conn
             .query_row(
@@ -1998,6 +2106,12 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
                 .map_err(|e| format!("migrate {table} {column} column: {e}"))?;
         }
     }
+    conn.execute_batch(
+        "DROP VIEW IF EXISTS bot_work_requests;
+         CREATE VIEW bot_work_requests AS
+             SELECT * FROM bot_requests WHERE from_bot_id IS NULL AND root_key GLOB 'work_request_*';",
+    )
+    .map_err(|e| format!("refresh bot_work_requests view: {e}"))?;
 
     let links_sql: Option<String> = conn
         .query_row(

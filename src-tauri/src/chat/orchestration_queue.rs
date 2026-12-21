@@ -1648,6 +1648,24 @@ impl OrchestrationQueue {
         })
     }
 
+    pub(super) fn pending_delegated_task_ids_for_owner(&self, owner: &str) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        let waiting = snapshot.pending_child_parents().collect::<HashSet<_>>();
+        let mut ids = Vec::new();
+        for thread in snapshot.threads.values().filter(|t| t.owner == owner) {
+            for message in &thread.messages {
+                if message.owner == owner
+                    && message.is_delegation()
+                    && (message.status.is_pending() || waiting.contains(message.id.as_str()))
+                {
+                    ids.push(message.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
     pub(super) fn pending_delegation_parents(&self) -> BTreeSet<String> {
         let state = self.state.lock().unwrap();
         let snapshot = &state.snapshot;
@@ -2690,7 +2708,14 @@ impl OrchestrationQueue {
         Ok(())
     }
 
-    pub(crate) fn on_child_question_resolved(&self, _app: &AppHandle, interaction_id: &str) {
+    pub(crate) fn on_child_question_resolved(&self, app: &AppHandle, interaction_id: &str) {
+        if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+            app_state
+                .chat_runtime()
+                .retract_steering_matching(|conv_id, message| {
+                    message.id == question_wake_message_id(conv_id, interaction_id)
+                });
+        }
         let mut state = self.state.lock().unwrap();
         let has_match = state
             .snapshot
@@ -3714,14 +3739,7 @@ const COMPLETION_SUFFIX: &str = " has ended. Read task_status for the result.";
 
 /// Older wakes have no source field, but their persisted message ID is derived from the task.
 pub(super) fn local_completion_task_id<'a>(id: &str, content: &'a str) -> Option<&'a str> {
-    let line = content
-        .strip_prefix(LOCAL_COMPLETION_PREFIX)?
-        .lines()
-        .next()?;
-    let task = line
-        .strip_suffix(COMPLETION_SUFFIX)
-        .or_else(|| line.strip_suffix(" has ended."))?;
-    (completion_message_id(task) == id).then_some(task)
+    kivio_chat_core::util::local_completion_task_id(id, content)
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
@@ -5572,6 +5590,158 @@ pub(crate) mod tests {
             .unwrap();
         assert!(settled.is_delegation());
         assert!(settled.wakes_parent());
+    }
+
+    #[tokio::test]
+    async fn resolved_child_question_retracts_pending_mailbox_steer_and_queued_wake() {
+        use crate::chat::agent::SteeringMessage;
+        use crate::host::{AppHandle, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_path_buf());
+        let state = crate::state::test_app_state();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        app.manage(state);
+        app.manage(queue);
+
+        let app_state = app.state::<crate::state::AppState>();
+        let queue = app.state::<OrchestrationQueue>();
+
+        // 1. Start an active generation on parent and inject both a child-question mailbox steer
+        //    and an unrelated user steer.
+        let (generation, run_id) = app_state
+            .chat_runtime()
+            .admit_reply("parent_conv", |_| "run_parent".into())
+            .unwrap();
+        let interaction_id = "ask_42";
+        let q_steer_id = question_wake_message_id("parent_conv", interaction_id);
+        assert!(app_state.chat_runtime().push_steering(
+            "parent_conv",
+            SteeringMessage::new(q_steer_id.clone(), "Child asked a question").unwrap(),
+        ));
+        assert!(app_state.chat_runtime().push_steering(
+            "parent_conv",
+            SteeringMessage::new("user_steer_1".into(), "Keep working").unwrap(),
+        ));
+
+        // 2. Also queue a fallback question wake in OrchestrationQueue for the same interaction.
+        let scope = format!("{QUESTION_SCOPE_PREFIX}grant_1:child_1:task_1:{interaction_id}");
+        let (queued_wake, _) = queue
+            .save_submission(
+                QUESTION_WAKE_OWNER,
+                "parent_conv",
+                "Child asked a question",
+                Some("question-wake:parent_conv:ask_42"),
+                Some(scope),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued_wake.status, QueueStatus::Queued);
+
+        // 3. User answers the child's question directly -> on_child_question_resolved must retract
+        //    the stale question mailbox steer (preserving unrelated steers) AND cancel the queued wake.
+        queue.on_child_question_resolved(&app, interaction_id);
+
+        let remaining = app_state
+            .chat_runtime()
+            .take_steering_for_generation("parent_conv", generation);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "user_steer_1");
+
+        let wake_after = queue.get(QUESTION_WAKE_OWNER, &queued_wake.id).unwrap();
+        assert_eq!(wake_after.status, QueueStatus::Cancelled);
+
+        app_state
+            .chat_runtime()
+            .finish_reply_generation("parent_conv", &run_id, generation);
+    }
+
+    #[tokio::test]
+    async fn parent_stop_cascades_cancellation_to_active_orchestration_children() {
+        use crate::chat::repository::{repository, ConversationRepository};
+        use crate::host::{AppHandle, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_path_buf());
+        let state = crate::state::test_app_state();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        app.manage(state);
+        app.manage(queue);
+        app.manage(ConversationRepository::default());
+
+        let parent = serde_json::from_value(serde_json::json!({
+            "id": "conv_parent_stop",
+            "title": "Parent",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app).create(&app, parent).await.unwrap();
+
+        let queue = app.state::<OrchestrationQueue>();
+        let admitted = queue
+            .admit_child(
+                "conv_parent_stop",
+                "scope_1",
+                None,
+                Some(ChildTask {
+                    text: "Run slow analysis".into(),
+                    request_id: Some("req_child_1".into()),
+                    options: "{}".into(),
+                    wake_grant: Some("grant_parent".into()),
+                    inputs: Default::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        let child = serde_json::from_value(serde_json::json!({
+            "id": admitted.id,
+            "title": "Child",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app).create(&app, child).await.unwrap();
+        let published = queue
+            .publish_child(&admitted, None, None)
+            .unwrap()
+            .expect("published child task");
+
+        let app_state = app.state::<crate::state::AppState>();
+        let (child_gen, child_run_id) = app_state
+            .chat_runtime()
+            .admit_reply(&admitted.id, |_| "run_child".into())
+            .unwrap();
+        let pending_before = queue.pending_delegated_task_ids_for_owner("conv_parent_stop");
+        assert_eq!(pending_before, vec![published.id.clone()]);
+
+        // User cancels the parent conversation -> must cascade cancel to delegated child task!
+        crate::chat::commands::interaction::chat_cancel_stream(
+            app.clone(),
+            "conv_parent_stop".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let child_task = queue.get("conv_parent_stop", &published.id).unwrap();
+        assert_eq!(child_task.status, QueueStatus::Cancelled);
+        assert!(child_task.wake_grant.is_none());
+        assert!(queue
+            .pending_delegated_task_ids_for_owner("conv_parent_stop")
+            .is_empty());
+
+        app_state
+            .chat_runtime()
+            .finish_reply_generation(&admitted.id, &child_run_id, child_gen);
     }
 }
 

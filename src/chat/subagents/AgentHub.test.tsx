@@ -1,7 +1,9 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, within } from '@testing-library/react'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
-import { SubagentSidebar, SubagentTaskList } from './AgentHub'
+import { LangContext } from '../../components/i18n'
+import { DelegationTaskListRow, SubagentSidebar, SubagentTaskList } from './AgentHub'
+import { resetPeerThreadViewerStoreForTests, usePeerThreadViewerTarget } from '../devices/peerThreadViewerStore'
 import { onDockSubagentRequest } from '../dock/dockPreview'
 import type { SubagentRoster, SubagentTranscriptPage, SubagentView } from '../../generated/chatProtocol'
 
@@ -48,7 +50,7 @@ describe('subagent tasks', () => {
     expect(screen.getByText('Scout')).toBeVisible()
     expect(screen.getByText('Reviewer')).not.toBeVisible()
     expect(screen.queryByText('已休眠')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByText(/Finished/))
+    fireEvent.click(screen.getByText(/已结束/))
     expect(screen.getByText('Reviewer')).toBeVisible()
     roster = { agents: [agent('Scout', { status: 'idle' }), agent('Reviewer', { status: 'parked' })], runningCount: 0 }
     view.rerender(<SubagentTaskList conversationId="root" roster={roster} />)
@@ -139,7 +141,7 @@ describe('subagent tasks', () => {
     expect(sidebar.queryByRole('button', { name: /诊断|发送|恢复/ })).not.toBeInTheDocument()
   })
 
-  it.each([['irc', /Selected peer message/], ['run-start', /Run started/]])(
+  it.each([['irc', /Selected peer message/], ['run-start', /开始运行/]])(
     'focuses the activity %s on demand without adding other hidden records',
     async (entryId, label) => {
       render(<SubagentSidebar target={{ conversationId: 'root', agentId: 'worker', entryId }} />)
@@ -168,5 +170,67 @@ describe('subagent tasks', () => {
     const calls = vi.mocked(invoke).mock.calls.length
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(vi.mocked(invoke).mock.calls).toHaveLength(calls)
+  })
+
+  it('opens peer thread viewer and cancels pending peer delegated rows in AgentHub', async () => {
+    resetPeerThreadViewerStoreForTests()
+    const viewer = renderHook(() => usePeerThreadViewerTarget())
+    const peerEnv = '00000000-0000-0000-0000-000000000099'
+    const peerJob = '00000000-0000-0000-0000-0000000000aa'
+    const peerThreadId = `peer:${peerEnv}:${peerJob}`
+    render(
+      <DelegationTaskListRow
+        conversationId="root"
+        child={{
+          taskId: peerThreadId,
+          threadId: peerThreadId,
+          parentMessageId: null,
+          title: 'Remote code review',
+          runtime: 'codex',
+          model: null,
+          status: 'running',
+          waitingForInput: false,
+          activity: 'Inspecting diff',
+          result: null,
+          error: null,
+          createdAt: 1,
+          startedAt: 2,
+          finishedAt: null,
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Remote code review.*Submitted to linked environment/ }))
+    expect(viewer.result.current).toEqual({
+      environmentId: peerEnv,
+      threadId: peerJob,
+      title: 'Remote code review',
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '停止 Remote code review' }))
+    })
+    expect(invoke).toHaveBeenCalledWith('chat_cancel_delegated_task', {
+      conversationId: 'root',
+      taskId: peerThreadId,
+    })
+    resetPeerThreadViewerStoreForTests()
+  })
+
+  it('localizes Active, Finished, and lifecycle labels in both zh and en', async () => {
+    roster = { agents: [agent('Scout', { status: 'running' }), agent('Reviewer', { status: 'idle' })], runningCount: 1 }
+    const { rerender } = render(
+      <LangContext.Provider value="zh">
+        <SubagentTaskList conversationId="root" roster={roster} />
+      </LangContext.Provider>,
+    )
+    expect(screen.getByText('进行中')).toBeVisible()
+    expect(screen.getByText(/已结束 · 1/)).toBeVisible()
+
+    rerender(
+      <LangContext.Provider value="en">
+        <SubagentTaskList conversationId="root" roster={roster} />
+      </LangContext.Provider>,
+    )
+    expect(screen.getByText('Active')).toBeVisible()
+    expect(screen.getByText(/Finished · 1/)).toBeVisible()
   })
 })

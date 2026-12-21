@@ -17,8 +17,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub use kivio_work::bots::remote::{
-    digest, eligible, is_remote_message, message_id, pending, reserve, update_receipt, validate,
-    Pending, Request,
+    build_remote_send_receipt, digest, eligible, has_pending, is_remote_message, load_receipt_meta,
+    message_id, pending, portable_avatar, portable_avatar_from_value, public_status_and_note,
+    reserve, save_outbound_metadata, save_reply_metadata, update_receipt,
+    update_target_bot_metadata, validate, Pending, Request, REMOTE_IN_MESSAGE_PREFIX,
+    REMOTE_OUT_MESSAGE_PREFIX,
 };
 
 fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
@@ -79,6 +82,52 @@ async fn post(
     .await
 }
 
+fn missing_full_link_error(
+    app: &AppHandle,
+    thread: &Conversation,
+    svc: &peer_handoff::PeerHandoffService,
+    env: Uuid,
+    args: &BotSendCallArgs,
+) -> String {
+    if let Some(link) = svc.store().get_outgoing(env) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if peer_handoff::parse_rfc3339_ms(&link.expires_at).is_none_or(|exp| exp <= now_ms) {
+            return format!(
+                "该设备没有可用的完整宿主连接：与「{}」的持久连接已过期，请在设置中重新配对（请勿继续重试）。",
+                link.label
+            );
+        }
+        if link.access != PeerAccessLevel::FullAccess {
+            return format!(
+                "该设备没有可用的完整宿主连接：与「{}」的连接权限为 {}，跨设备 Bot 协作需要完全访问（Full Access）持久连接（请勿继续重试）。",
+                link.label, link.access
+            );
+        }
+        if link.repeatable_task.is_some() {
+            return format!(
+                "该设备没有可用的完整宿主连接：与「{}」的连接仅限预先授权任务，不能用于 Bot 跨设备协作（请勿继续重试）。",
+                link.label
+            );
+        }
+    }
+    if let Some(local_bot) = args
+        .to
+        .as_deref()
+        .and_then(|to| super::service(app).store.find_bot_by_name_or_id(to))
+    {
+        return format!(
+            "该设备没有可用的完整宿主连接。「{}」是本机数字员工，给本机 Bot 发信请省略 environment_id 参数直接调用 bot_send（请勿继续带此 environment_id 重试）。",
+            local_bot.name
+        );
+    }
+    if available(app, thread).is_empty() {
+        return "该设备没有可用的完整宿主连接：当前主机没有已建立的完全访问持久宿主连接，请勿重复重试。如需联系本机 Bot 请省略 environment_id；如需跨设备协作请先在「设置 → 已连接的环境」建立完全访问持久连接。".into();
+    }
+    format!(
+        "该设备没有可用的完整宿主连接：environment_id「{env}」不在当前已授权的 linkedEnvironments 中，请先调用不带 environment_id 的 bot_send(action=\"list\") 确认本机 Bot 或有效远端设备（请勿继续带此 environment_id 重试）。"
+    )
+}
+
 pub(super) async fn call(
     app: &AppHandle,
     thread: &Conversation,
@@ -91,7 +140,7 @@ pub(super) async fn call(
         .store()
         .get_outgoing(env)
         .filter(eligible)
-        .ok_or("该设备没有可用的完整宿主连接")?;
+        .ok_or_else(|| missing_full_link_error(app, thread, &svc, env, args))?;
     if args.action == "list" {
         return post(app, thread, env, Request::Directory).await;
     }
@@ -125,8 +174,9 @@ pub(super) async fn call(
         &body,
     ]);
     let store = &super::service(app).store;
+    let caller = store.get_bot(&bot)?;
     let (fresh, mut phase) = store.with_conn(|conn| {
-        reserve(
+        let (fresh, phase) = reserve(
             conn,
             &operation,
             &fingerprint,
@@ -135,9 +185,20 @@ pub(super) async fn call(
             &thread.id,
             &bot,
             "pending",
-        )
+        )?;
+        save_outbound_metadata(
+            conn,
+            &operation,
+            &to,
+            Some(&link.label),
+            &purpose,
+            &subject,
+            &body,
+        )?;
+        Ok((fresh, phase))
     })?;
     if fresh {
+        super::service(app).notify_remote_receipts_changed();
         phase = dispatch_once(
             app,
             thread,
@@ -145,40 +206,85 @@ pub(super) async fn call(
             &operation,
             Request::Send {
                 operation: operation.clone(),
-                to,
+                to: to.clone(),
                 expected_home: None,
-                purpose,
-                subject,
-                body,
+                purpose: purpose.clone(),
+                subject: subject.clone(),
+                body: body.clone(),
+                from_bot_id: Some(caller.id.clone()),
+                from_bot_name: Some(caller.name.clone()),
+                from_bot_avatar: portable_avatar(&caller.avatar),
+                from_bot_color: (!caller.color.trim().is_empty()).then(|| caller.color.clone()),
             },
         )
         .await?;
     }
+    let meta = store
+        .with_conn(|conn| load_receipt_meta(conn, &operation))
+        .ok()
+        .flatten();
+    let reply_id = message_id(&["reply", &operation]);
+    let reply_delivered = thread.messages.iter().any(|m| m.id == reply_id);
     // A local reservation (including older pending rows) proves no admission.
     // Keep the public 'pending' status for acknowledged work awaiting a reply.
-    let status = match phase.as_str() {
-        "pending" => "unconfirmed",
-        "accepted" => "pending",
-        "failed_queued" => "queued",
-        "queued" => {
-            let reply = message_id(&["reply", &operation]);
-            if thread.messages.iter().any(|m| m.id == reply) {
-                "delivered"
-            } else {
-                "queued"
-            }
-        }
-        other => other,
-    };
-    let note = match status {
-        "pending" => "对端已受理，结果会自动返回本话题，请结束本轮等待。",
-        "unconfirmed" => "未确认对端是否已受理，请勿重复发送或报告完成。",
-        "queued" => "答复正在排队送回本话题，请等待回执。",
-        "delivered" => "答复已进入本话题，请查看回执。",
-        "failed" => "协作或答复投递失败，请查看本话题和目标设备。",
-        _ => "协作已停止，连接或发起话题已变更。",
-    };
-    Ok(json!({"operation":operation,"status":status,"environment_id":env,"note":note}))
+    let (status, note) = public_status_and_note(&phase, reply_delivered);
+    super::direct::changed(app, &format!("{REMOTE_OUT_MESSAGE_PREFIX}{operation}"));
+    Ok(build_remote_send_receipt(
+        &operation,
+        status,
+        note,
+        &env.to_string(),
+        Some(&link.label),
+        &to,
+        &purpose,
+        &subject,
+        meta.as_ref(),
+    ))
+}
+
+/// Restore a rich `remote_bot_send` receipt for an ACP tool call whose output was omitted.
+pub(crate) fn restore_remote_send_receipt(
+    app: &AppHandle,
+    store: &super::store::BotStore,
+    conversation_id: &str,
+    bot_id: &str,
+    operation: &str,
+    fallback_to: &str,
+    fallback_purpose: &str,
+    fallback_subject: &str,
+) -> Option<Value> {
+    let meta = store
+        .with_conn(|conn| load_receipt_meta(conn, operation))
+        .ok()
+        .flatten()?;
+    if meta.conversation != conversation_id || meta.bot != bot_id {
+        return None;
+    }
+    let reply_id = message_id(&["reply", operation]);
+    let reply_delivered = load_conversation(app, conversation_id)
+        .ok()
+        .is_some_and(|thread| thread.messages.iter().any(|m| m.id == reply_id));
+    let (status, note) = public_status_and_note(&meta.phase, reply_delivered);
+    let fallback_env_label = ensure_service(app)
+        .ok()
+        .and_then(|svc| {
+            meta.environment
+                .parse::<Uuid>()
+                .ok()
+                .and_then(|env| svc.store().get_outgoing(env))
+        })
+        .map(|link| link.label);
+    Some(build_remote_send_receipt(
+        operation,
+        status,
+        note,
+        &meta.environment,
+        fallback_env_label.as_deref(),
+        fallback_to,
+        fallback_purpose,
+        fallback_subject,
+        Some(&meta),
+    ))
 }
 
 // Only a positive receipt proves admission. After a transport failure the
@@ -191,13 +297,28 @@ async fn dispatch_once(
     request: Request,
 ) -> Result<String, String> {
     let response = post(app, thread, env, request).await;
-    let next = match response.as_ref().ok().and_then(|r| r["phase"].as_str()) {
+    let resp_ok = response.as_ref().ok();
+    let next = match resp_ok.and_then(|r| r["phase"].as_str()) {
         Some("queued") => "accepted",
         Some("detached") => "detached",
         Some("failed") => "failed",
         _ => "pending",
     };
+    let resp_bot_id = resp_ok.and_then(|r| r["botId"].as_str());
+    let resp_bot_name = resp_ok.and_then(|r| r["botName"].as_str());
+    let resp_bot_avatar = resp_ok
+        .and_then(|r| r.get("botAvatar"))
+        .and_then(portable_avatar_from_value);
+    let resp_bot_color = resp_ok.and_then(|r| r["botColor"].as_str());
     super::service(app).store.with_conn(|conn| {
+        let _ = update_target_bot_metadata(
+            conn,
+            operation,
+            resp_bot_id,
+            resp_bot_name,
+            resp_bot_avatar.as_ref(),
+            resp_bot_color,
+        );
         conn.query_row(
             "UPDATE bot_remote_receipts SET phase = CASE WHEN phase = 'pending'
                THEN ?2 ELSE phase END WHERE operation=?1 RETURNING phase",
@@ -258,6 +379,8 @@ pub(crate) async fn receive(
         app,
         origin,
         &format!("{} · {}", link.peer_label, sender.title),
+        link.peer_environment_id.map(|id| id.to_string()),
+        Some(link.peer_label.clone()),
         operation.clone(),
         request,
         active,
@@ -265,10 +388,26 @@ pub(crate) async fn receive(
     .await
 }
 
+fn attach_target_bot_fields(payload: &mut Value, bot: Option<&super::types::Bot>) {
+    let Some(bot) = bot else {
+        return;
+    };
+    payload["botId"] = json!(bot.id);
+    payload["botName"] = json!(bot.name);
+    if let Some(avatar) = portable_avatar(&bot.avatar) {
+        payload["botAvatar"] = json!(avatar);
+    }
+    if !bot.color.trim().is_empty() {
+        payload["botColor"] = json!(bot.color);
+    }
+}
+
 async fn receive_request(
     app: &AppHandle,
     origin: String,
     label: &str,
+    sender_env_id: Option<String>,
+    sender_env_label: Option<String>,
     operation: String,
     request: Request,
     active: impl Fn() -> Result<(), &'static str>,
@@ -282,12 +421,21 @@ async fn receive_request(
         purpose,
         subject,
         body,
+        from_bot_id,
+        from_bot_name,
+        from_bot_avatar,
+        from_bot_color,
         ..
     } = request
     else {
         let status = peer::request_status(store, &id, Some(&origin))?;
         return Ok(match status {
-            Some(s) => json!({"phase":s.phase,"detail":s.detail}),
+            Some(s) => {
+                let mut payload = json!({"phase":s.phase,"detail":s.detail});
+                let bot = peer_request_target_bot(store, &id);
+                attach_target_bot_fields(&mut payload, bot.as_ref());
+                payload
+            }
             None => json!({"phase":"unconfirmed"}),
         });
     };
@@ -297,7 +445,10 @@ async fn receive_request(
     // The operation key belongs to this authenticated source and request.
     // An acknowledgement lost after commit cannot cause a second queue entry.
     if peer::request_status(store, &id, Some(&origin))?.is_some() {
-        return Ok(json!({"phase":"queued"}));
+        let mut payload = json!({"phase":"queued"});
+        let bot = peer_request_target_bot(store, &id).or_else(|| store.find_bot_by_name_or_id(&to));
+        attach_target_bot_fields(&mut payload, bot.as_ref());
+        return Ok(payload);
     }
     let target = match store.get_bot(&to) {
         Ok(bot) if bot.id == to => bot,
@@ -313,19 +464,19 @@ async fn receive_request(
         .ok_or("No home topic")?;
     bots.ensure_available(&target.id)?;
     routing::validate_receiving_topic(app, &load_conversation(app, home)?, &target.id)?;
-    let label = label
+    let clean_label: String = label
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"'))
         .take(120)
         .collect();
     let args = peer::PeerSendArgs {
         from_bot_id: None,
-        from_label: Some(label),
+        from_label: Some(clean_label),
         from_conversation_id: origin.clone(),
         triggering_message_id: None,
         to_target: target.id.clone(),
         purpose,
-        subject,
+        subject: subject.clone(),
         body,
         destination: routing::SendDestination::Home,
     };
@@ -335,8 +486,24 @@ async fn receive_request(
     }
     active()?;
     peer::record_peer_request(store, &id, &origin, home, &admitted)?;
+    let _ = peer::save_remote_sender_metadata(
+        store,
+        &id,
+        &peer::RemoteSenderMetadata {
+            sender_bot_id: from_bot_id.as_deref(),
+            sender_bot_name: from_bot_name.as_deref(),
+            sender_bot_avatar: from_bot_avatar.as_ref(),
+            sender_bot_color: from_bot_color.as_deref(),
+            sender_env_id: sender_env_id.as_deref(),
+            sender_env_label: sender_env_label.as_deref(),
+            subject: Some(&subject),
+        },
+    );
+    super::direct::changed(app, &id);
     bots.notify_peer_mail_changed();
-    Ok(json!({"phase":"queued"}))
+    let mut payload = json!({"phase":"queued"});
+    attach_target_bot_fields(&mut payload, Some(&target));
+    Ok(payload)
 }
 
 async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String> {
@@ -440,10 +607,8 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     {
         return Ok("detached");
     }
-    let text = result["detail"]
-        .as_str()
-        .unwrap_or("目标未能完成请求")
-        .replace("</peer_bot_reply", "</peer_bot\u{2060}_reply");
+    let raw_detail = result["detail"].as_str().unwrap_or("目标未能完成请求");
+    let text = raw_detail.replace("</peer_bot_reply", "</peer_bot\u{2060}_reply");
     let asking = phase == "needs_input";
     let id = if asking {
         let question_id = message_id(&["question", &item.operation, &text]);
@@ -454,13 +619,35 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     } else {
         id
     };
+    let resp_avatar = result.get("botAvatar").and_then(portable_avatar_from_value);
+    let _ = save_reply_metadata(
+        &super::service(app).store,
+        &item.operation,
+        raw_detail,
+        phase,
+        now_secs(),
+        result["botId"].as_str(),
+        result["botName"].as_str(),
+        resp_avatar.as_ref(),
+        result["botColor"].as_str(),
+    );
+    super::direct::changed(
+        app,
+        &format!("{REMOTE_IN_MESSAGE_PREFIX}{}", item.operation),
+    );
     let context = if item.workbench {
         workbench::original_context(&super::service(app).store, &item.operation)?
     } else {
         String::new()
     };
-    let message = format!("[跨设备 Bot 协作回执 · {phase} · {} · {}]\n{context}以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n{text}\n</peer_bot_reply>",
-        item.environment, item.operation,
+    let message = format_remote_reply_message(
+        phase,
+        &item.environment,
+        &item.operation,
+        result["botName"].as_str(),
+        result["botId"].as_str(),
+        &context,
+        &text,
     );
     orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
         .await?;
@@ -471,6 +658,72 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     })
 }
 
+fn peer_request_target_bot(
+    store: &super::store::BotStore,
+    request_id: &str,
+) -> Option<super::types::Bot> {
+    let bot_id: String = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT to_bot_id FROM bot_work_requests WHERE message_id = ?1",
+                [request_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .ok()?;
+    store.get_bot(&bot_id).ok()
+}
+
+fn sanitize_peer_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '「' | '」' | '[' | ']'))
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_peer_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '`' | '<' | '>' | '"' | '[' | ']'))
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn format_remote_reply_message(
+    phase: &str,
+    environment: &str,
+    operation: &str,
+    peer_name: Option<&str>,
+    peer_bot_id: Option<&str>,
+    context: &str,
+    text: &str,
+) -> String {
+    let peer_name = peer_name.map(sanitize_peer_label).filter(|s| !s.is_empty());
+    let peer_bot_id = peer_bot_id.map(sanitize_peer_id).filter(|s| !s.is_empty());
+    let header_peer = match (peer_name.as_deref(), peer_bot_id.as_deref()) {
+        (Some(name), Some(id)) => format!(" · 来自「{name}」(id: `{id}`)"),
+        (Some(name), None) => format!(" · 来自「{name}」"),
+        (None, Some(id)) => format!(" · (id: `{id}`)"),
+        (None, None) => String::new(),
+    };
+    let instruction = if phase == "needs_input" {
+        "以下是对方的协作回执（需要补充信息，如需继续请通过跨设备 send 回复），请结合原任务继续处理。"
+    } else {
+        "以下是对方的协作回执（已自动结项，无需再发确认消息），请结合原任务继续处理。"
+    };
+    let open_tag = match peer_name.as_deref() {
+        Some(name) => format!("<peer_bot_reply from=\"{name}\">"),
+        None => "<peer_bot_reply>".to_string(),
+    };
+    format!(
+        "[跨设备 Bot 协作回执 · {phase}{header_peer} · {environment} · {operation}]\n{context}{instruction}\n\n{open_tag}\n{text}\n</peer_bot_reply>"
+    )
+}
+
 pub(super) fn watch_replies(app: AppHandle) {
     crate::host::async_runtime::spawn(async move {
         let Some(bots) = super::try_service(&app) else {
@@ -478,22 +731,35 @@ pub(super) fn watch_replies(app: AppHandle) {
         };
         let mut next_cleanup = 0;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if now_secs() >= next_cleanup {
                 paired::expire(&bots.store);
                 next_cleanup = now_secs() + 300;
             }
-            let Ok(batch) = pending(&bots.store) else {
-                continue;
-            };
-            use futures::{stream, StreamExt};
-            let mut receipts = stream::FuturesUnordered::new();
-            for item in &batch {
-                let host = &app;
-                receipts.push(async move { (item, settle(host, item).await) });
+            if let Ok(batch) = pending(&bots.store) {
+                if !batch.is_empty() {
+                    use futures::{stream, StreamExt};
+                    let mut receipts = stream::FuturesUnordered::new();
+                    for item in &batch {
+                        let host = &app;
+                        receipts.push(async move { (item, settle(host, item).await) });
+                    }
+                    while let Some((item, outcome)) = receipts.next().await {
+                        if matches!(update_receipt(&bots.store, item, outcome.ok()), Ok(true)) {
+                            super::direct::changed(
+                                &app,
+                                &format!("{REMOTE_OUT_MESSAGE_PREFIX}{}", item.operation),
+                            );
+                        }
+                    }
+                }
             }
-            while let Some((item, outcome)) = receipts.next().await {
-                let _ = update_receipt(&bots.store, item, outcome.ok());
+            if has_pending(&bots.store) == Ok(false) {
+                bots.wait_remote_receipts_changed().await;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = bots.wait_remote_receipts_changed() => {}
+                }
             }
         }
     });
@@ -736,12 +1002,26 @@ pub(crate) mod paired {
                     purpose: grant.purpose,
                     subject: workbench::SUBJECT.into(),
                     body,
+                    from_bot_id: None,
+                    from_bot_name: None,
+                    from_bot_avatar: None,
+                    from_bot_color: None,
                 },
                 None => Request::Status {
                     operation: op.to_owned(),
                 },
             };
-            super::receive_request(app, origin, "用户转交", op.to_owned(), intent, active).await?
+            super::receive_request(
+                app,
+                origin,
+                "用户转交",
+                Some(source.to_string()),
+                None,
+                op.to_owned(),
+                intent,
+                active,
+            )
+            .await?
         };
         // Mail is committed first. A crash here is safe because the recipient
         // derives one immutable message ID before accepting a request.
@@ -846,10 +1126,12 @@ pub(crate) mod workbench {
             // The first signed poll consumes this exact pre-authorized work item.
             // A crash before the first poll or an interrupted RPC needs no client retry.
             stage(store, &route, &outbound.binding, &body, Some(&outbound))?;
+            bots.notify_remote_receipts_changed();
             return lookup(store, &route);
         }
         let link = link.ok_or("Host transfer unavailable")?;
         if stage(store, &route, &link.linked_at, &body, None)? {
+            bots.notify_remote_receipts_changed();
             // The watcher also claims ready rows after a restart or an abandoned RPC.
             // A concurrent replay only reads the existing receipt.
             // The task outlives a cancelled WebSocket/HTTP request.
@@ -875,5 +1157,57 @@ pub(crate) mod workbench {
             dispatch_once(app, thread, env, operation, request).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_reply_message_preserves_phase_prefix_and_embeds_peer_identity() {
+        let completed = format_remote_reply_message(
+            "completed",
+            "5dd3652c-3870-46c7-8000-c3ed6a33bd99",
+            "deadbeef",
+            Some("PR 与 CI 守护官"),
+            Some("bot_ci"),
+            "",
+            "CI 全绿",
+        );
+        assert!(completed.starts_with(
+            "[跨设备 Bot 协作回执 · completed · 来自「PR 与 CI 守护官」(id: `bot_ci`) · "
+        ));
+        assert!(completed.contains("已自动结项，无需再发确认消息"));
+        assert!(completed
+            .contains("<peer_bot_reply from=\"PR 与 CI 守护官\">\nCI 全绿\n</peer_bot_reply>"));
+
+        let failed = format_remote_reply_message(
+            "failed",
+            "5dd3652c-3870-46c7-8000-c3ed6a33bd99",
+            "deadbeef",
+            Some("Host-B 联调助手"),
+            None,
+            "",
+            "执行失败",
+        );
+        // Must keep the exact failed prefix checked during crash-recovery in `settle`.
+        assert!(failed.starts_with("[跨设备 Bot 协作回执 · failed ·"));
+        assert!(failed.contains("<peer_bot_reply from=\"Host-B 联调助手\">"));
+
+        let needs_input = format_remote_reply_message(
+            "needs_input",
+            "5dd3652c-3870-46c7-8000-c3ed6a33bd99",
+            "deadbeef",
+            None,
+            None,
+            "",
+            "请确认目标分支",
+        );
+        assert!(needs_input.starts_with(
+            "[跨设备 Bot 协作回执 · needs_input · 5dd3652c-3870-46c7-8000-c3ed6a33bd99 · deadbeef]"
+        ));
+        assert!(needs_input.contains("需要补充信息"));
+        assert!(needs_input.contains("<peer_bot_reply>\n请确认目标分支\n</peer_bot_reply>"));
     }
 }

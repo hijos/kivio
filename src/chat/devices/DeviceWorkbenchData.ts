@@ -73,7 +73,11 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
         bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
       }[]
       runningConversationIds?: string[]
-    }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
+    }>(
+      id,
+      'chat_get_conversations',
+      includeSets ? { offset: 0, limit: 80, sidebar: true } : { offset: 0, limit: 150 },
+    ),
     includeSets ? invokeOnEnvironment<{ sets: unknown[] }>(id, 'chat_get_sets', {}) : undefined,
   ])
   const runningSet = new Set(chats.runningConversationIds ?? [])
@@ -290,7 +294,11 @@ export function observeDeviceWorkbench(
           }).catch(() => {})
         }
       } else {
-        for (const subscribe of [api.onChatConversationsChanged, api.onBotsChanged]) {
+        const subscribers = sidebar
+          ? [api.onChatConversationsChanged, api.onBotsChanged]
+          : [api.onChatConversationsChanged, api.onBotsChanged, api.onScheduledTasksChanged]
+        for (const subscribe of subscribers) {
+          if (typeof subscribe !== 'function') continue
           void subscribe(() => scheduleLocalRefresh()).then((unlisten) => {
             if (retired) unlisten()
             else localUnlisteners.push(unlisten)

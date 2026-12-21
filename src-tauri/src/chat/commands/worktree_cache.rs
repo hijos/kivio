@@ -783,9 +783,17 @@ fn fingerprint_for_worktree(cwd: &Path, common_dir: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn repo_uses_active_filters(cwd: &Path, bucket: &Path, tree: &str) -> bool {
-    if let Some(local_cfg) =
-        run_git_output(cwd, &["config", "--local", "--null", "--get-regexp", r"^(filter\.|lfs\.)"], &[])
-    {
+    if let Some(local_cfg) = run_git_output(
+        cwd,
+        &[
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^(filter\.|lfs\.)",
+        ],
+        &[],
+    ) {
         if config_has_active_local_filters(&parse_null_config_pairs(&local_cfg)) {
             return true;
         }
@@ -832,12 +840,9 @@ fn writes_use_filter(cwd: &Path, files: &[String]) -> bool {
         stdin.extend_from_slice(file.as_bytes());
         stdin.push(0);
     }
-    let Some(output) = run_git_with_stdin(
-        cwd,
-        &["check-attr", "--all", "-z", "--stdin"],
-        &[],
-        &stdin,
-    ) else {
+    let Some(output) =
+        run_git_with_stdin(cwd, &["check-attr", "--all", "-z", "--stdin"], &[], &stdin)
+    else {
         return true;
     };
     check_attr_names_filter(&output)
@@ -1164,9 +1169,13 @@ pub(crate) fn try_create_worktree_cached(
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            run_git_output(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"], &[])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            run_git_output(
+                repo_root,
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+                &[],
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "HEAD".to_string());
     if base.starts_with('-') {
@@ -1184,9 +1193,7 @@ pub(crate) fn try_create_worktree_cached(
         }
     }
     let actual_container = fs::canonicalize(container).ok()?;
-    let expected_container = fs::canonicalize(parent)
-        .ok()?
-        .join(container.file_name()?);
+    let expected_container = fs::canonicalize(parent).ok()?.join(container.file_name()?);
     if actual_container != expected_container {
         return None;
     }

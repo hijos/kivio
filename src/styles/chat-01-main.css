@@ -2957,9 +2957,15 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   min-width: 0;
   max-width: 90%;
   justify-content: center;
-  flex-wrap: wrap;
-  overflow-wrap: anywhere;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: center;
+}
+
+.chat-timeline-divider-content > svg {
+  flex-shrink: 0;
 }
 
 .chat-timeline-divider[role='group'] .chat-timeline-divider-content {

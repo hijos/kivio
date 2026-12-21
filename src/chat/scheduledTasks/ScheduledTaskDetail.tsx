@@ -37,6 +37,7 @@ import {
   formatGraceMinutes,
   formatPrecheckTimeout,
   formatRelativeScheduleTime,
+  formatScheduledErrorForDisplay,
   formatScheduleTime,
   formatTokensCompact,
   friendlyScheduleTime,
@@ -394,7 +395,7 @@ export function ScheduledTaskDetail({
           </header>
 
           {selectedRun.error && (
-            <p className="kv-task-history-error" role="alert">{selectedRun.error}</p>
+            <p className="kv-task-history-error" role="alert">{formatScheduledErrorForDisplay(selectedRun.error, lang)}</p>
           )}
 
           {selectedRun.precheckResult && (
@@ -573,7 +574,7 @@ export function ScheduledTaskDetail({
         {task.lastError && (
           <div className="kv-task-history-error flex items-start gap-2" role="alert">
             <AlertCircle size={15} strokeWidth={1.8} className="mt-0.5 shrink-0" aria-hidden="true" />
-            <span>{task.lastError}</span>
+            <span>{formatScheduledErrorForDisplay(task.lastError, lang)}</span>
           </div>
         )}
 

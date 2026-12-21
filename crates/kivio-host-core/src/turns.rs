@@ -291,6 +291,24 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
+    /// Removes unconsumed pending steering messages matching `predicate` across active
+    /// conversations (e.g. retracting a child-question mailbox wake after the user already
+    /// answered the question). Returns the number of retracted messages.
+    pub fn retract_steering_matching(
+        &self,
+        mut predicate: impl FnMut(&str, &SteeringMessage) -> bool,
+    ) -> usize {
+        let mut indexes = self.indexes();
+        let mut retracted = 0usize;
+        indexes.pending_steering.retain(|conversation_id, queue| {
+            let before = queue.len();
+            queue.retain(|msg| !predicate(conversation_id, msg));
+            retracted += before.saturating_sub(queue.len());
+            !queue.is_empty()
+        });
+        retracted
+    }
+
     pub fn push_follow_up(&self, conversation_id: &str, message: SteeringMessage) -> bool {
         let mut indexes = self.indexes();
         if !has_active_generation(&indexes, conversation_id) {

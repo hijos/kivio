@@ -86,6 +86,7 @@ function createAgentScan(session: number) {
   let checked = warm ? warm.checkedAt : 0
   let requestedAgent: string | null | undefined
   let revision = 0
+  let activeRequest = 0
   let stop: Promise<(() => void) | undefined> | undefined
   const current = () => listeners.size > 0 && session === environmentReadScope() && owner === environmentView()
   function publish(value: AgentScan) {
@@ -104,6 +105,7 @@ function createAgentScan(session: number) {
         const subscription = onExternalAgentsUpdated(agents => {
           if (!current() || stop !== subscription) return
           revision++
+          activeRequest = 0
           invalidateConfirmedCatalogsForSession(session)
           publish({ agents, status: 'ready' })
         }).catch(() => undefined)
@@ -113,9 +115,19 @@ function createAgentScan(session: number) {
         listeners.delete(listener)
         if (listeners.size) return
         revision++
+        activeRequest = 0
         if (session <= 0) {
           snapshot = emptyScan
           checked = 0
+          requestedAgent = undefined
+        } else if (snapshot.status === 'loading') {
+          // A scan was cancelled mid-flight (e.g. StrictMode double-mount or route
+          // change). Never leave a live session stranded in `loading`: restore the
+          // last confirmed snapshot if any, or reset to `emptyScan` so remount retries.
+          const remembered = sessionAgentScans.get(session)
+          snapshot = remembered ? { agents: remembered.agents, status: 'ready' } : emptyScan
+          checked = remembered ? remembered.checkedAt : 0
+          requestedAgent = undefined
         }
         void stop?.then(unlisten => unlisten?.())
         stop = undefined
@@ -126,14 +138,17 @@ function createAgentScan(session: number) {
       // A draft scan can predate installation of the CLI bound to a saved
       // conversation. Recheck a missing agent once, not on every row switch.
       const missing = expected && expected !== requestedAgent && !snapshot.agents.some(agent => agent.id === expected)
-      if (!force && snapshot !== emptyScan && (snapshot.status === 'loading' ||
+      if (!force && (activeRequest !== 0 ||
         (!missing && snapshot.status === 'ready' && Date.now() - checked < AGENT_SCAN_TTL_MS))) return
       requestedAgent = expected
       const request = ++revision
+      activeRequest = request
       publish({ ...snapshot, status: 'loading' })
       void chatApi.detectExternalAgents(force, conversationId).then(agents => {
+        if (activeRequest === request) activeRequest = 0
         if (current() && revision === request) publish({ agents, status: 'ready' })
       }, () => {
+        if (activeRequest === request) activeRequest = 0
         if (current() && revision === request) publish({ agents: [], status: 'failed' })
       })
     },

@@ -151,7 +151,10 @@ mod tests {
         assert!(state.load_slash_commands_snapshot(&path, "key-1").is_none());
         state.save_slash_commands_snapshot(&path, "repaired".into(), vec![cmd("review")]);
         assert_eq!(
-            state.load_slash_commands_snapshot(&path, "repaired").unwrap()[0].slash,
+            state
+                .load_slash_commands_snapshot(&path, "repaired")
+                .unwrap()[0]
+                .slash,
             "/review"
         );
     }

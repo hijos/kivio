@@ -720,3 +720,224 @@ fn settled_failed_round_records_error_and_clear_round_prepares_in_place_retry() 
         Some("接收方回合已中断：Kivio stopped before recording this turn's result")
     );
 }
+
+#[test]
+fn cross_device_exchanges_merge_into_direct_contacts_and_pages_including_legacy_inbound() {
+    use crate::bots::peer::{
+        admit_peer_send, record_peer_reply, record_peer_request, save_remote_sender_metadata,
+        PeerReplyKind, PeerSendArgs, RemoteSenderMetadata,
+    };
+    use crate::bots::remote::{
+        digest, message_id, portable_avatar, reserve, save_outbound_metadata, save_reply_metadata,
+        update_target_bot_metadata,
+    };
+    use crate::bots::types::BotAvatar;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = BotStore::open(dir.path().into()).unwrap();
+    let local_bot = bot(&store, "本地主力");
+    store
+        .set_home_conversation_id(&local_bot, "conv_local_home")
+        .unwrap();
+
+    // Portable avatar filtering omits local paths and keeps mascot/emoji/data:image/.
+    assert!(portable_avatar(&BotAvatar::Mascot { id: "fox".into() }).is_some());
+    assert!(portable_avatar(&BotAvatar::Image {
+        data_url: "data:image/png;base64,AAAA".into()
+    })
+    .is_some());
+    assert!(portable_avatar(&BotAvatar::Image {
+        data_url: "/Users/alice/avatar.png".into()
+    })
+    .is_none());
+
+    let env_id = Uuid::new_v4();
+    let remote_bot_id = "bot_remote_ci";
+    let op = digest(&["conv_local_home", &local_bot, "op-1"]);
+    let fp = digest(&[&env_id.to_string(), "fp-1"]);
+    store
+        .with_conn(|conn| {
+            reserve(
+                conn,
+                &op,
+                &fp,
+                env_id,
+                "2026-01-01T00:00:00Z",
+                "conv_local_home",
+                &local_bot,
+                "accepted",
+            )?;
+            save_outbound_metadata(
+                conn,
+                &op,
+                remote_bot_id,
+                Some("Host-B"),
+                "question",
+                "构建状态",
+                "请帮我确认 Host-B 的构建是否绿色",
+            )?;
+            update_target_bot_metadata(
+                conn,
+                &op,
+                Some(remote_bot_id),
+                Some("CI 守护官"),
+                Some(&BotAvatar::Emoji {
+                    emoji: "🤖".into()
+                }),
+                Some("#3b82f6"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    save_reply_metadata(
+        &store,
+        &op,
+        "全部 42 项测试已通过。",
+        "completed",
+        now_secs() + 5,
+        Some(remote_bot_id),
+        Some("CI 守护官"),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Inbound request from the SAME remote bot with sender metadata -> merges into same contact!
+    let origin_same = format!("remote_bot:{}", digest(&["link-1", "conv_remote_home"]));
+    let in_id_same = message_id(&["request", &origin_same, &digest(&["in-op-1"])]);
+    let admitted = admit_peer_send(
+        &store,
+        &PeerSendArgs {
+            from_bot_id: None,
+            from_label: Some("Host-B · CI 守护官".into()),
+            from_conversation_id: origin_same.clone(),
+            triggering_message_id: None,
+            to_target: local_bot.clone(),
+            purpose: "question".into(),
+            subject: "同步日志".into(),
+            body: "请提供最近一次发布日志".into(),
+            destination: SendDestination::Home,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    record_peer_request(
+        &store,
+        &in_id_same,
+        &origin_same,
+        "conv_local_home",
+        &admitted,
+    )
+    .unwrap();
+    save_remote_sender_metadata(
+        &store,
+        &in_id_same,
+        &RemoteSenderMetadata {
+            sender_bot_id: Some(remote_bot_id),
+            sender_bot_name: Some("CI 守护官"),
+            sender_bot_avatar: Some(&BotAvatar::Emoji {
+                emoji: "🤖".into()
+            }),
+            sender_bot_color: Some("#3b82f6"),
+            sender_env_id: Some(&env_id.to_string()),
+            sender_env_label: Some("Host-B"),
+            subject: Some("同步日志"),
+        },
+    )
+    .unwrap();
+    record_peer_reply(
+        &store,
+        &in_id_same,
+        "conv_local_home",
+        &local_bot,
+        PeerReplyKind::Completed,
+        "发布日志已整理完毕。",
+    )
+    .unwrap();
+
+    // Legacy inbound request WITHOUT sender_* columns -> accessible via `remote_bot:<hash>`!
+    let legacy_origin = format!("remote_bot:{}", digest(&["legacy-link", "legacy-conv"]));
+    let legacy_id = message_id(&["request", &legacy_origin, &digest(&["legacy-op"])]);
+    let legacy_admitted = admit_peer_send(
+        &store,
+        &PeerSendArgs {
+            from_bot_id: None,
+            from_label: Some("ZHY-Dev · 老战友".into()),
+            from_conversation_id: legacy_origin.clone(),
+            triggering_message_id: None,
+            to_target: local_bot.clone(),
+            purpose: "handoff".into(),
+            subject: "历史任务".into(),
+            body: "历史跨设备消息正文".into(),
+            destination: SendDestination::Home,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    record_peer_request(
+        &store,
+        &legacy_id,
+        &legacy_origin,
+        "conv_local_home",
+        &legacy_admitted,
+    )
+    .unwrap();
+    record_peer_reply(
+        &store,
+        &legacy_id,
+        "conv_local_home",
+        &local_bot,
+        PeerReplyKind::Completed,
+        "历史任务已完成",
+    )
+    .unwrap();
+
+    // Contacts list includes both merged canonical remote peer and legacy remote_bot:* peer.
+    let contacts = store.direct_contacts(&local_bot).unwrap();
+    let canonical_key = format!("remote:{env_id}:{remote_bot_id}");
+    assert_eq!(contacts.len(), 2);
+    let ci_contact = contacts
+        .iter()
+        .find(|c| c.bot_id == canonical_key)
+        .expect("canonical remote peer contact");
+    assert_eq!(ci_contact.name, "CI 守护官");
+    assert_eq!(ci_contact.remote, Some(true));
+    assert_eq!(ci_contact.environment_label.as_deref(), Some("Host-B"));
+    assert_eq!(ci_contact.peer_color.as_deref(), Some("#3b82f6"));
+
+    let legacy_contact = contacts
+        .iter()
+        .find(|c| c.bot_id == legacy_origin)
+        .expect("legacy remote_bot contact");
+    assert_eq!(legacy_contact.name, "老战友");
+    assert_eq!(legacy_contact.environment_label.as_deref(), Some("ZHY-Dev"));
+
+    // Querying by canonical `remote:<env>:<bot_id>`, by inbound `origin_same`, OR by bare `remote_bot_id`
+    // all return the merged 4-message transcript (outbound req + reply, inbound req + reply).
+    for peer_query in [&canonical_key, &origin_same, remote_bot_id] {
+        let p = store.direct_page(&page(&local_bot, peer_query)).unwrap();
+        assert_eq!(p.messages.len(), 4, "query={peer_query}");
+        assert!(p
+            .messages
+            .iter()
+            .any(|m| m.body.contains("全部 42 项测试已通过")));
+        assert!(p
+            .messages
+            .iter()
+            .any(|m| m.body == "请提供最近一次发布日志"));
+        assert!(p.messages.iter().any(|m| m.body == "发布日志已整理完毕。"));
+        assert!(p
+            .messages
+            .iter()
+            .all(|m| m.remote == Some(true) && !m.can_retry));
+    }
+
+    // Legacy inbound `remote_bot:<hash>` also loads cleanly with request + reply.
+    let legacy_page = store
+        .direct_page(&page(&local_bot, &legacy_origin))
+        .unwrap();
+    assert_eq!(legacy_page.messages.len(), 2);
+    assert_eq!(legacy_page.messages[0].subject, "历史任务");
+    assert_eq!(legacy_page.messages[0].body, "历史跨设备消息正文");
+    assert_eq!(legacy_page.messages[1].body, "历史任务已完成");
+}

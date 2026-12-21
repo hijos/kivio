@@ -48,7 +48,7 @@ it('shows a task created in chat and opens its bound conversation directly', asy
   expect(prompt).toBeVisible()
   expect(rule).toBeVisible()
   expect(screen.getByText(/后 · /)).toBeVisible()
-  expect(screen.getByText('codex')).toBeVisible()
+  expect(screen.getByText('Codex')).toBeVisible()
   // Key schedule/target/agent facts sit above the prompt preview
   expect(rule.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(link).toHaveAttribute('href', '#chat/news-thread')
@@ -109,7 +109,7 @@ it('highlights trigger rule, countdown, bot avatar/name, and agent above the pro
   expect(botLink).toHaveTextContent('日常全能助理')
   expect(screen.getByText('每天 08:50')).toBeVisible()
   expect(screen.getByText(/2 小时 1[45] 分后 · /)).toBeVisible()
-  expect(screen.getByText('codex · gpt-6.2-sol')).toBeVisible()
+  expect(screen.getByText('Codex · GPT-6.2 Sol')).toBeVisible()
 
   const prompt = screen.getByText(task.prompt)
   expect(botLink.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()

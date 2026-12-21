@@ -929,17 +929,22 @@ impl RemoteWebGateway {
             if cookie_auth.session_is_valid(id, now) {
                 continue;
             }
-            match self.kivio_link.auth().find_live_successor_session(id, now_ms) {
+            match self
+                .kivio_link
+                .auth()
+                .find_live_successor_session(id, now_ms)
+            {
                 Some(successor) if successor == id => {}
                 Some(successor) => {
                     if let Some(old) = runtime.active_ws_sessions.remove(&id) {
-                        let target = runtime
-                            .active_ws_sessions
-                            .entry(successor)
-                            .or_insert_with(|| ActiveDevice {
-                                count: 0,
-                                revoked: old.revoked.clone(),
-                            });
+                        let target =
+                            runtime
+                                .active_ws_sessions
+                                .entry(successor)
+                                .or_insert_with(|| ActiveDevice {
+                                    count: 0,
+                                    revoked: old.revoked.clone(),
+                                });
                         target.count += old.count;
                     }
                 }

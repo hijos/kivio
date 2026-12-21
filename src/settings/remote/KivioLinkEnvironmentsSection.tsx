@@ -287,7 +287,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
           ? `${webSession.label} · 局域网 Cookie 基础会话（宿主机开发与高级配置需改用 HTTPS/DPoP 或 Kivio Link 全权配对）`
           : `${webSession.label} · LAN Cookie basic session (privileged host development and configuration require HTTPS/DPoP or Kivio Link full-device pairing)`)
       : envCapabilities.sessionTier === 'owner_full_device'
-        ? (zh ? `${webSession.label} · 全权设备会话（DPoP）` : `${webSession.label} · Full-device session (DPoP)`)
+        ? (zh ? `${webSession.label} · 全权设备会话 · DPoP` : `${webSession.label} · Full-device session · DPoP`)
         : envCapabilities.sessionTier === 'scoped'
           ? (zh ? `${webSession.label} · 受限权限会话` : `${webSession.label} · Scoped session`)
           : webSession.label
@@ -312,15 +312,17 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
           <>
             <SettingRow
               label={
-                <span className="flex flex-wrap items-center gap-2">
-                  <Cloud size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                  <span className="break-all font-medium">{runtime.cloudUser.email}</span>
-                  <PillBadge active={!expired && !offline && !unavailable}>
-                    {expired ? (zh ? '登录已过期' : 'Sign-in expired')
-                      : offline ? (zh ? '本机离线' : 'Offline')
-                        : unavailable ? (zh ? '同步失败' : 'Sync failed')
-                          : (zh ? '已登录' : 'Signed in')}
-                  </PillBadge>
+                <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+                  <Cloud size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                  <span className="min-w-0 truncate font-medium" title={runtime.cloudUser.email}>{runtime.cloudUser.email}</span>
+                  <span className="shrink-0">
+                    <PillBadge active={!expired && !offline && !unavailable}>
+                      {expired ? (zh ? '登录已过期' : 'Sign-in expired')
+                        : offline ? (zh ? '本机离线' : 'Offline')
+                          : unavailable ? (zh ? '同步失败' : 'Sync failed')
+                            : (zh ? '已登录' : 'Signed in')}
+                    </PillBadge>
+                  </span>
                 </span>
               }
               description={
@@ -582,18 +584,18 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             <MachineGlyph machine={dev.machine ?? undefined} size={16} />
                             <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="truncate font-medium text-[var(--text)]">{dev.label}</span>
-                                <span className="rounded-full bg-[var(--bg-pill)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                              <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                                <span className="min-w-0 truncate font-medium text-[var(--text)]">{dev.label}</span>
+                                <span className="shrink-0 rounded-full bg-[var(--bg-pill)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                                   {sourceLabel}
                                 </span>
                                 {dev.tailscaleHttpsUrl && (
-                                  <span className="rounded-full bg-[var(--success-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                                  <span className="shrink-0 rounded-full bg-[var(--success-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
                                     HTTPS
                                   </span>
                                 )}
                                 {alreadyAdded && (
-                                  <span className="text-[11px] text-[var(--text-faint)]">
+                                  <span className="shrink-0 text-[11px] text-[var(--text-faint)]">
                                     {zh ? '已添加' : 'Saved'}
                                   </span>
                                 )}

@@ -11,6 +11,7 @@ import { AgentAvatar } from './AgentAvatar'
 import { AgentStatus } from './AgentProgress'
 import { useSubagentRoster } from './useSubagentRoster'
 import { ChatMarkdown } from '../ChatMarkdown'
+import { openPeerThreadViewer, parsePeerDelegatedThreadId } from '../devices/peerThreadViewerStore'
 import { requestDockSubagent, type DockSubagent } from '../dock/dockPreview'
 import { TimelineDivider } from '../TimelineDivider'
 import { cancelDelegatedTask, delegationStatusLabel, isDelegationPending, type DelegationChild } from './delegation'
@@ -18,17 +19,18 @@ import './AgentHub.css'
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-const lifecycleLabels = new Map<string, string>([
-  ['turn_start', 'Run started'],
-  ['turn_end', 'Run ended'],
-  ['completed', 'Completed'],
-  ['failed', 'Failed'],
-  ['aborted', 'Stopped'],
-  ['compaction', 'Context compacted'],
+const lifecycleLabels = new Map<string, [string, string]>([
+  ['turn_start', ['开始运行', 'Run started']],
+  ['turn_end', ['运行结束', 'Run ended']],
+  ['completed', ['已完成', 'Completed']],
+  ['failed', ['失败', 'Failed']],
+  ['aborted', ['已停止', 'Stopped']],
+  ['compaction', ['上下文已压缩', 'Context compacted']],
 ])
 
-function lifecycleLabel(status: string) {
-  return lifecycleLabels.get(status)
+function lifecycleLabel(status: string, zh: boolean) {
+  const pair = lifecycleLabels.get(status)
+  return pair ? pair[zh ? 0 : 1] : undefined
 }
 
 export function DelegationTaskListRow({ child, conversationId, onOpenConversation }: {
@@ -39,8 +41,13 @@ export function DelegationTaskListRow({ child, conversationId, onOpenConversatio
   const zh = useLang() === 'zh'
   const [stopping, setStopping] = useState(false)
   const remote = child.threadId.startsWith('peer:')
-  const openConversation = remote ? undefined : onOpenConversation
+  const peerTarget = remote ? parsePeerDelegatedThreadId(child.threadId) : null
   const title = child.title || (zh ? '委派任务' : 'Delegated task')
+  const openRow = peerTarget
+    ? () => openPeerThreadViewer({ ...peerTarget, title })
+    : !remote && onOpenConversation
+      ? () => onOpenConversation(child.threadId)
+      : undefined
   const detail = child.error || child.activity
   const label = delegationStatusLabel(child.status, child.waitingForInput, remote)
   const status = child.waitingForInput ? 'waiting_for_input' : child.status
@@ -52,18 +59,21 @@ export function DelegationTaskListRow({ child, conversationId, onOpenConversatio
   }
   const content = <>
     {child.runtime && <AgentIcon id={child.runtime} size={16} className="shrink-0" />}
-    <span className="flex min-w-0 flex-1 flex-col">
-      <span className="truncate font-medium">{title}</span>
-      {detail && <span className="truncate text-[11px] text-[var(--text-muted)]">{detail}</span>}
+    <span className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap overflow-hidden">
+      <span className={`truncate font-medium${detail ? ' max-w-[55%] shrink-0' : ' min-w-0'}`}>{title}</span>
+      {detail && <>
+        <span aria-hidden="true" className="shrink-0 text-[var(--text-muted)]">·</span>
+        <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-muted)]">{detail}</span>
+      </>}
     </span>
     <AgentStatus state={status} label={label} />
-    {openConversation && <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
+    {openRow && <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
   </>
   return <div className="group/agent flex items-center">
-    {openConversation ? <button type="button" className="kv-agent-list-row" title={detail ?? title}
-      onClick={() => openConversation(child.threadId)}>{content}</button>
+    {openRow ? <button type="button" className="kv-agent-list-row" title={detail ?? title}
+      onClick={openRow}>{content}</button>
       : <div className="kv-agent-list-row" title={detail ?? title}>{content}</div>}
-    {!remote && isDelegationPending(child.status) && <IconButton variant="ghost" size="sm" disabled={stopping}
+    {isDelegationPending(child.status) && <IconButton variant="ghost" size="sm" disabled={stopping}
       label={zh ? `停止 ${title}` : `Stop ${title}`}
       className="shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/agent:opacity-100"
       onClick={() => void stop()}>
@@ -128,14 +138,14 @@ export function SubagentTaskList({ conversationId, roster, delegated = [], onOpe
       {agents.length > 0 && <IconButton variant="ghost" aria-haspopup="dialog" label={zh ? '查看子代理活动' : 'View subagent activity'} onClick={() => setShowActivity(true)}><Activity size={15} /></IconButton>}
     </header>
     {active.length + activeDelegations.length > 0 && <section className="kv-agent-group">
-      <h4>Active</h4>
+      <h4>{zh ? '进行中' : 'Active'}</h4>
       {active.map(agentRow)}
       {activeDelegations.map(delegatedRow)}
     </section>}
     {finishedCount > 0 && <details className="kv-agent-group group/finished">
       <summary className="kv-agent-list-row list-none">
         <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
-        Finished · {finishedCount}
+        {zh ? '已结束' : 'Finished'} · {finishedCount}
       </summary>
       {finished.map(agentRow)}
       {finishedDelegations.map(delegatedRow)}
@@ -287,7 +297,7 @@ function SubagentActivityList({ conversationId, roster, onSelect }: {
       {visible?.map(row => <button type="button" key={`${row.agentId}:${row.entryId}`} className="kv-agent-list-row" onClick={() => onSelect(row)}>
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{names.get(row.agentId) || row.agentId} · {labels[row.kind]}</span>
-          <span className="block truncate text-xs text-[var(--text-muted)]">{row.kind === 'lifecycle' ? lifecycleLabel(row.summary) || row.summary : row.summary}</span>
+          <span className="block truncate text-xs text-[var(--text-muted)]">{row.kind === 'lifecycle' ? lifecycleLabel(row.summary, zh) || row.summary : row.summary}</span>
         </span>
         {row.timestamp != null && <time className="shrink-0 text-xs text-[var(--text-muted)]">{new Date(row.timestamp).toLocaleTimeString()}</time>}
         <ChevronRight size={14} aria-hidden="true" />
@@ -320,7 +330,7 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
   const follow = useRef(true)
   const anchor = useRef<HTMLElement>(null)
   const selected = entries.find(entry => entry.id === entryId)
-  const selectedLabel = selected && transcriptLifecycleLabel(selected)
+  const selectedLabel = selected && transcriptLifecycleLabel(selected, zh)
   const conversation = entries.filter(entry => isConversationMessage(entry) || transcriptTool(entry)
     || (entry === selected && (entry.role === 'irc' || selectedLabel)))
   const groups: [SubagentTranscriptEntry, ...SubagentTranscriptEntry[]][] = []
@@ -423,7 +433,7 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
     })}
     {!error && (!loaded || (conversation.length === 0 && !assignment?.trim())) && <p role="status" className="text-sm text-[var(--text-muted)]">
       {!loaded ? zh ? '正在加载…' : 'Loading…'
-        : agent.status === 'running' ? 'Waiting for a reply…'
+        : agent.status === 'running' ? (zh ? '等待回复…' : 'Waiting for a reply…')
           : zh ? '暂无对话记录' : 'No conversation history'}
     </p>}
     {error && <div role="alert" className="space-y-2 py-3 text-xs"><p className="break-words">{error}</p>
@@ -438,12 +448,12 @@ function transcriptTool(entry: SubagentTranscriptEntry): string {
   return /^[\w:.-]+$/.test(name) ? name.replace(/^native__/, '') : ''
 }
 
-function transcriptLifecycleLabel(entry: SubagentTranscriptEntry) {
-  if (entry.kind === 'compaction') return lifecycleLabel('compaction')
+function transcriptLifecycleLabel(entry: SubagentTranscriptEntry, zh: boolean) {
+  if (entry.kind === 'compaction') return lifecycleLabel('compaction', zh)
   if (entry.kind !== 'notice') return
   const event = parsedRecord(entry.content)
-  if (event.type === 'turn_start') return lifecycleLabel('turn_start')
+  if (event.type === 'turn_start') return lifecycleLabel('turn_start', zh)
   if (event.type === 'turn_end') {
-    return lifecycleLabel(text(record(event.progress).status)) ?? lifecycleLabel('turn_end')
+    return lifecycleLabel(text(record(event.progress).status), zh) ?? lifecycleLabel('turn_end', zh)
   }
 }

@@ -1180,10 +1180,12 @@ mod tests {
             .is_err());
         drop(maintenance);
 
-        assert!(probe_executable_cached(&binary, &["--version"])
-            .await
-            .unwrap()
-            .executable);
+        assert!(
+            probe_executable_cached(&binary, &["--version"])
+                .await
+                .unwrap()
+                .executable
+        );
         assert_eq!(
             cached_cli_version(&binary).as_deref(),
             Some("test-cli 1.2.3")

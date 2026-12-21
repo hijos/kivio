@@ -2036,6 +2036,14 @@ pub(crate) async fn chat_cancel_delegated_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
+    if task_id.starts_with("peer:") {
+        return crate::app_mcp::peers::cancel_peer_task_for_conversation(
+            &app,
+            &conversation_id,
+            &task_id,
+        )
+        .await;
+    }
     let queue = app
         .try_state::<OrchestrationQueue>()
         .ok_or("Orchestration is unavailable")?;
@@ -2047,6 +2055,24 @@ pub(crate) async fn chat_cancel_delegated_task(
     )
     .await
     .map(|_| ())
+}
+
+/// Cascades a parent conversation stop/cancellation to all active or queued delegated child
+/// tasks owned by `parent` in `OrchestrationQueue`, matching built-in subagent stop semantics.
+pub(crate) async fn cancel_delegated_children_for_parent(app: &AppHandle, parent: &str) {
+    let Some(queue) = app.try_state::<OrchestrationQueue>() else {
+        return;
+    };
+    let task_ids = queue.pending_delegated_task_ids_for_owner(parent);
+    for task_id in task_ids {
+        if let Err(error) =
+            cancel_task(app, &queue, TaskCancellation::Desktop(parent), &task_id).await
+        {
+            eprintln!(
+                "[orchestration] cascade cancel delegated task {task_id} for {parent}: {error}"
+            );
+        }
+    }
 }
 
 enum TaskCancellation<'a> {
@@ -2968,7 +2994,9 @@ fn verify_workspace(
 
 fn check_host_target(target: &Conversation) -> Result<(), String> {
     if target.archived || threads::is_legacy_voice_conversation(target) {
-        return Err("Archived or legacy voice threads cannot be controlled by host orchestration".into());
+        return Err(
+            "Archived or legacy voice threads cannot be controlled by host orchestration".into(),
+        );
     }
     Ok(())
 }

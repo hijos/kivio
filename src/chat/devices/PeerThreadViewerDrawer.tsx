@@ -77,7 +77,7 @@ function summarizeStreamPayload(
           ? toolObj.toolName
           : 'tool'
     const toolStatus =
-      typeof toolObj?.status === 'string' ? ` (${toolObj.status})` : ''
+      typeof toolObj?.status === 'string' ? ` · ${toolObj.status}` : ''
     return {
       seq: item.seq ?? fallbackSeq,
       eventType: 'tool_update',
@@ -542,15 +542,15 @@ export function PeerThreadViewerDrawer({
       }}
     >
       <aside className="flex h-full w-full max-w-lg flex-col border-l border-[var(--border)] bg-[var(--bg)] shadow-xl">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-surface-border)] px-5 py-4">
-          <span className="grid size-10 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+        <header className="flex items-center justify-between gap-3 border-b border-[var(--theme-surface-border)] px-5 py-4">
+          <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
             <DeviceGlyph kind={knownEntry?.target.kind ?? 'Direct'} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-              <span className="truncate">{envLabel}</span>
-              <span>·</span>
-              <span className="inline-flex items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs text-[var(--text-muted)]">
+              <span className="min-w-0 truncate">{envLabel}</span>
+              <span className="shrink-0">·</span>
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                 <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${streamPhase === 'live' ? 'bg-[var(--success)]' : 'bg-[var(--text-faint)]'}`} />
                 {streamPhase === 'live'
                   ? zh
@@ -622,7 +622,7 @@ export function PeerThreadViewerDrawer({
                 {msg.toolName && <span>{msg.toolName}</span>}
               </div>
               <p className="whitespace-pre-wrap break-words text-[var(--text)]">
-                {msg.content || (zh ? '（无文本摘要）' : '(No text preview)')}
+                {msg.content || (zh ? '无文本摘要' : 'No text preview')}
               </p>
             </article>
           ))}

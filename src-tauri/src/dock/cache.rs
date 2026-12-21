@@ -269,9 +269,8 @@ where
                             if !slot.invalidated.load(Ordering::Acquire) {
                                 if let Some(ttl) = ttl.filter(|d| !d.is_zero()) {
                                     let approx_bytes = size_fn(&value);
-                                    let fits_budget = self
-                                        .max_bytes
-                                        .is_none_or(|limit| approx_bytes <= limit);
+                                    let fits_budget =
+                                        self.max_bytes.is_none_or(|limit| approx_bytes <= limit);
                                     if fits_budget {
                                         if let Some(prev) = inner.entries.remove(&key) {
                                             inner.total_bytes =
@@ -559,6 +558,9 @@ mod tests {
             .unwrap();
         // 总字节 12 > 10，淘汰最老的 "a"。
         assert_eq!(cache.get_cached(&"a".to_string()), None);
-        assert_eq!(cache.get_cached(&"b".to_string()).as_deref(), Some("abcdef"));
+        assert_eq!(
+            cache.get_cached(&"b".to_string()).as_deref(),
+            Some("abcdef")
+        );
     }
 }

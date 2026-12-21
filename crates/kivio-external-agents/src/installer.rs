@@ -999,7 +999,10 @@ async fn pypi_latest_version(http: &reqwest::Client, package: &str) -> Result<St
         .ok_or_else(|| "PyPI 响应缺少版本号".to_string())
 }
 
-async fn latest_version(http: &reqwest::Client, spec: &AgentInstallSpec) -> Result<Option<String>, String> {
+async fn latest_version(
+    http: &reqwest::Client,
+    spec: &AgentInstallSpec,
+) -> Result<Option<String>, String> {
     if let Some(package) = spec.npm_package {
         npm_latest_version(http, package).await.map(Some)
     } else if let Some(package) = spec.pypi_package {
@@ -2238,10 +2241,9 @@ esac
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // Fresh install needs manifest: retries transient 503 on /latest and returns reusable manifest.
-        let (version, manifest) =
-            npm_latest_manifest_at(&http, &origin, "@deepseek-ai/dsh", true)
-                .await
-                .expect("should recover from transient 503 on retry");
+        let (version, manifest) = npm_latest_manifest_at(&http, &origin, "@deepseek-ai/dsh", true)
+            .await
+            .expect("should recover from transient 503 on retry");
         assert_eq!(version, "0.3.0-rc.4");
         assert_eq!(latest_hits.load(Ordering::SeqCst), 2);
         let manifest = manifest.expect("fresh install lookup must retain /latest manifest");
@@ -2391,9 +2393,10 @@ esac
             async move {
                 let def = get_agent_def(agent).unwrap();
                 let latest = latest_version(http, &def.install).await.unwrap().unwrap();
-                let plan = prepare_npm_install(http, def, None, None, Some(&latest), None, None, env)
-                    .await
-                    .unwrap();
+                let plan =
+                    prepare_npm_install(http, def, None, None, Some(&latest), None, None, env)
+                        .await
+                        .unwrap();
                 assert!(plan.binary.starts_with(prefix));
                 let outcome = tokio::time::timeout(
                     Duration::from_secs(330),

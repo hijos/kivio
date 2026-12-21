@@ -48,10 +48,8 @@ pub(crate) async fn run_tool_round(
         if call.arguments_parse_error.is_some() {
             return None;
         }
-        let (resolved_tool, resolved_call) = env
-            .executor
-            .resolve_tool_call(tool, call.clone())
-            .ok()?;
+        let (resolved_tool, resolved_call) =
+            env.executor.resolve_tool_call(tool, call.clone()).ok()?;
         resolved_tool
             .checkpoint_before_dispatch
             .then(|| pending_tool_record(&resolved_tool, &resolved_call, round))
@@ -302,7 +300,8 @@ pub async fn execute_tool_round(
                 );
                 break;
             }
-            let result = invalid_tool_arguments_result(host, &ctx, &tool_call, declared_tool, error);
+            let result =
+                invalid_tool_arguments_result(host, &ctx, &tool_call, declared_tool, error);
             push_tool_execution_result(result, &mut response_messages, &mut tool_records);
             continue;
         }

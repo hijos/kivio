@@ -77,6 +77,7 @@ pub struct Bots {
     pub context_cache: runtime::BotTurnContextCache,
     peer_send_lock: tokio::sync::Mutex<()>,
     peer_mail_changed: tokio::sync::Notify,
+    remote_receipts_changed: tokio::sync::Notify,
     activities: parking_lot::Mutex<HashMap<String, BotActivity>>,
     activity_changed: tokio::sync::Notify,
     home_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -91,6 +92,7 @@ impl Bots {
             context_cache: runtime::BotTurnContextCache::default(),
             peer_send_lock: tokio::sync::Mutex::new(()),
             peer_mail_changed: tokio::sync::Notify::new(),
+            remote_receipts_changed: tokio::sync::Notify::new(),
             activities: Default::default(),
             activity_changed: tokio::sync::Notify::new(),
             home_locks: parking_lot::Mutex::new(HashMap::new()),
@@ -203,6 +205,14 @@ impl Bots {
 
     pub async fn wait_peer_mail_changed(&self) {
         self.peer_mail_changed.notified().await;
+    }
+
+    pub fn notify_remote_receipts_changed(&self) {
+        self.remote_receipts_changed.notify_one();
+    }
+
+    pub async fn wait_remote_receipts_changed(&self) {
+        self.remote_receipts_changed.notified().await;
     }
 }
 

@@ -1937,10 +1937,8 @@ mod tests {
                 now_ms + 15_000,
             )
             .unwrap();
-        let (cloud_cred_2, _) = store.issue_cloud_connect_credential(
-            &device_b.thumbprint(),
-            now + TimeDelta::minutes(55),
-        );
+        let (cloud_cred_2, _) = store
+            .issue_cloud_connect_credential(&device_b.thumbprint(), now + TimeDelta::minutes(55));
         let renew_55m_sec = now_sec + 55 * 60;
         let renew_55m_proof = device_b
             .sign_proof("POST", tunnel_token_url, renew_55m_sec, None, None)

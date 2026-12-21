@@ -318,20 +318,42 @@ pub(super) async fn refresh(dir: &Path, force: bool) -> Result<i64, String> {
     refresh_with_urls(dir, force, &[URL, API_URL]).await
 }
 
+const SUCCESS_COOLDOWN_SECS: u64 = 60;
+const ERROR_COOLDOWN_SECS: u64 = 5 * 60;
+const RATE_LIMIT_COOLDOWN_SECS: u64 = 30 * 60;
+
+fn error_cooldown_secs(error: &str) -> u64 {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("forbidden")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+    {
+        RATE_LIMIT_COOLDOWN_SECS
+    } else {
+        ERROR_COOLDOWN_SECS
+    }
+}
+
 async fn refresh_with_urls(dir: &Path, force: bool, urls: &[&str]) -> Result<i64, String> {
     static LOCK: tokio::sync::Mutex<BTreeMap<PathBuf, std::time::Instant>> =
         tokio::sync::Mutex::const_new(BTreeMap::new());
-    let mut attempts = LOCK.lock().await;
+    let mut next_allowed = LOCK.lock().await;
     let fetched = load(dir)?;
     let now = Local::now().timestamp();
+    let instant_now = std::time::Instant::now();
     if now - fetched < if force { 60 } else { 86400 }
-        || attempts
+        || next_allowed
             .get(dir)
-            .is_some_and(|at| at.elapsed().as_secs() < 60)
+            .is_some_and(|until| instant_now < *until)
     {
         return Ok(fetched);
     }
-    attempts.insert(dir.to_path_buf(), std::time::Instant::now());
+    next_allowed.insert(
+        dir.to_path_buf(),
+        instant_now + std::time::Duration::from_secs(SUCCESS_COOLDOWN_SECS),
+    );
     let client = crate::network_proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -347,11 +369,21 @@ async fn refresh_with_urls(dir: &Path, force: bool, urls: &[&str]) -> Result<i64
                 let fetched_at = Local::now().timestamp();
                 db.execute("INSERT INTO price_cache VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET fetched_at=excluded.fetched_at,document=excluded.document",rusqlite::params![fetched_at,document.to_string()]).map_err(|e|e.to_string())?;
                 install_rates(dir, fetched_at, table)?;
+                next_allowed.insert(
+                    dir.to_path_buf(),
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(SUCCESS_COOLDOWN_SECS),
+                );
                 return Ok(fetched_at);
             }
             Err(e) => error = e,
         }
     }
+    let cooldown = error_cooldown_secs(&error);
+    next_allowed.insert(
+        dir.to_path_buf(),
+        std::time::Instant::now() + std::time::Duration::from_secs(cooldown),
+    );
     Err(format!(
         "LiteLLM prices could not refresh; keeping cached prices: {error}"
     ))
@@ -861,5 +893,26 @@ mod tests {
         assert!((estimate_with(&table, "model", &u, "cli", None).unwrap() - 0.0268).abs() < 1e-10);
         assert_eq!(estimate_with(&table, "unknown", &u, "cli", None), None);
         assert!(parse(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn price_refresh_backoff_and_403_cooldown_escalate_properly() {
+        assert_eq!(super::super::price_refresh_backoff_secs(1), 5 * 60);
+        assert_eq!(super::super::price_refresh_backoff_secs(2), 15 * 60);
+        assert_eq!(super::super::price_refresh_backoff_secs(3), 60 * 60);
+        assert_eq!(super::super::price_refresh_backoff_secs(4), 6 * 60 * 60);
+        assert_eq!(super::super::price_refresh_backoff_secs(9), 6 * 60 * 60);
+        assert_eq!(
+            error_cooldown_secs("HTTP status client error (403 Forbidden)"),
+            RATE_LIMIT_COOLDOWN_SECS
+        );
+        assert_eq!(
+            error_cooldown_secs("429 Too Many Requests"),
+            RATE_LIMIT_COOLDOWN_SECS
+        );
+        assert_eq!(
+            error_cooldown_secs("connection timed out"),
+            ERROR_COOLDOWN_SECS
+        );
     }
 }

@@ -338,6 +338,141 @@ pub fn record_peer_request(
     })
 }
 
+#[derive(Debug, Default)]
+pub struct RemoteSenderMetadata<'a> {
+    pub sender_bot_id: Option<&'a str>,
+    pub sender_bot_name: Option<&'a str>,
+    pub sender_bot_avatar: Option<&'a super::types::BotAvatar>,
+    pub sender_bot_color: Option<&'a str>,
+    pub sender_env_id: Option<&'a str>,
+    pub sender_env_label: Option<&'a str>,
+    pub subject: Option<&'a str>,
+}
+
+pub fn save_remote_sender_metadata(
+    store: &BotStore,
+    message_id: &str,
+    meta: &RemoteSenderMetadata<'_>,
+) -> Result<(), String> {
+    let avatar_json = meta
+        .sender_bot_avatar
+        .and_then(super::remote::portable_avatar)
+        .and_then(|a| serde_json::to_string(&a).ok());
+    let sender_bot_id = meta.sender_bot_id.map(str::trim).filter(|s| !s.is_empty());
+    let sender_bot_name = meta
+        .sender_bot_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender_bot_color = meta
+        .sender_bot_color
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender_env_id = meta.sender_env_id.map(str::trim).filter(|s| !s.is_empty());
+    let sender_env_label = meta
+        .sender_env_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let subject = meta.subject.map(str::trim).filter(|s| !s.is_empty());
+    store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_requests
+             SET sender_bot_id = COALESCE(?2, sender_bot_id),
+                 sender_bot_name = COALESCE(?3, sender_bot_name),
+                 sender_bot_avatar = COALESCE(?4, sender_bot_avatar),
+                 sender_bot_color = COALESCE(?5, sender_bot_color),
+                 sender_env_id = COALESCE(?6, sender_env_id),
+                 sender_env_label = COALESCE(?7, sender_env_label),
+                 subject = COALESCE(?8, subject)
+             WHERE message_id = ?1",
+            params![
+                message_id,
+                sender_bot_id,
+                sender_bot_name,
+                avatar_json,
+                sender_bot_color,
+                sender_env_id,
+                sender_env_label,
+                subject,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Restore a `PeerSendReceipt` for a work-chat `bot_send(action="send")` call when an ACP client
+/// omitted the MCP tool output.
+pub fn restore_work_send_receipt(
+    store: &BotStore,
+    source_conversation_id: &str,
+    to_target: &str,
+    purpose: &str,
+    subject: &str,
+    body: &str,
+    destination: &SendDestination,
+) -> Option<PeerSendReceipt> {
+    let purpose = purpose.trim().to_ascii_lowercase();
+    if !matches!(purpose.as_str(), "question" | "handoff") {
+        return None;
+    }
+    let target = store.find_bot_by_name_or_id(to_target)?;
+    let send_key_digest = Sha256::digest(
+        serde_json::to_vec(&(
+            source_conversation_id,
+            &target.id,
+            &purpose,
+            subject.trim(),
+            body.trim(),
+            destination.item_number(),
+            *destination == SendDestination::NewTopic,
+            destination.topic_id(),
+        ))
+        .ok()?,
+    );
+    let send_key = hex_prefix(&send_key_digest, 16);
+    let found = store
+        .with_conn(|conn| {
+            let exact: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT r.message_id, m.target_conversation
+                     FROM bot_work_requests r
+                     JOIN bot_peer_mail m ON m.message_id = r.message_id
+                     WHERE r.send_key = ?1 AND m.source_conversation = ?2 AND r.to_bot_id = ?3
+                     ORDER BY r.created_at DESC LIMIT 1",
+                    params![send_key, source_conversation_id, target.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exact.is_some() {
+                return Ok(exact);
+            }
+            conn.query_row(
+                "SELECT r.message_id, m.target_conversation
+                 FROM bot_work_requests r
+                 JOIN bot_peer_mail m ON m.message_id = r.message_id
+                 WHERE m.source_conversation = ?1 AND r.to_bot_id = ?2 AND r.purpose = ?3
+                 ORDER BY r.created_at DESC LIMIT 1",
+                params![source_conversation_id, target.id, purpose],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        })
+        .ok()
+        .flatten()?;
+    Some(PeerSendReceipt {
+        receipt_kind: "work_request",
+        status: "queued",
+        to_bot_id: target.id,
+        to_bot_name: target.name,
+        purpose,
+        target_conversation_id: Some(found.1),
+        message_id: Some(found.0),
+        note: "协作请求已保存并等待投递。对方的答复会返回发起对话。".into(),
+    })
+}
+
 // CI deduplication lasts for the lifetime of the request, including after delivery.
 // Ordinary peer messages keep their short duplicate window.
 pub fn ci_request(store: &BotStore, key: &str) -> Result<Option<String>, String> {
@@ -352,7 +487,7 @@ pub fn ci_request(store: &BotStore, key: &str) -> Result<Option<String>, String>
     })
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerReplyKind {
     Accepted,

@@ -156,7 +156,11 @@ fn insert(db: &Connection, record: &UsageRecord) -> Result<(), String> {
         record.created_at,
         record.completed_at,
         i64::try_from(record.duration_ms).map_err(db_error)?,
-        record.first_token_ms.map(i64::try_from).transpose().map_err(db_error)?,
+        record
+            .first_token_ms
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
         record.source,
         record.operation,
         record.provider_id,
@@ -166,13 +170,41 @@ fn insert(db: &Connection, record: &UsageRecord) -> Result<(), String> {
         record.status,
         record.status_code,
         record.usage_source,
-        record.input_tokens.map(i64::try_from).transpose().map_err(db_error)?,
-        record.output_tokens.map(i64::try_from).transpose().map_err(db_error)?,
-        record.total_tokens.map(i64::try_from).transpose().map_err(db_error)?,
-        record.cached_input_tokens.map(i64::try_from).transpose().map_err(db_error)?,
-        record.cache_creation_input_tokens.map(i64::try_from).transpose().map_err(db_error)?,
-        record.cache_creation_input_tokens_long.map(i64::try_from).transpose().map_err(db_error)?,
-        record.reasoning_tokens.map(i64::try_from).transpose().map_err(db_error)?,
+        record
+            .input_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .output_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .total_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .cached_input_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .cache_creation_input_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .cache_creation_input_tokens_long
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
+        record
+            .reasoning_tokens
+            .map(i64::try_from)
+            .transpose()
+            .map_err(db_error)?,
         record.reasoning_effort,
         record.cost_usd,
         record.cost_source,
@@ -180,7 +212,8 @@ fn insert(db: &Connection, record: &UsageRecord) -> Result<(), String> {
         record.message_id,
         record.error_kind,
         record.service_tier
-    ]).map_err(db_error)?;
+    ])
+    .map_err(db_error)?;
     Ok(())
 }
 pub(super) fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
@@ -590,7 +623,9 @@ impl StatsReader {
         }
 
         let (summary, first_record) = tx
-            .prepare_cached(&format!("SELECT {TOTALS}, min(created_at) FROM accounted{filter}"))
+            .prepare_cached(&format!(
+                "SELECT {TOTALS}, min(created_at) FROM accounted{filter}"
+            ))
             .map_err(db_error)?
             .query_row(params_from_iter(&values), |row| {
                 Ok((summary_row(row)?, row.get(14)?))
@@ -840,9 +875,7 @@ mod tests {
         let synchronous: i64 = db
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .unwrap();
-        let cache_size: i64 = db
-            .query_row("PRAGMA cache_size", [], |r| r.get(0))
-            .unwrap();
+        let cache_size: i64 = db.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
         assert_eq!(journal_mode.to_lowercase(), "wal");
         assert_eq!(synchronous, 2); // FULL
         assert_eq!(cache_size, -8_192);
@@ -879,9 +912,23 @@ mod tests {
             error_kind: None,
         };
         assert!(!cli_file_unchanged(&db, "log.jsonl", "stamp1").unwrap());
-        save_cli_file(&mut db, "log.jsonl", "stamp1", std::slice::from_ref(&rec), &[]).unwrap();
+        save_cli_file(
+            &mut db,
+            "log.jsonl",
+            "stamp1",
+            std::slice::from_ref(&rec),
+            &[],
+        )
+        .unwrap();
         assert!(cli_file_unchanged(&db, "log.jsonl", "stamp1").unwrap());
-        save_cli_file(&mut db, "log.jsonl", "stamp2", std::slice::from_ref(&rec), &[]).unwrap();
+        save_cli_file(
+            &mut db,
+            "log.jsonl",
+            "stamp2",
+            std::slice::from_ref(&rec),
+            &[],
+        )
+        .unwrap();
         assert!(cli_file_unchanged(&db, "log.jsonl", "stamp2").unwrap());
     }
 }

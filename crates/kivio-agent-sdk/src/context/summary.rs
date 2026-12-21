@@ -430,10 +430,7 @@ pub async fn summarize_history_with_budget(
                 .iter()
                 .rev()
                 .take_while(|message| {
-                    matches!(
-                        message.role(),
-                        Some(ModelRole::User | ModelRole::Developer)
-                    )
+                    matches!(message.role(), Some(ModelRole::User | ModelRole::Developer))
                 })
                 .count();
             runtime_end = history.len() - follow_ups;
@@ -1309,7 +1306,10 @@ mod tests {
             RuntimeMessage::system("system"),
             RuntimeMessage::from("first task"),
             RuntimeMessage::text(ModelRole::Assistant, "large answer ".repeat(1_200)),
-            RuntimeMessage::text(ModelRole::Developer, "<subagent-result>done</subagent-result>"),
+            RuntimeMessage::text(
+                ModelRole::Developer,
+                "<subagent-result>done</subagent-result>",
+            ),
             RuntimeMessage::from("next user question"),
         ];
         let mut options = SummaryOptions::new("summary-provider", "model", 8_000);
@@ -1318,10 +1318,17 @@ mod tests {
         let budget = HistoryBudget::new(6_976, 6_000, 0, &|messages| {
             estimate_request_tokens(messages, "model")
         });
-        let result =
-            summarize_history_with_budget(&Summary, &options, &history, None, None, None, Some(budget))
-                .await
-                .expect("compaction succeeds");
+        let result = summarize_history_with_budget(
+            &Summary,
+            &options,
+            &history,
+            None,
+            None,
+            None,
+            Some(budget),
+        )
+        .await
+        .expect("compaction succeeds");
         let (plan, _) = result.expect("history must be compactable across developer notice");
         assert!(plan.covered.end <= 4);
         assert_eq!(history.last().unwrap().text_content(), "next user question");

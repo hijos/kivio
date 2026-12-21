@@ -40,6 +40,9 @@ pub use kivio_host_core::network_proxy::{
 
 /// Hosts that never go through a custom proxy, whatever the user's bypass list says.
 const LOOPBACK_BYPASS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+/// Extra loopback/emulator host bypassed when deriving `NO_PROXY` from Windows system proxy.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_SYSTEM_EXTRA_BYPASS: &str = "10.0.2.2";
 const PROXY_ENV: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 const TEST_URL: &str = "https://www.google.com/generate_204";
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -386,6 +389,114 @@ fn parse_macos_scutil_proxy(stdout: &str, target_host: &str, is_wss: bool) -> Op
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct WindowsChildProxyEnv {
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    all_proxy: Option<String>,
+    no_proxy: String,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_env_proxy_url(url: &reqwest::Url) -> String {
+    let raw = url.as_str();
+    if url.path() == "/" && url.query().is_none() && url.fragment().is_none() {
+        raw.trim_end_matches('/').to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_registry_proxy_entry(default_scheme: &str, raw: &str) -> Option<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return parse_url(trimmed).ok();
+    }
+    parse_url(&format!("{default_scheme}://{trimmed}")).ok()
+}
+
+/// 将 Windows 注册表 `Internet Settings` 的代理配置转为子进程环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_registry_child_proxy_env(
+    proxy_enable: u32,
+    proxy_server: &str,
+    proxy_override: &str,
+) -> Option<WindowsChildProxyEnv> {
+    if proxy_enable == 0 {
+        return None;
+    }
+    let server = proxy_server.trim();
+    if server.is_empty() {
+        return None;
+    }
+
+    let (http_url, https_url, socks_url) = if !server.contains('=') {
+        let url = parse_windows_registry_proxy_entry("http", server)?;
+        if url.scheme().starts_with("socks") {
+            (Some(url.clone()), Some(url.clone()), Some(url))
+        } else {
+            (Some(url.clone()), Some(url), None)
+        }
+    } else {
+        let mut http_url = None;
+        let mut https_url = None;
+        let mut socks_url = None;
+        for part in server.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((scheme, addr)) = part.split_once('=') else {
+                continue;
+            };
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" => https_url = parse_windows_registry_proxy_entry("http", addr),
+                "http" => http_url = parse_windows_registry_proxy_entry("http", addr),
+                "socks" | "socks5" | "socks5h" => {
+                    socks_url = parse_windows_registry_proxy_entry("socks5h", addr)
+                }
+                _ => {}
+            }
+        }
+        let resolved_http = http_url
+            .clone()
+            .or_else(|| https_url.clone())
+            .or_else(|| socks_url.clone());
+        let resolved_https = https_url.or(http_url).or_else(|| socks_url.clone());
+        (resolved_http, resolved_https, socks_url)
+    };
+
+    if http_url.is_none() && https_url.is_none() && socks_url.is_none() {
+        return None;
+    }
+
+    let mut no_proxy: Vec<String> = LOOPBACK_BYPASS
+        .iter()
+        .map(|h| (*h).to_string())
+        .chain(std::iter::once(WINDOWS_SYSTEM_EXTRA_BYPASS.to_string()))
+        .collect();
+    for entry in proxy_override
+        .split([';', ',', ' ', '\t'])
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("<local>"))
+    {
+        if !no_proxy
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(entry))
+        {
+            no_proxy.push(entry.to_string());
+        }
+    }
+
+    Some(WindowsChildProxyEnv {
+        http_proxy: http_url.as_ref().map(format_env_proxy_url),
+        https_proxy: https_url.as_ref().map(format_env_proxy_url),
+        all_proxy: socks_url.as_ref().map(format_env_proxy_url),
+        no_proxy: no_proxy.join(","),
+    })
+}
+
 /// 解析 Windows 注册表 `Internet Settings` 的代理配置（`ProxyEnable` / `ProxyServer` / `ProxyOverride`）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_windows_registry_proxy(
@@ -412,19 +523,8 @@ fn parse_windows_registry_proxy(
         return None;
     }
 
-    let parse_entry = |default_scheme: &str, raw: &str| -> Option<reqwest::Url> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if trimmed.contains("://") {
-            return parse_url(trimmed).ok();
-        }
-        parse_url(&format!("{default_scheme}://{trimmed}")).ok()
-    };
-
     if !server.contains('=') {
-        return parse_entry("http", server);
+        return parse_windows_registry_proxy_entry("http", server);
     }
 
     let mut https_url = None;
@@ -435,9 +535,11 @@ fn parse_windows_registry_proxy(
             continue;
         };
         match scheme.trim().to_ascii_lowercase().as_str() {
-            "https" => https_url = parse_entry("http", addr),
-            "http" => http_url = parse_entry("http", addr),
-            "socks" | "socks5" | "socks5h" => socks_url = parse_entry("socks5h", addr),
+            "https" => https_url = parse_windows_registry_proxy_entry("http", addr),
+            "http" => http_url = parse_windows_registry_proxy_entry("http", addr),
+            "socks" | "socks5" | "socks5h" => {
+                socks_url = parse_windows_registry_proxy_entry("socks5h", addr)
+            }
             _ => {}
         }
     }
@@ -477,7 +579,7 @@ async fn resolve_os_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<r
 }
 
 #[cfg(target_os = "windows")]
-fn read_windows_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+fn read_windows_registry_internet_settings() -> Option<(u32, String, String)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -565,8 +667,20 @@ fn read_windows_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwe
         let server = read_sz(hkey, "ProxyServer").unwrap_or_default();
         let overrides = read_sz(hkey, "ProxyOverride").unwrap_or_default();
         let _ = RegCloseKey(hkey);
-        parse_windows_registry_proxy(enable, &server, &overrides, target_host, is_wss)
+        Some((enable, server, overrides))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+    let (enable, server, overrides) = read_windows_registry_internet_settings()?;
+    parse_windows_registry_proxy(enable, &server, &overrides, target_host, is_wss)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_child_proxy_env() -> Option<WindowsChildProxyEnv> {
+    let (enable, server, overrides) = read_windows_registry_internet_settings()?;
+    windows_registry_child_proxy_env(enable, &server, &overrides)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -980,10 +1094,11 @@ fn apply_child_env(settings: &NetworkProxySettings) {
     };
     match settings.mode.as_str() {
         MODE_CUSTOM => {
+            // Set NO_PROXY before proxy URLs so concurrent readers never observe a proxy without loopback bypass.
+            set("NO_PROXY", Some(&full_bypass(settings).join(",")));
             for name in PROXY_ENV {
                 set(name, Some(&settings.url));
             }
-            set("NO_PROXY", Some(&full_bypass(settings).join(",")));
         }
         MODE_NONE => {
             for name in PROXY_ENV {
@@ -991,7 +1106,50 @@ fn apply_child_env(settings: &NetworkProxySettings) {
             }
             restore(original, |name| name.eq_ignore_ascii_case("NO_PROXY"));
         }
-        _ => restore(original, |_| true),
+        _ => {
+            restore(original, |_| true);
+            #[cfg(target_os = "windows")]
+            {
+                let has_original_proxy = original.iter().any(|(name, value)| {
+                    PROXY_ENV.iter().any(|p| p.eq_ignore_ascii_case(name))
+                        && value
+                            .as_deref()
+                            .and_then(|v| v.to_str())
+                            .is_some_and(|v| !v.trim().is_empty())
+                });
+                if !has_original_proxy {
+                    if let Some(win_env) = read_windows_system_child_proxy_env() {
+                        let mut no_proxy_entries: Vec<String> = original
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case("NO_PROXY"))
+                            .and_then(|(_, value)| value.as_deref())
+                            .and_then(|v| v.to_str())
+                            .map(bypass_entries)
+                            .unwrap_or_default();
+                        for entry in bypass_entries(&win_env.no_proxy) {
+                            if !no_proxy_entries
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(&entry))
+                            {
+                                no_proxy_entries.push(entry);
+                            }
+                        }
+                        if !no_proxy_entries.is_empty() {
+                            set("NO_PROXY", Some(&no_proxy_entries.join(",")));
+                        }
+                        if let Some(ref v) = win_env.http_proxy {
+                            set("HTTP_PROXY", Some(v));
+                        }
+                        if let Some(ref v) = win_env.https_proxy {
+                            set("HTTPS_PROXY", Some(v));
+                        }
+                        if let Some(ref v) = win_env.all_proxy {
+                            set("ALL_PROXY", Some(v));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1470,5 +1628,61 @@ mod tests {
         let mac_short_cidr = "<dictionary> {\n  ExcludeSimpleHostnames : 1\n  ExceptionsList : <array> {\n    0 : 169.254/16\n  }\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7897\n}";
         assert!(parse_macos_scutil_proxy(mac_short_cidr, "169.254.12.3", true).is_none());
         assert!(parse_macos_scutil_proxy(mac_short_cidr, "intranet", true).is_none());
+    }
+
+    #[test]
+    fn windows_registry_child_proxy_env_maps_single_and_scheme_entries() {
+        assert!(windows_registry_child_proxy_env(0, "127.0.0.1:7897", "").is_none());
+        assert!(windows_registry_child_proxy_env(1, "   ", "").is_none());
+
+        let single = windows_registry_child_proxy_env(
+            1,
+            "127.0.0.1:7897",
+            "localhost;<local>;*.corp.lan;192.168.*",
+        )
+        .unwrap();
+        assert_eq!(single.http_proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(single.https_proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(single.all_proxy, None);
+        assert_eq!(
+            single.no_proxy,
+            "localhost,127.0.0.1,::1,10.0.2.2,*.corp.lan,192.168.*"
+        );
+
+        let socks_only =
+            windows_registry_child_proxy_env(1, "socks5h://127.0.0.1:7898", "").unwrap();
+        assert_eq!(
+            socks_only.http_proxy.as_deref(),
+            Some("socks5h://127.0.0.1:7898")
+        );
+        assert_eq!(
+            socks_only.https_proxy.as_deref(),
+            Some("socks5h://127.0.0.1:7898")
+        );
+        assert_eq!(
+            socks_only.all_proxy.as_deref(),
+            Some("socks5h://127.0.0.1:7898")
+        );
+        assert_eq!(socks_only.no_proxy, "localhost,127.0.0.1,::1,10.0.2.2");
+
+        let per_scheme = windows_registry_child_proxy_env(
+            1,
+            "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892",
+            "10.*",
+        )
+        .unwrap();
+        assert_eq!(
+            per_scheme.http_proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            per_scheme.https_proxy.as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            per_scheme.all_proxy.as_deref(),
+            Some("socks5h://127.0.0.1:7892")
+        );
+        assert_eq!(per_scheme.no_proxy, "localhost,127.0.0.1,::1,10.0.2.2,10.*");
     }
 }

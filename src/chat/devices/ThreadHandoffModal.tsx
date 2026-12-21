@@ -105,25 +105,27 @@ export function ConversationHandoffBanner({
         data-testid="conversation-moved-banner"
         className="chat-content-inset shrink-0 px-6 pt-2"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3.5 py-2 text-xs">
-          <div className="flex min-w-0 items-center gap-2 text-[var(--text)]">
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3.5 py-2 text-xs">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-[var(--text)]">
             <ArrowRightLeft size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-            <span className="truncate">
+            <span className="min-w-0 truncate whitespace-nowrap">
               {zh
                 ? `此对话已迁移至「${destLabel}」，当前副本为只读归档。`
                 : `This conversation was handed off to "${destLabel}" and is now read-only here.`}
             </span>
           </div>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={switching}
-            data-testid="conversation-jump-moved-btn"
-            onClick={() => void handleOpenOnTargetMachine()}
-          >
-            <ExternalLink size={13} aria-hidden="true" />
-            <span>{zh ? '前往目标设备继续' : 'Open on target machine'}</span>
-          </Button>
+          <span className="shrink-0">
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={switching}
+              data-testid="conversation-jump-moved-btn"
+              onClick={() => void handleOpenOnTargetMachine()}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+              <span>{zh ? '前往目标设备继续' : 'Open on target machine'}</span>
+            </Button>
+          </span>
         </div>
       </div>
     )
@@ -136,25 +138,27 @@ export function ConversationHandoffBanner({
         data-testid="conversation-fenced-banner"
         className="chat-content-inset shrink-0 px-6 pt-2"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3.5 py-2 text-xs">
-          <div className="flex min-w-0 items-center gap-2 text-[var(--text)]">
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3.5 py-2 text-xs">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-[var(--text)]">
             <ShieldAlert size={14} className="shrink-0 text-warning" aria-hidden="true" />
-            <span className="truncate">
+            <span className="min-w-0 truncate whitespace-nowrap">
               {zh
                 ? `来自「${srcLabel}」的跨机接力对话正在同步确认中。`
                 : `Incoming handoff from "${srcLabel}" is fenced pending adoption.`}
             </span>
           </div>
-          <Button
-            size="sm"
-            variant="default"
-            disabled={adopting}
-            data-testid="conversation-adopt-btn"
-            onClick={() => void handleAdopt()}
-          >
-            <CheckCircle2 size={13} aria-hidden="true" />
-            <span>{zh ? '接管此对话' : 'Adopt conversation'}</span>
-          </Button>
+          <span className="shrink-0">
+            <Button
+              size="sm"
+              variant="default"
+              disabled={adopting}
+              data-testid="conversation-adopt-btn"
+              onClick={() => void handleAdopt()}
+            >
+              <CheckCircle2 size={13} aria-hidden="true" />
+              <span>{zh ? '接管此对话' : 'Adopt conversation'}</span>
+            </Button>
+          </span>
         </div>
       </div>
     )
@@ -368,7 +372,7 @@ export function ThreadHandoffModal({
                   options={targets.map((target) => ({
                     value: target.environmentId,
                     label: `${target.label}${
-                      target.status === 'reachable' ? '' : zh ? '（离线）' : ' (Offline)'
+                      target.status === 'reachable' ? '' : zh ? ' · 离线' : ' · Offline'
                     }`,
                   }))}
                 />

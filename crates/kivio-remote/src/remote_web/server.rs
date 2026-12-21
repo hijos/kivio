@@ -2003,7 +2003,9 @@ fn classify_remote_event(event: &str) -> RemoteEventAudience {
             | "external-agents-updated"
             | "external-cli-account-updated"
             | "mcp-server-state"
-    ) || REMOTE_PREFIXES.iter().any(|prefix| event.starts_with(prefix))
+    ) || REMOTE_PREFIXES
+        .iter()
+        .any(|prefix| event.starts_with(prefix))
     {
         RemoteEventAudience::RemoteSubscribed
     } else {
@@ -2097,10 +2099,7 @@ fn merge_shell_conversation_event_payload(ev: &mut ShellStoredEvent, resolved_ro
     ev.payload = Value::Object(merged);
 }
 
-async fn enrich_partial_conversation_events(
-    state: &ServerState,
-    items: &mut [ShellStoredEvent],
-) {
+async fn enrich_partial_conversation_events(state: &ServerState, items: &mut [ShellStoredEvent]) {
     let mut wanted_ids = HashSet::new();
     for item in items.iter() {
         if is_partial_conversation_event(item) {
@@ -2112,15 +2111,17 @@ async fn enrich_partial_conversation_events(
     }
     let lookup: Vec<kivio_host_core::shell::ShellAggregateChange> = wanted_ids
         .into_iter()
-        .map(|aggregate_id| kivio_host_core::shell::ShellAggregateChange {
-            aggregate_kind: ShellAggregateKind::Conversation,
-            aggregate_id,
-            event_type: "conversation.deleted".into(),
-            sequence: 1,
-            subagent_sequence: 0,
-            acknowledged_sequence: 0,
-            subagent_created_sequence: 0,
-        })
+        .map(
+            |aggregate_id| kivio_host_core::shell::ShellAggregateChange {
+                aggregate_kind: ShellAggregateKind::Conversation,
+                aggregate_id,
+                event_type: "conversation.deleted".into(),
+                sequence: 1,
+                subagent_sequence: 0,
+                acknowledged_sequence: 0,
+                subagent_created_sequence: 0,
+            },
+        )
         .collect();
     let Ok(Some(resolved)) = state.backend.resolve_shell_change_rows(&lookup).await else {
         return;
@@ -4430,7 +4431,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observe_protocol_with_summary_preserves_multi_arm_running_and_wait_kind_over_shell_ws() {
+    async fn observe_protocol_with_summary_preserves_multi_arm_running_and_wait_kind_over_shell_ws()
+    {
         use kivio_host_core::chat_protocol::{
             ChatConversationRunSummary, ChatRunEvent, ChatRunEventEnvelope,
         };
@@ -4511,7 +4513,10 @@ mod tests {
             }),
         );
         let started_shell = next_shell_event(&mut ws).await;
-        assert_eq!(started_shell["event"]["eventType"], "conversation.run_started");
+        assert_eq!(
+            started_shell["event"]["eventType"],
+            "conversation.run_started"
+        );
         assert_eq!(started_shell["event"]["payload"]["title"], "Fan-Out Thread");
         assert_eq!(started_shell["event"]["payload"]["isRunning"], true);
         assert_eq!(started_shell["event"]["payload"]["status"], "running");
@@ -4594,7 +4599,10 @@ mod tests {
             }),
         );
         let arm2_shell = next_shell_event(&mut ws).await;
-        assert_eq!(arm2_shell["event"]["eventType"], "conversation.run_completed");
+        assert_eq!(
+            arm2_shell["event"]["eventType"],
+            "conversation.run_completed"
+        );
         assert_eq!(arm2_shell["event"]["payload"]["isRunning"], false);
         assert_eq!(arm2_shell["event"]["payload"]["status"], "idle");
         assert!(fixture

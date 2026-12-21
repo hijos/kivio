@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { LangContext } from '../../components/i18n'
-import { DelegationOrigin } from './DelegationConversationStatus'
+import { DelegationOrigin, DelegationPendingQuestionsBanner } from './DelegationConversationStatus'
 import type { DelegationChild } from './delegation'
 import { stopBackgroundTask, useBackgroundTasks } from './useBackgroundTasks'
 import { BackgroundTasksPanel } from '../dock/BackgroundTasksPanel'
@@ -121,6 +121,39 @@ describe('background task consumers', () => {
     expect(parentLink.querySelector('img, svg')).toBeNull()
     fireEvent.click(parentLink)
     expect(open).toHaveBeenCalledWith('parent')
+  })
+
+  it('surfaces waiting delegated child questions inline above the parent composer with 1-click jump', async () => {
+    const waitingChild: DelegationChild = {
+      taskId: 'job-ask',
+      threadId: 'child-ask',
+      parentMessageId: 'm1',
+      title: 'Deploy staging',
+      runtime: 'claude',
+      model: null,
+      status: 'running',
+      waitingForInput: true,
+      activity: 'Which region?',
+      result: null,
+      error: null,
+      createdAt: 1,
+      startedAt: 2,
+      finishedAt: null,
+    }
+    vi.mocked(invoke).mockResolvedValue({ children: [waitingChild], parent: null })
+    const open = vi.fn()
+    render(
+      <DelegationPendingQuestionsBanner
+        conversationId="parent-ask"
+        lang="en"
+        onOpenConversation={open}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('Deploy staging')).toBeVisible()
+    expect(screen.getByText('Waiting for your input')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    expect(open).toHaveBeenCalledWith('child-ask')
   })
 
   it('deduplicates stops across consumers and updates only the matching task source', async () => {

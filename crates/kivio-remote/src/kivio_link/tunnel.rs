@@ -1780,20 +1780,16 @@ impl KivioLinkHostConnector {
                         Some(summary_phase.unwrap_or(("running", "Agent running", None)))
                     }
                     ChatRunEvent::ToolApprovalRequested { .. }
-                    | ChatRunEvent::SessionConsentRequested => Some(
-                        summary_phase.unwrap_or((
-                            "waiting_for_approval",
-                            "Waiting for approval",
-                            None,
-                        )),
-                    ),
-                    ChatRunEvent::UserPromptRequested { .. } => {
-                        Some(summary_phase.unwrap_or((
-                            "waiting_for_input",
-                            "Waiting for input",
-                            None,
-                        )))
-                    }
+                    | ChatRunEvent::SessionConsentRequested => Some(summary_phase.unwrap_or((
+                        "waiting_for_approval",
+                        "Waiting for approval",
+                        None,
+                    ))),
+                    ChatRunEvent::UserPromptRequested { .. } => Some(summary_phase.unwrap_or((
+                        "waiting_for_input",
+                        "Waiting for input",
+                        None,
+                    ))),
                     ChatRunEvent::ToolApprovalWithdrawn { .. }
                     | ChatRunEvent::SessionConsentResolved
                     | ChatRunEvent::UserPromptResolved { .. } => {
@@ -3277,7 +3273,8 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_liveness_suppresses_idle_pings_on_active_traffic_and_tears_down_half_open_sleep_sockets() {
+    fn tunnel_liveness_suppresses_idle_pings_on_active_traffic_and_tears_down_half_open_sleep_sockets(
+    ) {
         let liveness = TunnelLiveness::new(1_000);
         // Inbound traffic within 25s suppresses redundant pings.
         assert_eq!(liveness.poll_action(20_000), TunnelLivenessAction::Wait);
@@ -3290,16 +3287,10 @@ mod tests {
             TunnelLivenessAction::SendPing
         );
         // Still waiting inside the 12s pong deadline.
-        assert_eq!(
-            liveness.poll_action(3_631_999),
-            TunnelLivenessAction::Wait
-        );
+        assert_eq!(liveness.poll_action(3_631_999), TunnelLivenessAction::Wait);
         // Any inbound frame (not just Pong) proves path liveness and clears the probe.
         liveness.note_inbound(3_631_500);
-        assert_eq!(
-            liveness.poll_action(3_635_000),
-            TunnelLivenessAction::Wait
-        );
+        assert_eq!(liveness.poll_action(3_635_000), TunnelLivenessAction::Wait);
 
         // When silent past 25s and unanswered for 12s, tear down half-open socket immediately.
         assert_eq!(

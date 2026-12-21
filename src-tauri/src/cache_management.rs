@@ -99,9 +99,15 @@ enum CategoryTarget {
     SqliteWithSidecars(PathBuf),
 }
 
-fn category_target(category: CacheCategoryId, cache_root: &Path, data_root: &Path) -> CategoryTarget {
+fn category_target(
+    category: CacheCategoryId,
+    cache_root: &Path,
+    data_root: &Path,
+) -> CategoryTarget {
     match category {
-        CacheCategoryId::ExternalCli => CategoryTarget::Directory(cache_root.join(EXTERNAL_CLI_DIR)),
+        CacheCategoryId::ExternalCli => {
+            CategoryTarget::Directory(cache_root.join(EXTERNAL_CLI_DIR))
+        }
         CacheCategoryId::PullRequests => {
             CategoryTarget::Directory(cache_root.join(PULL_REQUESTS_DIR))
         }
@@ -177,7 +183,8 @@ fn measure_target(target: &CategoryTarget) -> (u64, u64) {
         CategoryTarget::SqliteWithSidecars(base) => {
             let (mut bytes, mut files) = measure_regular_file(base);
             for suffix in SQLITE_SIDECAR_SUFFIXES {
-                let (sidecar_bytes, sidecar_files) = measure_regular_file(&sidecar_path(base, suffix));
+                let (sidecar_bytes, sidecar_files) =
+                    measure_regular_file(&sidecar_path(base, suffix));
                 bytes = bytes.saturating_add(sidecar_bytes);
                 files = files.saturating_add(sidecar_files);
             }
@@ -450,10 +457,16 @@ mod tests {
 
         // Rebuildable cache targets (all 6 categories)
         write_bytes(&cache_root.join("external-cli/availability.json"), b"12345");
-        write_bytes(&cache_root.join("external-cli/nested/models.json"), b"67890");
+        write_bytes(
+            &cache_root.join("external-cli/nested/models.json"),
+            b"67890",
+        );
         write_bytes(&cache_root.join("pull-requests/pr-1.json"), b"abcdef");
         write_bytes(&cache_root.join("workspace-board/p1.v1.json"), b"ghij");
-        write_bytes(&cache_root.join("worktree-checkouts/wt1/file.txt"), b"klmno");
+        write_bytes(
+            &cache_root.join("worktree-checkouts/wt1/file.txt"),
+            b"klmno",
+        );
         write_bytes(&cache_root.join("shell-env-v1.json"), b"pqrs");
         write_bytes(
             &data_root.join("caches/conversation-search-v1.sqlite3"),
@@ -520,7 +533,10 @@ mod tests {
         let after = clear_cache_storage(&cache_root, &data_root, None).unwrap();
         assert_eq!(after.total_bytes, 0);
         assert_eq!(after.total_files, 0);
-        assert!(after.categories.iter().all(|c| c.bytes == 0 && c.file_count == 0));
+        assert!(after
+            .categories
+            .iter()
+            .all(|c| c.bytes == 0 && c.file_count == 0));
 
         // Authoritative & sensitive files remain completely intact
         assert_eq!(fs::read(&usage_db).unwrap(), b"authoritative-usage-ledger");
@@ -530,7 +546,10 @@ mod tests {
         assert_eq!(fs::read(&settings_file).unwrap(), b"{\"settings\":{}}");
         assert_eq!(fs::read(&oauth_cred).unwrap(), b"{\"token\":\"secret\"}");
         assert_eq!(fs::read(&remote_auth).unwrap(), b"{\"master\":\"secret\"}");
-        assert_eq!(fs::read(&other_cache_file).unwrap(), b"keep-me-out-of-scope");
+        assert_eq!(
+            fs::read(&other_cache_file).unwrap(),
+            b"keep-me-out-of-scope"
+        );
     }
 
     #[test]

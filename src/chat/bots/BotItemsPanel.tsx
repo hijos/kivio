@@ -309,8 +309,8 @@ function formatItemEvent(ev: BotItemEvent, zh: boolean): string {
     case 'made': {
       const st = typeof data.status === 'string' ? statusLabel(data.status, zh) : ''
       return zh
-        ? `${actorName}创建事项${st ? `（${st}）` : ''}`
-        : `${actorName} created item${st ? ` (${st})` : ''}`
+        ? `${actorName}创建事项${st ? ` · ${st}` : ''}`
+        : `${actorName} created item${st ? ` · ${st}` : ''}`
     }
     case 'status': {
       const to = typeof data.to === 'string' ? statusLabel(data.to, zh) : ''
@@ -325,7 +325,7 @@ function formatItemEvent(ev: BotItemEvent, zh: boolean): string {
         return zh ? `你已完成拍板：${joined}` : `You answered: ${joined}`
       }
       if (data.answers && typeof data.answers === 'object') {
-        const note = typeof data.note === 'string' && data.note ? `（${data.note}）` : ''
+        const note = typeof data.note === 'string' && data.note ? ` · ${data.note}` : ''
         return zh ? `你已完成拍板${note}` : `You answered${note}`
       }
       const body = typeof data.body === 'string' ? data.body : ''

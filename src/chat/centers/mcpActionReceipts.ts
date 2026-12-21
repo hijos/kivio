@@ -15,7 +15,7 @@ export const BotDirectReceiptOwners = createContext<ReadonlyMap<string, { messag
 export const BotDirectReplyTargets = createContext<ReadonlyMap<string, { peerBotId?: string; peerName?: string }>>(new Map())
 
 export const BotWorkRequestTargets = createContext<
-  ReadonlyMap<string, { sourceConversationId?: string; senderName: string; subject?: string }>
+  ReadonlyMap<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>
 >(new Map())
 
 type ConversationReceiptRow = {
@@ -75,6 +75,9 @@ export type BotWorkReplyReceiptData = {
   replyKind?: 'completed' | 'needs_input' | 'failed'
   targetConversationId?: string
   targetConversationTitle?: string
+  subject?: string
+  body?: string
+  createdAt?: number
 }
 
 export type McpActionReceiptData =
@@ -94,13 +97,19 @@ export type McpActionReceiptData =
       resource: 'bot-send'
       toBotId?: string
       toBotName: string
+      peerBotId?: string
+      targetEnvironmentId?: string
+      targetEnvironmentLabel?: string
       purpose: 'handoff' | 'question' | 'status'
-      delivery?: 'queued' | 'deduplicated' | 'recorded_quietly' | 'created' | 'created_and_dispatched'
+      delivery?: 'queued' | 'deduplicated' | 'recorded_quietly' | 'created' | 'created_and_dispatched' | 'remote_sent'
       requestId?: string
+      messageId?: string
       subject?: string
+      body?: string
       targetConversationId?: string
       embeddedAvatar?: BotAvatar
       embeddedColor?: string
+      remote?: boolean
     }
   | BotWorkReplyReceiptData
   | BotCallReceiptData
@@ -681,6 +690,8 @@ function computeMcpActionReceipt(tool: ToolCallRecord, name: string): McpActionR
       const messageId = nonempty(result.messageId)
       const targetConversationId = localConversationId(result.targetConversationId)
       const targetConversationTitle = nonempty(result.targetConversationTitle)
+      const subject = nonempty(result.subject) ?? nonempty(call.args.subject)
+      const body = nonempty(call.args.body) ?? nonempty(result.body)
       return {
         resource: 'bot-work-reply',
         requestId: workRequestId,
@@ -688,9 +699,61 @@ function computeMcpActionReceipt(tool: ToolCallRecord, name: string): McpActionR
         ...(replyKind ? { replyKind } : {}),
         ...(targetConversationId ? { targetConversationId } : {}),
         ...(targetConversationTitle ? { targetConversationTitle } : {}),
+        ...(subject ? { subject } : {}),
+        ...(body ? { body } : {}),
       }
     }
     if (botAction !== 'send') return null
+    const targetEnvironmentId = nonempty(result.environmentId)
+      ?? nonempty(result.environment_id)
+      ?? nonempty(call.args.environment_id)
+    const isRemoteBotSend = result.receiptKind === 'remote_bot_send'
+      || (result.receiptKind === undefined && Boolean(nonempty(result.operation)) && Boolean(targetEnvironmentId))
+    if (isRemoteBotSend) {
+      const rawRemoteStatus = nonempty(result.status)?.toLowerCase()
+      const toBotId = nonempty(result.toBotId)
+      const toBotName = nonempty(result.toBotName) ?? nonempty(call.args.to) ?? toBotId
+      const subject = nonempty(result.subject) ?? nonempty(call.args.subject)
+      if (rawRemoteStatus === 'failed' || rawRemoteStatus === 'revoked' || rawRemoteStatus === 'detached') {
+        return {
+          resource: 'bot-call',
+          phase: 'failed',
+          action: 'send',
+          peerRef: toBotId ?? nonempty(call.args.to),
+          ...(toBotName ? { peerName: toBotName } : {}),
+          ...(subject ? { subject } : {}),
+          ...(embeddedAvatar ? { embeddedAvatar } : {}),
+          ...(embeddedColor ? { embeddedColor } : {}),
+          error: nonempty(result.note) ?? nonempty(result.error) ?? extractToolErrorText(tool, result),
+        }
+      }
+      if (!toBotName) return null
+      const targetEnvironmentLabel = nonempty(result.environmentLabel)
+      const operation = nonempty(result.operation)
+      const messageId = nonempty(result.messageId) ?? (operation ? `msg_remote_out_${operation}` : undefined)
+      const peerBotId = nonempty(result.peerBotId)
+        ?? (targetEnvironmentId && toBotId ? `remote:${targetEnvironmentId}:${toBotId}` : undefined)
+      const rawPurpose = nonempty(result.purpose) ?? nonempty(call.args.purpose) ?? 'handoff'
+      const purpose: 'handoff' | 'question' | 'status' =
+        rawPurpose === 'question' || rawPurpose === 'status' ? rawPurpose : 'handoff'
+      const body = nonempty(call.args.body) ?? nonempty(call.args.message) ?? nonempty(result.body)
+      return {
+        resource: 'bot-send',
+        remote: true,
+        delivery: 'remote_sent',
+        ...(toBotId ? { toBotId } : {}),
+        toBotName,
+        ...(peerBotId ? { peerBotId } : {}),
+        ...(targetEnvironmentId ? { targetEnvironmentId } : {}),
+        ...(targetEnvironmentLabel ? { targetEnvironmentLabel } : {}),
+        purpose,
+        ...(messageId ? { messageId, requestId: messageId } : {}),
+        ...(subject ? { subject } : {}),
+        ...(body ? { body } : {}),
+        ...(embeddedAvatar ? { embeddedAvatar } : {}),
+        ...(embeddedColor ? { embeddedColor } : {}),
+      }
+    }
     const legacyWorkReceipt = result.receiptKind === undefined
       && (result.status === 'queued' || result.status === 'deduplicated' || result.status === 'recorded_quietly')
       && Boolean(nonempty(result.toBotId))
@@ -705,15 +768,17 @@ function computeMcpActionReceipt(tool: ToolCallRecord, name: string): McpActionR
     const delivery = result.status
     const requestId = nonempty(result.messageId)
     const subject = nonempty(call.args.subject)
+    const body = nonempty(call.args.body) ?? nonempty(call.args.message)
     const targetConversationId = localConversationId(result.targetConversationId)
     return {
       resource: 'bot-send',
       ...(delivery === 'queued' || delivery === 'deduplicated' || delivery === 'recorded_quietly' ? { delivery } : {}),
-      ...(requestId ? { requestId } : {}),
+      ...(requestId ? { requestId, messageId: requestId } : {}),
       ...(toBotId ? { toBotId } : {}),
       toBotName,
       purpose,
       ...(subject ? { subject } : {}),
+      ...(body ? { body } : {}),
       ...(targetConversationId ? { targetConversationId } : {}),
       ...(embeddedAvatar ? { embeddedAvatar } : {}),
       ...(embeddedColor ? { embeddedColor } : {}),

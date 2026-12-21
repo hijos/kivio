@@ -11,7 +11,7 @@ use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
 pub use kivio_work::bots::tools::*;
 
 use super::items::{self, SaveBotItemArgs};
-use super::peer::{self, PeerReplyKind, PeerSendArgs};
+use super::peer::{self, PeerSendArgs};
 use super::types::{BotCreateInput, BotItemLinkKind, BotItemQuestion, BotItemStatus};
 
 fn has_any_bots(app: &AppHandle) -> bool {
@@ -32,6 +32,17 @@ fn can_mount_ordinary_bot_send(app: &AppHandle, conversation_id: &str) -> bool {
         .is_ok_and(|conv| !conv.agent_runtime.is_chat())
 }
 
+fn conversation_has_remote_bot_links(app: &AppHandle, conversation_id: &str) -> bool {
+    if crate::automation::parse_bot_conversation_id(conversation_id).is_some()
+        || conversation_id.starts_with("conv_auto_")
+    {
+        return false;
+    }
+    crate::chat::storage::load_conversation(app, conversation_id)
+        .ok()
+        .is_some_and(|conv| !super::remote::available(app, &conv).is_empty())
+}
+
 pub fn append_tools(
     app: &AppHandle,
     conversation_id: &str,
@@ -48,13 +59,14 @@ pub fn append_tools(
         if !plan_mode {
             tools.push(bot_memory_forget_definition());
         }
-        let mut send_def = bot_send_definition();
+        let mut send_def =
+            bot_send_definition_for(conversation_has_remote_bot_links(app, conversation_id));
         if plan_mode {
             send_def.restrict_to_read_only_calls("plan");
         }
         tools.push(send_def);
     } else if can_mount_ordinary_bot_send(app, conversation_id) {
-        let mut send_def = bot_send_definition();
+        let mut send_def = bot_send_definition_for(false);
         if plan_mode {
             send_def.restrict_to_read_only_calls("plan");
         }
@@ -74,9 +86,12 @@ pub fn mcp_definitions_for_conversation(
         if writable {
             defs.push(bot_memory_forget_definition());
         }
-        defs.push(bot_send_definition());
+        defs.push(bot_send_definition_for(conversation_has_remote_bot_links(
+            app,
+            conversation_id,
+        )));
     } else if super::try_service(app).is_some() && (writable || has_any_bots(app)) {
-        defs.push(bot_send_definition());
+        defs.push(bot_send_definition_for(false));
     }
     defs.into_iter()
         .map(|def| {
@@ -120,14 +135,23 @@ pub fn bot_memory_forget_definition() -> ChatToolDefinition {
 }
 
 pub fn bot_send_definition() -> ChatToolDefinition {
+    bot_send_definition_for(true)
+}
+
+pub fn bot_send_definition_for(include_remote: bool) -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_send".into(),
         name: BOT_SEND_TOOL.into(),
-        description: BOT_SEND_DESCRIPTION.into(),
+        description: if include_remote {
+            BOT_SEND_DESCRIPTION
+        } else {
+            BOT_SEND_LOCAL_DESCRIPTION
+        }
+        .into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
-        input_schema: bot_send_input_schema(),
+        input_schema: bot_send_input_schema_with_remote(include_remote),
         sensitive: false,
         annotations: None,
         output_schema: None,
@@ -476,15 +500,16 @@ pub async fn execute_bot_tool(
             let args = BotSendCallArgs::parse(arguments)?;
             if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some()
             {
-                let thread = loaded_conv
-                    .as_ref()
-                    .filter(|_| !is_headless_automation)
-                    .ok_or("跨设备协作需要已授权的 Bot 会话")?;
-                let environment = arguments["environment_id"]
-                    .as_str()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("需要有效的 environment_id")?;
-                return super::remote::call(app, thread, environment, &args).await;
+                let self_env = crate::peer_handoff::ensure_service(app)
+                    .ok()
+                    .map(|svc| svc.store().environment_id());
+                if let Some(environment) = parse_bot_send_environment_id(arguments, self_env)? {
+                    let thread = loaded_conv
+                        .as_ref()
+                        .filter(|_| !is_headless_automation)
+                        .ok_or("跨设备协作需要已授权的 Bot 会话")?;
+                    return super::remote::call(app, thread, environment, &args).await;
+                }
             }
             if matches!(args.action.as_str(), "send" | "reply") {
                 if let Some(conv) = loaded_conv.as_ref() {
@@ -515,7 +540,8 @@ pub async fn execute_bot_tool(
                 {
                     return Err("无头工作流缺少当前 Bot 的执行授权".into());
                 }
-                let direct_reply = args.action == "reply" && args.reply_to.is_some();
+                let direct_reply = args.action == "reply"
+                    && matches!(args.resolve_reply_target()?, ReplyTarget::Direct(_));
                 if direct_reply
                     || (args.action == "send"
                         && caller_bot.is_some()
@@ -804,11 +830,13 @@ pub async fn execute_bot_tool(
                 }
                 "reply" => {
                     let responder = caller_bot.as_ref().ok_or("仅接收请求的 Bot 可以回复")?;
-                    let request_id = args.request_id.as_deref().ok_or("reply 需要 request_id")?;
-                    let kind: PeerReplyKind = serde_json::from_value(json!(args
-                        .reply_kind
-                        .ok_or("reply 需要 reply_kind")?))
-                    .map_err(|_| "未知的工作会话咨询回复类型")?;
+                    let request_id = match args.resolve_reply_target()? {
+                        ReplyTarget::Peer(id) => id,
+                        ReplyTarget::Direct(_) => {
+                            return Err("只有私聊双方的 Bot 可以回复该私聊消息".into());
+                        }
+                    };
+                    let kind = args.resolve_peer_reply_kind()?;
                     let body = args.body.as_deref().ok_or("reply 需要 body")?;
                     let message_id = peer::record_peer_reply(
                         &bots.store,
@@ -819,6 +847,9 @@ pub async fn execute_bot_tool(
                         body,
                     )?;
                     peer::notify_changed(app, request_id);
+                    if super::remote::is_remote_message(request_id) {
+                        super::direct::changed(app, request_id);
+                    }
                     Ok(peer::build_work_reply_receipt(
                         app,
                         &bots.store,

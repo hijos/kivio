@@ -103,18 +103,13 @@ pub(super) async fn write(
         .ok_or("私聊正文不能为空")?;
     let build = |m: &DirectMessage| prompt(&caller.name, &m.subject, &m.body, &m.message_id);
     let message = if args.action == "reply" {
-        let reply_to = args.reply_to.as_deref().ok_or("请指定 reply_to 消息 ID")?;
-        let kind_name = args.kind.as_deref().ok_or("reply 需要 kind")?;
-        let kind = match kind_name {
-            "follow_up" => DirectKind::FollowUp,
-            "acknowledged" => DirectKind::Acknowledged,
-            "blocked" => DirectKind::Blocked,
-            "answer" => DirectKind::Answer,
-            "completed" => DirectKind::Completed,
-            "correction" => DirectKind::Correction,
-            "progress" => DirectKind::Progress,
-            _ => return Err("不支持的私聊回复类型".into()),
+        let reply_to = match args.resolve_reply_target()? {
+            super::tools::ReplyTarget::Direct(id) => id,
+            super::tools::ReplyTarget::Peer(_) => {
+                return Err("这条消息属于工作会话咨询，不能写入 Bot 私聊".into());
+            }
         };
+        let kind = args.resolve_direct_reply_kind()?;
         let selected_thread = selected
             .map(|id| {
                 store
@@ -242,6 +237,37 @@ pub(crate) fn finish_round(app: &AppHandle, id: &str) {
                 .state::<OrchestrationQueue>()
                 .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{id}"))
             {
+                if job.status == QueueStatus::Completed {
+                    let response_text = job
+                        .response
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            bots.store.direct_message(id).ok().flatten().and_then(|m| {
+                                let conv =
+                                    load_conversation(app, &m.target_conversation_id).ok()?;
+                                let pos = conv.messages.iter().position(|msg| msg.id == id)?;
+                                conv.messages[pos + 1..]
+                                    .iter()
+                                    .take_while(|msg| msg.role != "user")
+                                    .filter(|msg| {
+                                        msg.role == "assistant"
+                                            && msg.stream_outcome.as_deref() == Some("completed")
+                                    })
+                                    .last()
+                                    .map(|msg| msg.content.clone())
+                            })
+                        });
+                    if let Some(text) = response_text {
+                        match try_auto_return_direct_question(&bots.store, id, &text) {
+                            Ok(Some(reply)) => changed(app, &reply.message_id),
+                            Ok(None) => {}
+                            Err(e) => eprintln!("[bots] auto-return direct question {id}: {e}"),
+                        }
+                    }
+                }
                 if let Err(e) = settle_round(&bots.store, &job) {
                     eprintln!("[bots] settle direct round: {e}");
                 }
@@ -257,6 +283,9 @@ pub(crate) fn enrich_page(app: &AppHandle, page: &mut super::store::direct::Dire
     let state = app.try_state::<crate::state::AppState>();
     let mut loaded_tails = std::collections::HashMap::<String, Option<String>>::new();
     for m in &mut page.messages {
+        if m.remote == Some(true) {
+            continue;
+        }
         if m.delivery == DirectDelivery::Failed {
             m.can_retry = true;
             continue;

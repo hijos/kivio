@@ -1,10 +1,11 @@
-import { useContext, useEffect, useState } from 'react'
+import { useContext, useEffect, useState, type MouseEvent } from 'react'
 import { AlertCircle, ArrowUpRight, Bot, Clock, GitBranch, GitFork, MessageSquarePlus } from 'lucide-react'
 import { api } from '../../api/tauri'
-import type { BotPeerRequestStatus } from '../../api/botContracts'
+import type { BotDirectMessage, BotPeerRequestStatus } from '../../api/botContracts'
 import { Button } from '../../components/Button'
 import { useLang, useT } from '../../components/i18n'
 import { BotDirectReceipt } from '../bots/BotDirectHistory'
+import { BotDirectHistoryContext } from '../bots/botDirectHistoryContext'
 import { hashPath, isChatPopoutRoute, scheduleHash, setHash } from '../chatRoutes'
 import { OpenDelegatedConversation } from '../subagents/delegation'
 import {
@@ -18,7 +19,12 @@ import {
   type ScheduleTimelineAction,
 } from './mcpActionReceipts'
 import { BotAvatar } from '../bots/BotAvatar'
-import { resolveBotByRef, useBotsSnapshot } from '../bots/botsStore'
+import {
+  isRemoteBotConversationId,
+  resolvePeerBotVisual,
+  stripRemotePeerLabelPrefix,
+  usePeerBotSources,
+} from '../bots/peerBotResolution'
 import { useScheduledTaskLookup } from '../scheduledTasks/useScheduledTasks'
 import '../subagents/AgentHub.css'
 
@@ -235,7 +241,7 @@ function ScheduleTimelineNotice({ receipt }: { receipt: ScheduleReceiptData }) {
 
 function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
   const zh = useLang() === 'zh'
-  const { bots } = useBotsSnapshot()
+  const { bots, catalog } = usePeerBotSources()
   const replyTargets = useContext(BotDirectReplyTargets)
   const workRequestTargets = useContext(BotWorkRequestTargets)
   const [errorExpanded, setErrorExpanded] = useState(false)
@@ -243,20 +249,38 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
 
   const workTarget = receipt.requestId ? workRequestTargets.get(receipt.requestId) : undefined
   const isWorkReply = receipt.action === 'reply' && Boolean(receipt.requestId)
+  const workTargetConvId = workTarget?.sourceConversationId
+  const isWorkReplyRemoteBot = isWorkReply && isRemoteBotConversationId(workTargetConvId)
+  const rawWorkTargetName = workTarget?.senderName || ''
+  const workTargetBot = isWorkReply && rawWorkTargetName
+    ? resolvePeerBotVisual(bots, catalog, {
+        name: rawWorkTargetName,
+        homeConversationId: isWorkReplyRemoteBot ? undefined : workTargetConvId,
+        remoteHint: isWorkReplyRemoteBot,
+      })
+    : undefined
+  const isWorkReplyToBot = isWorkReply && (isWorkReplyRemoteBot || Boolean(workTargetBot))
   const replyPeer = receipt.replyTo ? replyTargets.get(receipt.replyTo) : undefined
-  const peer = !isWorkReply ? resolveBotByRef(bots, {
+  const peer = !isWorkReply ? resolvePeerBotVisual(bots, catalog, {
     id: receipt.peerRef ?? replyPeer?.peerBotId,
     name: receipt.peerName ?? receipt.peerRef ?? replyPeer?.peerName,
   }) : undefined
-  const name = isWorkReply
-    ? (workTarget?.senderName || '')
-    : (peer?.name
-      || receipt.peerName
-      || replyPeer?.peerName
-      || receipt.peerRef?.replace(/^@+/, '')
-      || '')
-  const avatar = peer?.avatar ?? receipt.embeddedAvatar
-  const avatarColor = peer?.color ?? receipt.embeddedColor
+  const name = isWorkReplyToBot
+    ? (workTargetBot?.name || stripRemotePeerLabelPrefix(rawWorkTargetName).botName || rawWorkTargetName)
+    : isWorkReply
+      ? rawWorkTargetName
+      : (peer?.name
+        || receipt.peerName
+        || replyPeer?.peerName
+        || receipt.peerRef?.replace(/^@+/, '')
+        || '')
+  const tooltipName = isWorkReplyToBot ? (rawWorkTargetName || name) : name
+  const avatar = isWorkReplyToBot
+    ? workTargetBot?.avatar
+    : (!isWorkReply ? (peer?.avatar ?? receipt.embeddedAvatar) : undefined)
+  const avatarColor = isWorkReplyToBot
+    ? workTargetBot?.color
+    : (!isWorkReply ? (peer?.color ?? receipt.embeddedColor) : undefined)
   const isRunning = receipt.phase === 'running'
   const isFailed = receipt.phase === 'failed'
 
@@ -264,16 +288,20 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
   const actionLabel = isRunning
     ? (isCreate
       ? (name ? (zh ? '正在创建数字员工' : 'Creating bot') : (zh ? '正在创建数字员工' : 'Creating bot'))
-      : isWorkReply
-        ? (name ? (zh ? '正在回复对话' : 'Replying to chat') : (zh ? '正在回复工作会话' : 'Replying to work chat'))
-        : (name ? (zh ? '正在发消息给' : 'Sending message to') : (zh ? '正在发送私聊回复' : 'Sending private reply')))
+      : isWorkReplyToBot
+        ? (name ? (zh ? '正在回复' : 'Replying to') : (zh ? '正在发送回复' : 'Sending reply'))
+        : isWorkReply
+          ? (name ? (zh ? '正在回复对话' : 'Replying to chat') : (zh ? '正在回复工作会话' : 'Replying to work chat'))
+          : (name ? (zh ? '正在发消息给' : 'Sending message to') : (zh ? '正在发送私聊回复' : 'Sending private reply')))
     : (isCreate
       ? (zh ? '未能创建数字员工' : 'Failed to create bot')
-      : isWorkReply
-        ? (name ? (zh ? '未能回复对话' : 'Failed to reply to chat') : (zh ? '回复工作会话失败' : 'Failed to reply to work chat'))
-        : (name ? (zh ? '未能发消息给' : 'Failed to send message to') : (zh ? '发送私聊消息失败' : 'Failed to send private message')))
+      : isWorkReplyToBot
+        ? (name ? (zh ? '未能回复' : 'Failed to reply to') : (zh ? '发送回复失败' : 'Failed to send reply'))
+        : isWorkReply
+          ? (name ? (zh ? '未能回复对话' : 'Failed to reply to chat') : (zh ? '回复工作会话失败' : 'Failed to reply to work chat'))
+          : (name ? (zh ? '未能发消息给' : 'Failed to send message to') : (zh ? '发送私聊消息失败' : 'Failed to send private message')))
 
-  const tooltip = [actionLabel, name, receipt.subject ?? workTarget?.subject].filter(Boolean).join(' · ')
+  const tooltip = [actionLabel, tooltipName, receipt.subject ?? workTarget?.subject].filter(Boolean).join(' · ')
   const longError = Boolean(receipt.error && (receipt.error.length > 180 || receipt.error.includes('\n')))
 
   const content = name ? (
@@ -281,7 +309,7 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
       <span className={`shrink-0${isRunning ? ' chat-motion-tool-shimmer' : ''}`}>{actionLabel}</span>
       <span className="kv-timeline-notice-entity">
         <span className="inline-flex shrink-0 items-center" aria-hidden="true">
-          {isWorkReply
+          {isWorkReply && !isWorkReplyToBot
             ? <GitBranch size={14} />
             : avatar
               ? <BotAvatar avatar={avatar} color={avatarColor} size={16} roundedFull />
@@ -294,7 +322,7 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
     <>
       {isFailed
         ? <AlertCircle size={13} strokeWidth={1.85} className="shrink-0" aria-hidden="true" />
-        : isWorkReply
+        : isWorkReply && !isWorkReplyToBot
           ? <GitBranch size={14} className="shrink-0" aria-hidden="true" />
           : <Bot size={14} className="shrink-0" aria-hidden="true" />}
       <span className={`min-w-0 truncate${isRunning ? ' chat-motion-tool-shimmer' : ''}`}>{actionLabel}</span>
@@ -375,15 +403,18 @@ export function McpActionReceipt({ receipt }: { receipt: McpActionReceiptData })
       const action = row.kind === 'failed' ? (zh ? '创建失败' : 'Creation failed')
         : row.kind === 'forked' ? (zh ? '已分叉' : 'Forked') : (zh ? '已创建' : 'Created')
       const issue = row.kind === 'failed' ? row.error : row.warning
-      return <div key={row.index} className="kv-agent-event flex-wrap">
+      return <div key={row.index} className="kv-agent-event">
         <Icon size={14} className="shrink-0" aria-hidden />
-        <span className="min-w-0 truncate text-sm text-[var(--text)]" title={title}>{title}</span>
-        <span className="text-xs text-[var(--text-muted)]">{action}</span>
-        {row.kind !== 'failed' && openConversation && <Button size="sm" variant="ghost"
+        <span className={`truncate text-sm text-[var(--text)]${issue ? ' max-w-[45%] shrink-0' : ' min-w-0'}`} title={title}>{title}</span>
+        <span className="shrink-0 whitespace-nowrap text-xs text-[var(--text-muted)]">{action}</span>
+        {issue && <>
+          <span aria-hidden="true" className="shrink-0 text-xs text-[var(--text-muted)]">·</span>
+          <span className="min-w-0 flex-1 truncate whitespace-nowrap text-xs text-[var(--danger)]" title={issue}>{issue}</span>
+        </>}
+        {row.kind !== 'failed' && openConversation && <span className="shrink-0"><Button size="sm" variant="ghost"
           aria-label={zh ? `打开 ${title}` : `Open ${title}`} onClick={() => openConversation(row.conversationId)}>
           <ArrowUpRight size={14} aria-hidden />{zh ? '打开对话' : 'Open conversation'}
-        </Button>}
-        {issue && <span className="basis-full break-words text-xs text-[var(--danger)]">{issue}</span>}
+        </Button></span>}
       </div>
     })}
   </div>
@@ -439,22 +470,41 @@ export function BotWorkReplyReceipt({
 }) {
   const zh = useLang() === 'zh'
   const openConversation = useContext(OpenDelegatedConversation)
+  const history = useContext(BotDirectHistoryContext)
   const workTargets = useContext(BotWorkRequestTargets)
+  const { bots, catalog } = usePeerBotSources()
   const status = usePeerRequestStatus(receipt.requestId)
   const origin = workTargets.get(receipt.requestId)
   const targetConversationId = receipt.targetConversationId ?? origin?.sourceConversationId
-  const displayName = receipt.targetConversationTitle
-    || origin?.senderName
-    || (zh ? '当前工作会话' : 'Work chat')
-  const automation = status?.automation || targetConversationId?.startsWith('auto_')
+  const rawTargetName = receipt.targetConversationTitle || origin?.senderName || ''
+  const automation = Boolean(status?.automation || targetConversationId?.startsWith('auto_'))
+  const isRemoteBot = isRemoteBotConversationId(targetConversationId)
+  const matchedBot = !automation && rawTargetName
+    ? resolvePeerBotVisual(bots, catalog, {
+        name: rawTargetName,
+        homeConversationId: isRemoteBot ? undefined : targetConversationId,
+        remoteHint: isRemoteBot,
+      })
+    : undefined
+  const isBotTarget = !automation && (isRemoteBot || Boolean(matchedBot))
+  const displayName = isBotTarget
+    ? (matchedBot?.name
+      || stripRemotePeerLabelPrefix(rawTargetName).botName
+      || rawTargetName
+      || (zh ? '数字员工' : 'Bot'))
+    : (rawTargetName || (zh ? '当前工作会话' : 'Work chat'))
   const deliveryFailed = status?.phase === 'reply_failed' || (!automation && status?.phase === 'failed')
   const reportedFailure = receipt.replyKind === 'failed'
   const needsInput = receipt.replyKind === 'needs_input'
   const actionText = automation
     ? (zh ? '已记录自动化回执' : 'Automation reply recorded')
-    : deliveryFailed
-      ? (zh ? '未能回复对话' : 'Failed to reply to chat')
-      : (zh ? '已回复对话' : 'Replied to chat')
+    : isBotTarget
+      ? (deliveryFailed
+        ? (zh ? '未能回复' : 'Failed to reply to')
+        : (zh ? '已回复' : 'Replied to'))
+      : deliveryFailed
+        ? (zh ? '未能回复对话' : 'Failed to reply to chat')
+        : (zh ? '已回复对话' : 'Replied to chat')
   const phaseSuffix = deliveryFailed && status
     ? peerPhaseLabels[status.phase][zh ? 0 : 1]
     : reportedFailure
@@ -463,14 +513,85 @@ export function BotWorkReplyReceipt({
         ? (zh ? '等待补充' : 'Needs input')
         : null
   const isDanger = deliveryFailed || reportedFailure
-  const tooltip = [actionText, displayName, origin?.subject].filter(Boolean).join(' · ')
+  const tooltip = [actionText, rawTargetName || displayName, receipt.subject ?? origin?.subject].filter(Boolean).join(' · ')
   const focusId = receipt.messageId ?? receipt.requestId
+  const canOpenDirectHistory = Boolean(history?.botId && isBotTarget)
+  const canOpenLocal = !automation && !isRemoteBot && Boolean(targetConversationId && openConversation)
+
+  const openDirectHistory = (event: MouseEvent<HTMLButtonElement>) => {
+    if (!history?.botId) return
+    const peerBotId = targetConversationId?.startsWith('remote_bot:')
+      ? targetConversationId
+      : (matchedBot?.id || `name:${displayName}`)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const threadId = receipt.requestId || focusId || `thread_${peerBotId}`
+    const replyMessageId = receipt.messageId || `reply_${threadId}`
+    const seedMessages: BotDirectMessage[] = []
+    if (origin?.body || origin?.subject) {
+      seedMessages.push({
+        messageId: receipt.requestId,
+        threadId,
+        senderBotId: peerBotId,
+        recipientBotId: history.botId,
+        subject: origin.subject ?? '',
+        body: origin.body ?? origin.subject ?? '',
+        kind: 'question',
+        sequence: 1,
+        createdAt: origin.createdAt || (receipt.createdAt ? Math.max(1, receipt.createdAt - 1) : nowSec - 1),
+        deliveryState: 'delivered',
+        bindingVersion: 1,
+        targetConversationId: history.conversationId ?? '',
+        remote: isRemoteBot,
+        ...(matchedBot?.environmentId ? { environmentId: matchedBot.environmentId } : {}),
+        ...(matchedBot?.avatar ? { peerAvatar: matchedBot.avatar } : {}),
+        ...(matchedBot?.color ? { peerColor: matchedBot.color } : {}),
+      })
+    }
+    if (receipt.body || receipt.subject || seedMessages.length === 0) {
+      seedMessages.push({
+        messageId: replyMessageId,
+        threadId,
+        replyTo: receipt.requestId,
+        senderBotId: history.botId,
+        recipientBotId: peerBotId,
+        subject: receipt.subject ?? origin?.subject ?? '',
+        body: receipt.body ?? receipt.subject ?? '',
+        kind: 'answer',
+        sequence: seedMessages.length + 1,
+        createdAt: receipt.createdAt || nowSec,
+        deliveryState: deliveryFailed || reportedFailure ? 'failed' : 'delivered',
+        error: deliveryFailed ? (status?.detail ?? null) : null,
+        bindingVersion: 1,
+        targetConversationId: targetConversationId ?? '',
+        remote: isRemoteBot,
+        ...(matchedBot?.environmentId ? { environmentId: matchedBot.environmentId } : {}),
+        ...(matchedBot?.avatar ? { peerAvatar: matchedBot.avatar } : {}),
+        ...(matchedBot?.color ? { peerColor: matchedBot.color } : {}),
+      })
+    }
+    history.open({
+      botId: history.botId,
+      peerBotId,
+      messageId: replyMessageId,
+      peerName: displayName,
+      ...(matchedBot?.avatar ? { peerAvatar: matchedBot.avatar } : {}),
+      ...(matchedBot?.color ? { peerColor: matchedBot.color } : {}),
+      ...(matchedBot?.environmentId ? { environmentId: matchedBot.environmentId } : {}),
+      seedMessages,
+    }, event.currentTarget)
+  }
 
   const content = (
     <>
       <span className="shrink-0">{actionText}</span>
       <span className="kv-timeline-notice-entity">
-        <GitBranch size={14} className="shrink-0" aria-hidden="true" />
+        <span className="inline-flex shrink-0 items-center" aria-hidden="true">
+          {isBotTarget
+            ? (matchedBot?.avatar
+              ? <BotAvatar avatar={matchedBot.avatar} color={matchedBot.color} size={16} roundedFull />
+              : <Bot size={14} />)
+            : <GitBranch size={14} />}
+        </span>
         <span className="kv-timeline-notice-name">{displayName}</span>
       </span>
     </>
@@ -483,7 +604,17 @@ export function BotWorkReplyReceipt({
       data-timeline-notice="bot-work-reply"
     >
       <div className="kv-timeline-notice-row">
-        {!automation && targetConversationId && openConversation ? (
+        {canOpenDirectHistory ? (
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            data-tone={isDanger ? 'danger' : undefined}
+            title={tooltip}
+            onClick={openDirectHistory}
+          >
+            {content}
+          </button>
+        ) : canOpenLocal && targetConversationId && openConversation ? (
           <button
             type="button"
             className="kv-timeline-notice-pill"
@@ -520,15 +651,21 @@ export function BotWorkReplyReceipt({
 function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { resource: 'bot-send' }> }) {
   const zh = useLang() === 'zh'
   const openConversation = useContext(OpenDelegatedConversation)
-  const { bots } = useBotsSnapshot()
-  const requestId = receipt.requestId
+  const history = useContext(BotDirectHistoryContext)
+  const { bots, catalog } = usePeerBotSources()
+  const isRemote = Boolean(receipt.remote || receipt.targetEnvironmentId)
+  const requestId = !isRemote ? receipt.requestId : undefined
   const status = usePeerRequestStatus(requestId)
-  const targetBot = resolveBotByRef(bots, {
-    id: receipt.toBotId,
+  const targetBot = resolvePeerBotVisual(bots, catalog, {
+    id: receipt.peerBotId ?? receipt.toBotId,
     name: receipt.toBotName,
     homeConversationId: receipt.targetConversationId,
+    environmentId: receipt.targetEnvironmentId,
+    remoteHint: isRemote,
   })
-  const displayName = targetBot?.name || receipt.toBotName
+  const displayName = targetBot?.name
+    || (isRemote ? stripRemotePeerLabelPrefix(receipt.toBotName).botName : receipt.toBotName)
+    || receipt.toBotName
   const avatar = targetBot?.avatar ?? receipt.embeddedAvatar
   const avatarColor = targetBot?.color ?? receipt.embeddedColor
   const targetConversationId = receipt.targetConversationId
@@ -546,7 +683,52 @@ function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { 
   const phaseSuffix = status && (detailIsError || status.phase === 'needs_input')
     ? peerPhaseLabels[status.phase][zh ? 0 : 1]
     : null
-  const tooltip = [actionText, displayName, receipt.subject].filter(Boolean).join(' · ')
+  const tooltip = [actionText, receipt.targetEnvironmentLabel ? `${receipt.targetEnvironmentLabel} · ${displayName}` : displayName, receipt.subject]
+    .filter(Boolean)
+    .join(' · ')
+  const canOpenDirectHistory = Boolean(history?.botId)
+
+  const openDirectHistory = (event: MouseEvent<HTMLButtonElement>) => {
+    if (!history?.botId) return
+    const targetBotId = receipt.toBotId || targetBot?.id
+    const envId = receipt.targetEnvironmentId || targetBot?.environmentId
+    const peerBotId = receipt.peerBotId
+      || (envId && targetBotId ? `remote:${envId}:${targetBotId}` : (targetBotId || `name:${displayName}`))
+    const msgId = receipt.messageId || receipt.requestId || `seed_send_${peerBotId}`
+    const seedMessages: BotDirectMessage[] | undefined = (receipt.body || receipt.subject)
+      ? [{
+          messageId: msgId,
+          threadId: msgId,
+          senderBotId: history.botId,
+          recipientBotId: peerBotId,
+          subject: receipt.subject ?? '',
+          body: receipt.body ?? receipt.subject ?? '',
+          kind: receipt.purpose,
+          sequence: 1,
+          createdAt: Math.floor(Date.now() / 1000),
+          deliveryState: detailIsError ? 'failed' : 'delivered',
+          error: detailIsError ? (status?.detail ?? null) : null,
+          bindingVersion: 1,
+          targetConversationId: targetConversationId ?? '',
+          remote: isRemote,
+          ...(envId ? { environmentId: envId } : {}),
+          ...(receipt.targetEnvironmentLabel ? { environmentLabel: receipt.targetEnvironmentLabel } : {}),
+          ...(avatar ? { peerAvatar: avatar } : {}),
+          ...(avatarColor ? { peerColor: avatarColor } : {}),
+        }]
+      : undefined
+    history.open({
+      botId: history.botId,
+      peerBotId,
+      messageId: receipt.messageId || receipt.requestId,
+      peerName: displayName,
+      ...(avatar ? { peerAvatar: avatar } : {}),
+      ...(avatarColor ? { peerColor: avatarColor } : {}),
+      ...(envId ? { environmentId: envId } : {}),
+      ...(receipt.targetEnvironmentLabel ? { environmentLabel: receipt.targetEnvironmentLabel } : {}),
+      ...(seedMessages ? { seedMessages } : {}),
+    }, event.currentTarget)
+  }
 
   const content = (
     <>
@@ -568,7 +750,17 @@ function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { 
       data-timeline-notice="bot-send"
     >
       <div className="kv-timeline-notice-row">
-        {targetConversationId && openConversation ? (
+        {canOpenDirectHistory ? (
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            data-tone={detailIsError ? 'danger' : undefined}
+            title={tooltip}
+            onClick={openDirectHistory}
+          >
+            {content}
+          </button>
+        ) : targetConversationId && openConversation ? (
           <button
             type="button"
             className="kv-timeline-notice-pill"

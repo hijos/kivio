@@ -2537,21 +2537,15 @@ pub(crate) async fn chat_reply_with_model(
     let _arm_guard = arm.register(&app, &arm_conversation)?;
     let _preview_streak = super::reply::PreviewStreakGuard::begin(&conversation_id);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
-    let _bot_activity = arm_conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(&app)
-                .inner()
-                .begin_activity(bot_id, &conversation_id)
-        })
-        .transpose()?;
-    let bot_guard = arm_conversation
+    let trimmed_bot_id = arm_conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_string(), conversation_id.clone()));
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(&app, bot_id, &conversation_id))
+        .transpose()?;
+    let bot_guard = trimmed_bot_id.map(|id| (id.to_string(), conversation_id.clone()));
     if let Some((ref bot_id, ref conv_id)) = bot_guard {
         crate::bots::runtime::on_bot_turn_started(&app, bot_id, conv_id);
     }
@@ -2571,6 +2565,9 @@ pub(crate) async fn chat_reply_with_model(
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
+        if let Some(activity) = bot_activity.take() {
+            activity.release_for_emit();
+        }
         let ok = outcome.as_ref().is_ok_and(|r| r.error.is_none());
         crate::bots::runtime::on_bot_turn_finished(&app, &bot_id, &conv_id, None, ok);
     }

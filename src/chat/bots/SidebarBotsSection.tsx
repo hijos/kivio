@@ -769,9 +769,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 const expandedTopics = expandedBotIds.has(id)
                 const showAllTopics = showAllTopicBotIds.has(id)
                 const previewTopics = showAllTopics ? topics : topics.slice(0, TOPIC_PREVIEW_LIMIT)
-                const homeId = editable ? bot.homeConversationId ?? undefined : undefined
+                const homeId = (editable || row.environmentId === hostId) ? bot.homeConversationId ?? undefined : undefined
                 const isHomeActive = Boolean(homeId) && currentConversationId === homeId
-                const isTopicActive = topics.some((c) => c.id === currentConversationId)
+                const isTopicActive = editable
+                  ? topics.some((c) => c.id === currentConversationId)
+                  : row.environmentId === hostId && linkedTopics.some((t) => t.id === currentConversationId)
                 const isBotGenerating = isRunning(row)
                 const homeWait =
                   (homeId ? waitingConversations?.get(homeId) : undefined)
@@ -802,12 +804,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   <div
                     key={row.key}
                     data-reorder-id={editable?.id}
-                    onPointerDown={(e) => {
-                      if (editable && !isRenaming) botDrag.startDrag(e, bot.id)
-                    }}
                     className={`${editable ? 'kv-bot-sidebar-group ' : ''}kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
                   >
                     <div
+                      onPointerDown={(e) => {
+                        if (editable && !isRenaming) botDrag.startDrag(e, bot.id)
+                      }}
                       onContextMenu={(e) => {
                         if (!row.ready) return
                         e.preventDefault()
@@ -1022,7 +1024,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               onMoveConversationToProject={NOOP_ASYNC}
                               onMoveConversationToSet={NOOP_ASYNC}
                             /> : onNavigateDevice && (showAllTopics ? linkedTopics : linkedTopics.slice(0, TOPIC_PREVIEW_LIMIT)).map(topic => (
-                              <DeviceThreadLink key={topic.key} row={topic} nested lang={lang} navigate={onNavigateDevice} />
+                              <DeviceThreadLink
+                                key={topic.key}
+                                row={topic}
+                                nested
+                                lang={lang}
+                                navigate={onNavigateDevice}
+                                active={Boolean(currentConversationId && row.environmentId === hostId && topic.id === currentConversationId)}
+                              />
                             ))}
                             {topicCount > TOPIC_PREVIEW_LIMIT && (
                               <button
@@ -1042,8 +1051,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                     ? '收起'
                                     : 'Show less'
                                   : zh
-                                    ? `展开全部 (${topicCount})`
-                                    : `Show all (${topicCount})`}
+                                    ? `展开全部 · ${topicCount}`
+                                    : `Show all · ${topicCount}`}
                               </button>
                             )}
                           </div>

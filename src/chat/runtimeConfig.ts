@@ -15,7 +15,7 @@ export interface RuntimeExternalAgentEntry {
 }
 
 export function formatUnavailableAgentLabel(name: string, lang: Lang): string {
-  return lang === 'zh' ? `${name}（当前不可用）` : `${name} (Unavailable)`
+  return lang === 'zh' ? `${name} · 当前不可用` : `${name} · Unavailable`
 }
 
 /**

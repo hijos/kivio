@@ -453,14 +453,30 @@ pub(crate) fn decide(
     }
 }
 
+fn normalize_attempt_suffix(raw: &str) -> String {
+    let trimmed = raw.trim_end();
+    if let Some(pos) = trimmed.rfind(" (attempt ") {
+        let tail = &trimmed[pos + " (attempt ".len()..];
+        if let Some(inner) = tail.strip_suffix(')') {
+            if let Some((a, m)) = inner.split_once('/') {
+                if let (Ok(attempt), Ok(max)) = (a.parse::<u32>(), m.parse::<u32>()) {
+                    let prefix = trimmed[..pos].trim_end();
+                    return if attempt <= 1 {
+                        prefix.to_string()
+                    } else {
+                        format!("{prefix} · retry {attempt}/{max}")
+                    };
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// 把错误串压成**一句能看**的原始报错，给卡片当证据用。
 ///
-/// 输入形如 `Chat tools planning Error: 400 Bad Request - {"error":{"message":"…"}} (attempt 3/3)`，
-/// 三步瘦身：去掉内部阶段名前缀 → 把 JSON body 换成里面的 message → 裁剪。
-/// 状态码和 `(attempt N/M)` 都留着，它们正是排查要看的东西。
-///
-/// ponytail: 只认 `" Error: "` 一个前缀分隔符、只解一次 JSON。解不动就原样出，
-/// 显示得丑一点也好过把真报错吞掉。
+/// 输入形如 `Chat tools planning Error: 400 Bad Request - {"error":{"message":"…"}} · retry 3/3`，
+/// 瘦身：去掉内部阶段名前缀 → 把 JSON/HTML body 换成可读摘要 → 清理首次 `(attempt 1/N)` 噪声 → 裁剪。
 pub(crate) fn extract_error_detail(raw: &str) -> Option<String> {
     const MAX_DETAIL_CHARS: usize = 240;
     let mut detail = raw.trim();
@@ -475,6 +491,25 @@ pub(crate) fn extract_error_detail(raw: &str) -> Option<String> {
         .strip_prefix("ChatGPT Responses error: ")
         .unwrap_or(detail)
         .to_string();
+    detail = normalize_attempt_suffix(&detail);
+    // Strip HTML error pages (`404 Not Found - <html><title>404 Not Found</title>...</html>` -> `404 Not Found`)
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("<!doctype html")
+        || lower.contains("<html")
+        || (lower.contains("<title") && lower.contains("</title>"))
+    {
+        if let Some((prefix, html_part)) = detail.split_once(" - ") {
+            let summary = kivio_providers::api::summarize_http_error_body(html_part);
+            let prefix_trimmed = prefix.trim();
+            detail = if summary.is_empty() || summary.eq_ignore_ascii_case(prefix_trimmed) {
+                prefix_trimmed.to_string()
+            } else {
+                format!("{prefix_trimmed} - {summary}")
+            };
+        } else {
+            detail = kivio_providers::api::summarize_http_error_body(&detail);
+        }
+    }
     // {"error":{"message":"真话"}} → 真话
     if let (Some(start), Some(end)) = (detail.find('{'), detail.rfind('}')) {
         if start < end {
@@ -494,6 +529,9 @@ pub(crate) fn extract_error_detail(raw: &str) -> Option<String> {
         }
     }
     let detail = detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
     Some(if detail.chars().count() > MAX_DETAIL_CHARS {
         format!(
             "{}…",
@@ -892,29 +930,44 @@ mod tests {
 
     #[test]
     fn extract_error_detail_strips_stage_prefix_and_unwraps_json() {
-        // 400 + JSON body：阶段名去掉、body 换成 message、状态码和重试次数留着
+        // 400 + JSON body：阶段名去掉、body 换成 message、attempt 1/N 噪声清理
         assert_eq!(
             extract_error_detail(
                 r#"Chat stream Error: 400 Bad Request - {"error":{"message":"Content Exists Risk"}} (attempt 1/1)"#
             )
             .as_deref(),
-            Some("400 Bad Request - Content Exists Risk (attempt 1/1)")
+            Some("400 Bad Request - Content Exists Risk")
         );
-        // 真实日志样本：401（顶层 error.message）
+        // 真实日志样本：401（顶层 error.message），attempt 1/3 不展示
         assert_eq!(
             extract_error_detail(
                 r#"Chat tools planning Error: 401 Unauthorized - {"error":{"message":"Authentication Fails, Your api key: ****f094 is invalid","type":"authentication_error"}} (attempt 1/3)"#
             )
             .as_deref(),
-            Some("401 Unauthorized - Authentication Fails, Your api key: ****f094 is invalid (attempt 1/3)")
+            Some("401 Unauthorized - Authentication Fails, Your api key: ****f094 is invalid")
         );
-        // 真实日志样本：超时（无 JSON，原样保留 url 与重试次数）
+        // 真实日志样本：超时（重试多次时以无括号 `· retry N/M` 保留重试信息）
         assert_eq!(
             extract_error_detail(
                 "Chat tools planning Error: error sending request for url (https://relay.example/v1/responses) → operation timed out [timeout,request] (attempt 3/3)"
             )
             .as_deref(),
-            Some("error sending request for url (https://relay.example/v1/responses) → operation timed out [timeout,request] (attempt 3/3)")
+            Some("error sending request for url (https://relay.example/v1/responses) → operation timed out [timeout,request] · retry 3/3")
+        );
+        // HTML 报错页面：提取 <title> 并避免与状态码重复
+        assert_eq!(
+            extract_error_detail(
+                "Chat stream Error: 404 Not Found - <html><head><title>404 Not Found</title></head><body>nginx</body></html> (attempt 1/11)"
+            )
+            .as_deref(),
+            Some("404 Not Found")
+        );
+        assert_eq!(
+            extract_error_detail(
+                "<html><head><title>502 Bad Gateway</title></head><body><h1>502</h1></body></html>"
+            )
+            .as_deref(),
+            Some("502 Bad Gateway")
         );
         assert_eq!(extract_error_detail("   "), None);
         // 超长裁剪，不把整份 body 糊进卡片

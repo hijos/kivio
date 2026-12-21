@@ -162,6 +162,16 @@ pub struct DirectMessage {
     pub has_reply: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_retry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_avatar: Option<crate::bots::types::BotAvatar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_color: Option<String>,
 }
 
 #[derive(Debug)]
@@ -175,6 +185,16 @@ pub struct DirectOutbox {
 pub struct DirectContact {
     pub bot_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_avatar: Option<crate::bots::types::BotAvatar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_color: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +252,11 @@ pub fn read_message(row: &Row<'_>) -> rusqlite::Result<DirectMessage> {
         round_finished: row.get(17)?,
         has_reply: row.get(18)?,
         can_retry: false,
+        remote: None,
+        environment_id: None,
+        environment_label: None,
+        peer_avatar: None,
+        peer_color: None,
     })
 }
 
@@ -735,6 +760,11 @@ impl BotStore {
             round_finished: false,
             has_reply: false,
             can_retry: false,
+            remote: None,
+            environment_id: None,
+            environment_label: None,
+            peer_avatar: None,
+            peer_color: None,
         };
         let prompt = build_prompt(&message)?;
         tx.execute(
@@ -983,11 +1013,19 @@ impl BotStore {
                     Ok(DirectContact {
                         bot_id: row.get(0)?,
                         name: row.get(1)?,
+                        remote: None,
+                        environment_id: None,
+                        environment_label: None,
+                        peer_avatar: None,
+                        peer_color: None,
                     })
                 })
                 .map_err(sql_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)
+            let mut contacts = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?;
+            contacts.extend(remote_direct_contacts(conn, bot_id)?);
+            Ok(contacts)
         })
     }
 
@@ -1008,10 +1046,17 @@ impl BotStore {
                 .optional()
                 .map_err(sql_error)?;
             let Some(pair_id) = pair_id else {
+                if let Some(remote_page) = remote_direct_page(&tx, query, limit)? {
+                    return Ok(remote_page);
+                }
                 if query.message_id.is_some() || query.thread_id.is_some() {
                     return Err("找不到双方的私聊记录。".into());
                 }
-                return Ok(DirectPage { messages: Vec::new(), has_earlier: false, has_later: false });
+                return Ok(DirectPage {
+                    messages: Vec::new(),
+                    has_earlier: false,
+                    has_later: false,
+                });
             };
             let scope = PageScope { pair_id: &pair_id, thread_id: query.thread_id.as_deref() };
             let anchor = query.message_id.as_deref().map(|id| {
@@ -1113,6 +1158,709 @@ fn has_page(
         |row| row.get(0),
     )
     .map_err(sql_error)
+}
+
+#[derive(Clone)]
+struct RemotePeerMeta {
+    peer_key: String,
+    remote_bot_id: Option<String>,
+    name: String,
+    environment_id: Option<String>,
+    environment_label: Option<String>,
+    avatar: Option<crate::bots::types::BotAvatar>,
+    color: Option<String>,
+}
+
+impl RemotePeerMeta {
+    fn merge_from(&mut self, other: RemotePeerMeta) {
+        if self.name.is_empty()
+            || self.name == self.peer_key
+            || self.remote_bot_id.as_deref() == Some(self.name.as_str())
+        {
+            if !other.name.is_empty() && other.name != other.peer_key {
+                self.name = other.name;
+            }
+        }
+        if self.remote_bot_id.is_none() {
+            self.remote_bot_id = other.remote_bot_id;
+        }
+        if self.environment_id.is_none() {
+            self.environment_id = other.environment_id;
+        }
+        if self.environment_label.is_none() {
+            self.environment_label = other.environment_label;
+        }
+        if self.avatar.is_none() {
+            self.avatar = other.avatar;
+        }
+        if self.color.is_none() {
+            self.color = other.color;
+        }
+    }
+}
+
+struct OutboundRemoteRow {
+    operation: String,
+    environment: String,
+    conversation: String,
+    phase: String,
+    created_at: i64,
+    to_bot_id: Option<String>,
+    to_bot_name: Option<String>,
+    to_bot_avatar: Option<crate::bots::types::BotAvatar>,
+    to_bot_color: Option<String>,
+    peer_label: Option<String>,
+    purpose: Option<String>,
+    subject: Option<String>,
+    body: Option<String>,
+    reply_body: Option<String>,
+    reply_kind: Option<String>,
+    replied_at: Option<i64>,
+}
+
+struct InboundRemoteRow {
+    message_id: String,
+    source_conversation: String,
+    target_conversation: String,
+    purpose: String,
+    created_at: i64,
+    request_body: String,
+    delivery: String,
+    error: Option<String>,
+    sender_bot_id: Option<String>,
+    sender_bot_name: Option<String>,
+    sender_bot_avatar: Option<crate::bots::types::BotAvatar>,
+    sender_bot_color: Option<String>,
+    sender_env_id: Option<String>,
+    sender_env_label: Option<String>,
+    subject: Option<String>,
+}
+
+fn parse_inbound_header_fields(body: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let head = body.lines().next().unwrap_or_default();
+    let label = head
+        .split_once("来自对话「")
+        .and_then(|(_, rest)| rest.split_once('」'))
+        .map(|(name, _)| name.trim())
+        .filter(|s| !s.is_empty());
+    let (env_label, bot_name) = match label {
+        Some(full) => match full.split_once(" · ") {
+            Some((env, name)) => (
+                (!env.trim().is_empty()).then(|| env.trim().to_string()),
+                (!name.trim().is_empty()).then(|| name.trim().to_string()),
+            ),
+            None => (None, Some(full.to_string())),
+        },
+        None => (None, None),
+    };
+    let subject = head
+        .split_once("主题：")
+        .map(|(_, rest)| rest.trim_end_matches(']').trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (env_label, bot_name, subject)
+}
+
+fn extract_inbound_request_body(raw: &str) -> String {
+    if let Some(inner) = kivio_chat_core::util::extract_xml_tag_body(raw, "peer_bot_message") {
+        if !inner.is_empty() {
+            return inner.to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn load_outbound_remote_rows(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<Vec<OutboundRemoteRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT operation, environment, conversation, phase, created_at,
+                    to_bot_id, to_bot_name, to_bot_avatar, to_bot_color,
+                    peer_label, purpose, subject, body, reply_body, reply_kind, replied_at
+             FROM bot_remote_receipts
+             WHERE bot = ?1
+               AND (to_bot_id IS NOT NULL OR subject IS NOT NULL OR body IS NOT NULL)
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(sql_error)?;
+    let rows = stmt
+        .query_map([bot_id], |row| {
+            let avatar_raw: Option<String> = row.get(7)?;
+            Ok(OutboundRemoteRow {
+                operation: row.get(0)?,
+                environment: row.get(1)?,
+                conversation: row.get(2)?,
+                phase: row.get(3)?,
+                created_at: row.get(4)?,
+                to_bot_id: row.get(5)?,
+                to_bot_name: row.get(6)?,
+                to_bot_avatar: crate::bots::remote::portable_avatar_from_json_str(
+                    avatar_raw.as_deref(),
+                ),
+                to_bot_color: row.get(8)?,
+                peer_label: row.get(9)?,
+                purpose: row.get(10)?,
+                subject: row.get(11)?,
+                body: row.get(12)?,
+                reply_body: row.get(13)?,
+                reply_kind: row.get(14)?,
+                replied_at: row.get(15)?,
+            })
+        })
+        .map_err(sql_error)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn load_inbound_remote_rows(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<Vec<InboundRemoteRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT r.message_id, m.source_conversation, m.target_conversation, r.purpose,
+                    r.created_at, m.body, m.delivery, m.error,
+                    r.sender_bot_id, r.sender_bot_name, r.sender_bot_avatar, r.sender_bot_color,
+                    r.sender_env_id, r.sender_env_label, r.subject
+             FROM bot_requests r
+             JOIN bot_peer_mail m ON m.message_id = r.message_id
+             WHERE r.to_bot_id = ?1
+               AND m.kind = 'request'
+               AND m.source_conversation LIKE 'remote_bot:%'
+             ORDER BY r.created_at ASC, r.rowid ASC",
+        )
+        .map_err(sql_error)?;
+    let rows = stmt
+        .query_map([bot_id], |row| {
+            let avatar_raw: Option<String> = row.get(10)?;
+            Ok(InboundRemoteRow {
+                message_id: row.get(0)?,
+                source_conversation: row.get(1)?,
+                target_conversation: row.get(2)?,
+                purpose: row.get(3)?,
+                created_at: row.get(4)?,
+                request_body: row.get(5)?,
+                delivery: row.get(6)?,
+                error: row.get(7)?,
+                sender_bot_id: row.get(8)?,
+                sender_bot_name: row.get(9)?,
+                sender_bot_avatar: crate::bots::remote::portable_avatar_from_json_str(
+                    avatar_raw.as_deref(),
+                ),
+                sender_bot_color: row.get(11)?,
+                sender_env_id: row.get(12)?,
+                sender_env_label: row.get(13)?,
+                subject: row.get(14)?,
+            })
+        })
+        .map_err(sql_error)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn outbound_peer_meta(row: &OutboundRemoteRow) -> Option<RemotePeerMeta> {
+    let remote_bot_id = row
+        .to_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let key_bot = remote_bot_id.as_deref().unwrap_or("unknown");
+    let peer_key = crate::bots::remote::remote_peer_key(&row.environment, key_bot);
+    let name = row
+        .to_bot_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(remote_bot_id.as_deref())
+        .or_else(|| {
+            row.peer_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("远端 Bot")
+        .to_string();
+    Some(RemotePeerMeta {
+        peer_key,
+        remote_bot_id,
+        name,
+        environment_id: Some(row.environment.clone()),
+        environment_label: row
+            .peer_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        avatar: row.to_bot_avatar.clone(),
+        color: row
+            .to_bot_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
+fn inbound_peer_meta(row: &InboundRemoteRow) -> RemotePeerMeta {
+    let (parsed_env_label, parsed_bot_name, _) = parse_inbound_header_fields(&row.request_body);
+    let sender_env_id = row
+        .sender_env_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sender_bot_id = row
+        .sender_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let peer_key = match (sender_env_id.as_deref(), sender_bot_id.as_deref()) {
+        (Some(env_id), Some(bot_id)) => crate::bots::remote::remote_peer_key(env_id, bot_id),
+        _ => row.source_conversation.clone(),
+    };
+    let name = row
+        .sender_bot_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(parsed_bot_name)
+        .or_else(|| sender_bot_id.clone())
+        .unwrap_or_else(|| "远端 Bot".to_string());
+    let environment_label = row
+        .sender_env_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(parsed_env_label);
+    RemotePeerMeta {
+        peer_key,
+        remote_bot_id: sender_bot_id,
+        name,
+        environment_id: sender_env_id,
+        environment_label,
+        avatar: row.sender_bot_avatar.clone(),
+        color: row
+            .sender_bot_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    }
+}
+
+fn remote_direct_contacts(conn: &Connection, bot_id: &str) -> Result<Vec<DirectContact>, String> {
+    let outbound = load_outbound_remote_rows(conn, bot_id)?;
+    let inbound = load_inbound_remote_rows(conn, bot_id)?;
+    let mut by_key = std::collections::BTreeMap::<String, RemotePeerMeta>::new();
+    for row in outbound.iter().rev() {
+        if let Some(meta) = outbound_peer_meta(row) {
+            by_key
+                .entry(meta.peer_key.clone())
+                .and_modify(|existing| existing.merge_from(meta.clone()))
+                .or_insert(meta);
+        }
+    }
+    for row in inbound.iter().rev() {
+        let meta = inbound_peer_meta(row);
+        by_key
+            .entry(meta.peer_key.clone())
+            .and_modify(|existing| existing.merge_from(meta.clone()))
+            .or_insert(meta);
+    }
+    let mut list: Vec<DirectContact> = by_key
+        .into_values()
+        .map(|meta| DirectContact {
+            bot_id: meta.peer_key,
+            name: meta.name,
+            remote: Some(true),
+            environment_id: meta.environment_id,
+            environment_label: meta.environment_label,
+            peer_avatar: meta.avatar,
+            peer_color: meta.color,
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.bot_id.cmp(&b.bot_id))
+    });
+    Ok(list)
+}
+
+fn remote_direct_page(
+    tx: &Connection,
+    query: &DirectPageQuery,
+    limit: u32,
+) -> Result<Option<DirectPage>, String> {
+    let outbound = load_outbound_remote_rows(tx, &query.bot_id)?;
+    let inbound = load_inbound_remote_rows(tx, &query.bot_id)?;
+    if outbound.is_empty() && inbound.is_empty() {
+        return Ok(None);
+    }
+
+    let mut peers = std::collections::BTreeMap::<String, RemotePeerMeta>::new();
+    let mut origin_to_key = std::collections::HashMap::<String, String>::new();
+    for row in outbound.iter().rev() {
+        if let Some(meta) = outbound_peer_meta(row) {
+            peers
+                .entry(meta.peer_key.clone())
+                .and_modify(|existing| existing.merge_from(meta.clone()))
+                .or_insert(meta);
+        }
+    }
+    for row in inbound.iter().rev() {
+        let meta = inbound_peer_meta(row);
+        origin_to_key
+            .entry(row.source_conversation.clone())
+            .or_insert_with(|| meta.peer_key.clone());
+        peers
+            .entry(meta.peer_key.clone())
+            .and_modify(|existing| existing.merge_from(meta.clone()))
+            .or_insert(meta);
+    }
+
+    let requested = query.peer_bot_id.trim();
+    let target_key = if peers.contains_key(requested) {
+        Some(requested.to_string())
+    } else if let Some(mapped) = origin_to_key.get(requested) {
+        Some(mapped.clone())
+    } else if !requested.starts_with("remote:") && !requested.starts_with("remote_bot:") {
+        let mut matched: Vec<String> = peers
+            .values()
+            .filter(|meta| meta.remote_bot_id.as_deref() == Some(requested))
+            .map(|meta| meta.peer_key.clone())
+            .collect();
+        matched.sort();
+        matched.dedup();
+        (matched.len() == 1).then(|| matched.pop().unwrap())
+    } else {
+        None
+    };
+
+    let Some(target_key) = target_key else {
+        return Ok(None);
+    };
+    let peer_meta = peers.get(&target_key).cloned();
+    let pair_id = format!("remote_pair_{}_{}", query.bot_id, target_key);
+    let mut synthetic: Vec<(i64, u8, DirectMessage)> = Vec::new();
+
+    for row in &outbound {
+        let Some(meta) = outbound_peer_meta(row) else {
+            continue;
+        };
+        if meta.peer_key != target_key {
+            continue;
+        }
+        let merged_meta = peer_meta.as_ref().unwrap_or(&meta);
+        let thread_id = format!("remote_thread_{}", row.operation);
+        let out_id = format!(
+            "{}{}",
+            crate::bots::remote::REMOTE_OUT_MESSAGE_PREFIX,
+            row.operation
+        );
+        let has_reply = row
+            .reply_body
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let delivery = match row.phase.as_str() {
+            "delivered" | "queued" | "accepted" => DirectDelivery::Delivered,
+            "pending" | "ready" => DirectDelivery::Pending,
+            "failed" | "failed_queued" | "revoked" | "detached" | "unconfirmed" => {
+                DirectDelivery::Failed
+            }
+            _ => DirectDelivery::Delivered,
+        };
+        let error = match row.phase.as_str() {
+            "failed" | "failed_queued" => Some("远端协作执行或回执投递失败".to_string()),
+            "revoked" => Some("跨设备连接已撤销或失效".to_string()),
+            "detached" => Some("跨设备发起话题或目标 Bot 已变更".to_string()),
+            "unconfirmed" => Some("未能确认对端是否受理该请求".to_string()),
+            _ => None,
+        };
+        let round_finished = has_reply
+            || matches!(
+                row.phase.as_str(),
+                "delivered" | "failed" | "revoked" | "detached" | "unconfirmed"
+            );
+        let subject = row.subject.clone().unwrap_or_default();
+        let body = row.body.clone().unwrap_or_default();
+        let kind = match row.purpose.as_deref() {
+            Some("handoff") => DirectKind::Handoff,
+            _ => DirectKind::Question,
+        };
+        synthetic.push((
+            row.created_at,
+            0,
+            DirectMessage {
+                message_id: out_id.clone(),
+                thread_id: thread_id.clone(),
+                pair_id: pair_id.clone(),
+                reply_to: None,
+                from_bot_id: query.bot_id.clone(),
+                to_bot_id: target_key.clone(),
+                source_conversation_id: row.conversation.clone(),
+                target_conversation_id: row.conversation.clone(),
+                subject: subject.clone(),
+                item_uid: None,
+                body,
+                kind,
+                sequence: 0,
+                created_at: row.created_at,
+                delivery,
+                error,
+                binding_version: 0,
+                round_finished,
+                has_reply,
+                can_retry: false,
+                remote: Some(true),
+                environment_id: merged_meta.environment_id.clone(),
+                environment_label: merged_meta.environment_label.clone(),
+                peer_avatar: merged_meta.avatar.clone(),
+                peer_color: merged_meta.color.clone(),
+            },
+        ));
+        if let Some(reply_body) = row.reply_body.as_deref().filter(|s| !s.trim().is_empty()) {
+            let reply_id = format!(
+                "{}{}",
+                crate::bots::remote::REMOTE_IN_MESSAGE_PREFIX,
+                row.operation
+            );
+            let reply_kind = match row.reply_kind.as_deref() {
+                Some("completed") => DirectKind::Completed,
+                Some("failed") => DirectKind::Blocked,
+                Some("needs_input") => DirectKind::Question,
+                _ => DirectKind::Answer,
+            };
+            let reply_ts = row
+                .replied_at
+                .unwrap_or_else(|| row.created_at.saturating_add(1));
+            let reply_delivery = if row.reply_kind.as_deref() == Some("failed") {
+                DirectDelivery::Failed
+            } else {
+                DirectDelivery::Delivered
+            };
+            synthetic.push((
+                reply_ts,
+                1,
+                DirectMessage {
+                    message_id: reply_id,
+                    thread_id,
+                    pair_id: pair_id.clone(),
+                    reply_to: Some(out_id),
+                    from_bot_id: target_key.clone(),
+                    to_bot_id: query.bot_id.clone(),
+                    source_conversation_id: row.conversation.clone(),
+                    target_conversation_id: row.conversation.clone(),
+                    subject,
+                    item_uid: None,
+                    body: reply_body.to_string(),
+                    kind: reply_kind,
+                    sequence: 0,
+                    created_at: reply_ts,
+                    delivery: reply_delivery,
+                    error: None,
+                    binding_version: 0,
+                    round_finished: true,
+                    has_reply: false,
+                    can_retry: false,
+                    remote: Some(true),
+                    environment_id: merged_meta.environment_id.clone(),
+                    environment_label: merged_meta.environment_label.clone(),
+                    peer_avatar: merged_meta.avatar.clone(),
+                    peer_color: merged_meta.color.clone(),
+                },
+            ));
+        }
+    }
+
+    for row in &inbound {
+        let meta = inbound_peer_meta(row);
+        if meta.peer_key != target_key {
+            continue;
+        }
+        let merged_meta = peer_meta.as_ref().unwrap_or(&meta);
+        let (_, _, parsed_subject) = parse_inbound_header_fields(&row.request_body);
+        let subject = row
+            .subject
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_subject)
+            .unwrap_or_default();
+        let body = extract_inbound_request_body(&row.request_body);
+        let kind = match row.purpose.as_str() {
+            "handoff" => DirectKind::Handoff,
+            _ => DirectKind::Question,
+        };
+        let mut reply_stmt = tx
+            .prepare(
+                "SELECT message_id, kind, body, delivery, error
+                 FROM bot_peer_mail
+                 WHERE request_id = ?1 AND kind <> 'request'
+                 ORDER BY rowid ASC",
+            )
+            .map_err(sql_error)?;
+        let replies: Vec<(String, String, String, String, Option<String>)> = reply_stmt
+            .query_map([&row.message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(sql_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?;
+        let has_reply = !replies.is_empty();
+        let delivery = match row.delivery.as_str() {
+            "delivered" => DirectDelivery::Delivered,
+            "failed" => DirectDelivery::Failed,
+            _ => DirectDelivery::Pending,
+        };
+        let thread_id = row.message_id.clone();
+        synthetic.push((
+            row.created_at,
+            0,
+            DirectMessage {
+                message_id: row.message_id.clone(),
+                thread_id: thread_id.clone(),
+                pair_id: pair_id.clone(),
+                reply_to: None,
+                from_bot_id: target_key.clone(),
+                to_bot_id: query.bot_id.clone(),
+                source_conversation_id: row.source_conversation.clone(),
+                target_conversation_id: row.target_conversation.clone(),
+                subject: subject.clone(),
+                item_uid: None,
+                body,
+                kind,
+                sequence: 0,
+                created_at: row.created_at,
+                delivery,
+                error: row.error.clone(),
+                binding_version: 0,
+                round_finished: has_reply,
+                has_reply,
+                can_retry: false,
+                remote: Some(true),
+                environment_id: merged_meta.environment_id.clone(),
+                environment_label: merged_meta.environment_label.clone(),
+                peer_avatar: merged_meta.avatar.clone(),
+                peer_color: merged_meta.color.clone(),
+            },
+        ));
+        for (idx, (reply_id, r_kind, r_body, r_delivery, r_error)) in
+            replies.into_iter().enumerate()
+        {
+            let mapped_kind = match r_kind.as_str() {
+                "completed" => DirectKind::Completed,
+                "failed" => DirectKind::Blocked,
+                "needs_input" => DirectKind::Question,
+                "progress" => DirectKind::Progress,
+                "accepted" => DirectKind::Acknowledged,
+                _ => DirectKind::Answer,
+            };
+            let mapped_delivery = match r_delivery.as_str() {
+                "delivered" => DirectDelivery::Delivered,
+                "failed" => DirectDelivery::Failed,
+                _ => DirectDelivery::Pending,
+            };
+            let reply_ts = row.created_at.saturating_add((idx + 1) as i64);
+            synthetic.push((
+                reply_ts,
+                1,
+                DirectMessage {
+                    message_id: reply_id,
+                    thread_id: thread_id.clone(),
+                    pair_id: pair_id.clone(),
+                    reply_to: Some(row.message_id.clone()),
+                    from_bot_id: query.bot_id.clone(),
+                    to_bot_id: target_key.clone(),
+                    source_conversation_id: row.target_conversation.clone(),
+                    target_conversation_id: row.target_conversation.clone(),
+                    subject: subject.clone(),
+                    item_uid: None,
+                    body: r_body,
+                    kind: mapped_kind,
+                    sequence: 0,
+                    created_at: reply_ts,
+                    delivery: mapped_delivery,
+                    error: r_error,
+                    binding_version: 0,
+                    round_finished: true,
+                    has_reply: false,
+                    can_retry: false,
+                    remote: Some(true),
+                    environment_id: merged_meta.environment_id.clone(),
+                    environment_label: merged_meta.environment_label.clone(),
+                    peer_avatar: merged_meta.avatar.clone(),
+                    peer_color: merged_meta.color.clone(),
+                },
+            ));
+        }
+    }
+
+    synthetic.sort_by(|(ts_a, ord_a, msg_a), (ts_b, ord_b, msg_b)| {
+        ts_a.cmp(ts_b)
+            .then_with(|| ord_a.cmp(ord_b))
+            .then_with(|| msg_a.message_id.cmp(&msg_b.message_id))
+    });
+    let mut all: Vec<DirectMessage> = synthetic
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, mut m))| {
+            m.sequence = (i + 1) as i64;
+            m
+        })
+        .collect();
+    if let Some(thread_id) = query.thread_id.as_deref() {
+        all.retain(|m| m.thread_id == thread_id);
+    }
+
+    let limit = limit as usize;
+    let slice: Vec<DirectMessage> = if let Some(before) = query.before {
+        let mut earlier: Vec<DirectMessage> = all
+            .iter()
+            .filter(|m| m.sequence < before)
+            .cloned()
+            .collect();
+        if earlier.len() > limit {
+            earlier = earlier.split_off(earlier.len() - limit);
+        }
+        earlier
+    } else if let Some(after) = query.after {
+        all.iter()
+            .filter(|m| m.sequence > after)
+            .take(limit)
+            .cloned()
+            .collect()
+    } else if let Some(anchor_id) = query.message_id.as_deref() {
+        let Some(pos) = all.iter().position(|m| m.message_id == anchor_id) else {
+            return Err("找不到此私聊中的指定消息。".into());
+        };
+        let half = limit / 2;
+        let start = pos.saturating_sub(half);
+        let end = (start + limit).min(all.len());
+        all[start..end].to_vec()
+    } else if all.len() > limit {
+        all[all.len() - limit..].to_vec()
+    } else {
+        all.clone()
+    };
+
+    let has_earlier = slice
+        .first()
+        .is_some_and(|first| all.iter().any(|m| m.sequence < first.sequence));
+    let has_later = slice
+        .last()
+        .is_some_and(|last| all.iter().any(|m| m.sequence > last.sequence));
+    Ok(Some(DirectPage {
+        messages: slice,
+        has_earlier,
+        has_later,
+    }))
 }
 
 #[cfg(test)]

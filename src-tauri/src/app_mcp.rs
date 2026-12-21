@@ -990,6 +990,29 @@ impl KivioServer {
             .collect()
     }
 
+    pub(crate) fn peer_outgoing_links(&self, conversation_id: &str) -> Vec<peers::Outgoing> {
+        let Some(server) = self.server.get() else {
+            return Vec::new();
+        };
+        let sessions = server
+            .owner
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                AppBackend::Chat {
+                    conversation_id: id,
+                    links,
+                    ..
+                } if id == conversation_id => Some(links.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn resume_developer(&self, app: &AppHandle) {
         let mut worker = self
             .developer_worker

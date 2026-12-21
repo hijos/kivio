@@ -17,6 +17,7 @@ import {
 import { useSidebarDisclosure, type DeviceThread } from './devices/useSidebarDevices'
 import type { DeviceDirectory } from './devices/DeviceWorkbenchData'
 import { DeviceThreadLink, SidebarDeviceGlyph, type NavigateDevice } from './devices/SidebarDevices'
+import { scopedEntityKey } from '../environment-runtime/public/index'
 import { buildForkGroups, type ForkConversationGroup } from './forkTree'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
@@ -691,6 +692,19 @@ export const ConversationList = memo(function ConversationList({
   const exitingRef = useRef<Map<string, ExitingRow>>(new Map())
   const exitTimersRef = useRef<Map<string, number>>(new Map())
   const [exitingIds, setExitingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const activeOwnerId = activeDevice?.environmentId ?? ''
+  const [ownerScope, setOwnerScope] = useState(activeOwnerId)
+  if (ownerScope !== activeOwnerId) {
+    setOwnerScope(activeOwnerId)
+    setMenuState(null)
+    setRenamingId(null)
+    setExitingIds((prev) => (prev.size === 0 ? prev : new Set()))
+  }
+  useEffect(() => {
+    for (const timer of exitTimersRef.current.values()) window.clearTimeout(timer)
+    exitTimersRef.current.clear()
+    exitingRef.current.clear()
+  }, [activeOwnerId])
   const [snoozeClock, setSnoozeClock] = useState(Date.now)
   // 订阅共享 PR 缓存；侧栏不按行发起 gh 轮询，仅对有独立 worktree 的唯一仓库后台低频预热。
   useSyncExternalStore(
@@ -942,10 +956,11 @@ export const ConversationList = memo(function ConversationList({
 
   const timeline = useMemo(() => {
     type TimelineItem =
-      | { kind: 'group'; group: ForkConversationGroup; pinned: boolean; updatedAt: number }
-      | { kind: 'device'; thread: DeviceThread; pinned: boolean; updatedAt: number }
+      | { kind: 'group'; key: string; group: ForkConversationGroup; pinned: boolean; updatedAt: number }
+      | { kind: 'device'; key: string; thread: DeviceThread; pinned: boolean; updatedAt: number }
     const groups: TimelineItem[] = forkGroups.map((group) => ({
       kind: 'group',
+      key: activeOwnerId ? scopedEntityKey(activeOwnerId, group.root.id) : group.root.id,
       group,
       pinned: Boolean(group.root.pinned),
       updatedAt: group.effectiveUpdatedAt,
@@ -953,14 +968,17 @@ export const ConversationList = memo(function ConversationList({
     if (!deviceThreads?.length) return groups
     const devices: TimelineItem[] = deviceThreads.map((thread) => ({
       kind: 'device',
+      key: thread.key,
       thread,
       pinned: Boolean(thread.pinned),
       updatedAt: thread.updated_at,
     }))
     return [...groups, ...devices].sort(
-      (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
+      (a, b) => Number(b.pinned) - Number(a.pinned)
+        || b.updatedAt - a.updatedAt
+        || a.key.localeCompare(b.key),
     )
-  }, [forkGroups, deviceThreads])
+  }, [activeOwnerId, forkGroups, deviceThreads])
 
   if (timeline.length === 0) {
     return null
@@ -1099,9 +1117,20 @@ export const ConversationList = memo(function ConversationList({
 
           if (entry.kind === 'device') {
             return onNavigateDevice ? (
-              <Fragment key={entry.thread.key}>
+              <Fragment key={entry.key}>
                 {groupMarker}
-                <DeviceThreadLink row={entry.thread} navigate={onNavigateDevice} lang={lang} cardLayout={cardLayout} />
+                <DeviceThreadLink
+                  row={entry.thread}
+                  navigate={onNavigateDevice}
+                  lang={lang}
+                  cardLayout={cardLayout}
+                  active={Boolean(
+                    currentConversationId
+                    && activeOwnerId
+                    && entry.thread.host.environmentId === activeOwnerId
+                    && entry.thread.id === currentConversationId,
+                  )}
+                />
               </Fragment>
             ) : null
           }
@@ -1112,7 +1141,7 @@ export const ConversationList = memo(function ConversationList({
           const visibleChildren = showAllChildren ? children : children.slice(0, FORK_CHILD_PREVIEW_LIMIT)
 
           return (
-            <Fragment key={conv.id}>
+            <Fragment key={entry.key}>
               {groupMarker}
               <div
                 data-reorder-conv={reorder ? '' : undefined}

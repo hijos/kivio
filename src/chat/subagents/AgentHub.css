@@ -43,19 +43,26 @@
 .kv-agent-views { display: flex; flex-shrink: 0; gap: 16px; padding-inline: 14px; border-bottom: 1px solid var(--color-border); }
 .kv-agent-views > button { min-height: 34px; border-block-end: 2px solid transparent; font-size: 12px; color: var(--text-muted); }
 .kv-agent-views > button[aria-pressed="true"] { color: var(--text); border-block-end-color: var(--accent); font-weight: 600; }
-.kv-agent-event { display: flex; align-items: center; min-height: 32px; gap: 4px; }
+.kv-agent-event { display: flex; align-items: center; min-width: 0; min-height: 32px; gap: 4px; }
 .kv-agent-event-link {
   display: inline-flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
   gap: 8px;
   padding-block: 5px;
   text-align: start;
   font-size: 13px;
   line-height: 20px;
+  white-space: nowrap;
   color: var(--text-muted);
 }
-.kv-agent-event-link > span { overflow-wrap: anywhere; }
+.kv-agent-event-link > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .kv-agent-event-link:hover { color: var(--text); }
 .kv-agent-event-link:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
 @media (hover: hover) {
@@ -105,8 +112,23 @@
 .kv-subagent-dot[data-state='running'] { background: var(--accent); }
 .kv-subagent-dot[data-state='completed'] { background: var(--success); }
 .kv-subagent-dot[data-state='failed'] { background: var(--danger); }
-.kv-subagent-row-text { display: grid; flex: 1; min-width: 0; }
-.kv-subagent-counts { display: flex; flex-wrap: wrap; gap: 0 6px; }
+.kv-subagent-row-text {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.kv-subagent-counts {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  white-space: nowrap;
+}
 .kv-subagent-line .kv-agent-status { font-size: 11px; }
 .kv-subagent-line .kv-agent-status > span { display: none; }
 .kv-subagent-counts > .kv-agent-status + .kv-agent-status::before { content: '·'; color: var(--text-muted); }
@@ -196,6 +218,8 @@
   font-size: 12px;
   font-weight: 400;
   line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
   cursor: default;
   transition:
     color var(--kv-dur-fast) var(--kv-ease-out),

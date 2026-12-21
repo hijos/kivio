@@ -387,9 +387,10 @@ fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtoco
             // Never block if a caller already holds `hub` on the current thread.
             match st.chat_protocol().hub.try_lock() {
                 Ok(hub) => Some(hub.conversation_run_summary(event.conversation_id())),
-                Err(std::sync::TryLockError::Poisoned(err)) => {
-                    Some(err.into_inner().conversation_run_summary(event.conversation_id()))
-                }
+                Err(std::sync::TryLockError::Poisoned(err)) => Some(
+                    err.into_inner()
+                        .conversation_run_summary(event.conversation_id()),
+                ),
                 Err(std::sync::TryLockError::WouldBlock) => None,
             }
         })
@@ -506,13 +507,9 @@ pub fn register_run<R: crate::host::Runtime>(
 ) {
     let state = app.state::<AppState>();
     let mut hub = state.chat_protocol().hub();
-    if let Some(event) = hub.register_with_recovery(
-        conversation_id,
-        run_id,
-        message_id,
-        base_revision,
-        None,
-    ) {
+    if let Some(event) =
+        hub.register_with_recovery(conversation_id, run_id, message_id, base_revision, None)
+    {
         emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
     }
 }

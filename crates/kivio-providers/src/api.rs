@@ -792,12 +792,16 @@ where
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 let text = response.text().await.unwrap_or_default();
-                let error = ModelError::from_provider_http(
-                    status.as_u16(),
-                    &text,
-                    format!("{label} Error: {status} - {text}"),
-                )
-                .with_request_id(request_id.as_deref());
+                let summarized = summarize_http_error_body(&text);
+                let status_str = status.to_string();
+                let message =
+                    if summarized.is_empty() || summarized.eq_ignore_ascii_case(&status_str) {
+                        format!("{label} Error: {status}")
+                    } else {
+                        format!("{label} Error: {status} - {summarized}")
+                    };
+                let error = ModelError::from_provider_http(status.as_u16(), &text, message)
+                    .with_request_id(request_id.as_deref());
                 let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS;
                 if is_rate_limit {
                     rate_limit_attempts += 1;
@@ -851,10 +855,59 @@ where
             }
         }
         let (attempt, max) = budget.attempts();
-        error
-            .message
-            .push_str(&format!(" (attempt {attempt}/{max})"));
+        if attempt > 1 {
+            error.message.push_str(&format!(" · retry {attempt}/{max}"));
+        }
         return Err(error);
+    }
+}
+
+/// Strip raw HTML error pages (e.g. nginx/Cloudflare 404/502 pages) down to `<title>` or plain text.
+pub fn summarize_http_error_body(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_html = lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || (lower.contains("<html") && lower.contains("</html>"))
+        || (lower.contains("<title") && lower.contains("</title>"));
+    if !looks_html {
+        return trimmed.to_string();
+    }
+    if let Some(title_start) = lower.find("<title") {
+        if let Some(gt_rel) = lower[title_start..].find('>') {
+            let content_start = title_start + gt_rel + 1;
+            if let Some(end_rel) = lower[content_start..].find("</title>") {
+                let title: String = trimmed[content_start..content_start + end_rel]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !title.is_empty() {
+                    return title;
+                }
+            }
+        }
+    }
+    let mut plain = String::with_capacity(trimmed.len().min(256));
+    let mut in_tag = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 200 {
+        format!("{}…", collapsed.chars().take(200).collect::<String>())
+    } else {
+        collapsed
     }
 }
 
@@ -1674,5 +1727,46 @@ mod tests {
         .await;
         assert!(result.is_ok());
         assert_eq!(*seen.lock(), vec!["k0", "k1", "k2", "k3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn html_error_body_is_stripped_and_first_attempt_omits_attempt_suffix() {
+        let html = "<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1><hr><center>nginx</center></body></html>";
+        let err = send_with_retry_status_policy(
+            "Chat stream",
+            11,
+            &mut || async move {
+                Ok(reqwest::Response::from(
+                    http::Response::builder().status(404).body(html).unwrap(),
+                ))
+            },
+            FailoverRetryPolicy {
+                rate_limit_cap: None,
+            },
+            &test_never_cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message, "Chat stream Error: 404 Not Found");
+        assert!(!err.message.contains("<html>"));
+        assert!(!err.message.contains("attempt 1/11"));
+
+        let retried = send_with_retry_status_policy(
+            "Chat stream",
+            3,
+            &mut || async move { Ok(make_response(502, None)) },
+            FailoverRetryPolicy {
+                rate_limit_cap: None,
+            },
+            &test_never_cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            retried.message.ends_with(" · retry 3/3"),
+            "got: {}",
+            retried.message
+        );
+        assert!(!retried.message.contains("(attempt "));
     }
 }

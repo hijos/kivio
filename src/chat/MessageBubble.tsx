@@ -5,11 +5,13 @@ import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEff
 import {
   AlertCircle,
   ArrowUpRight,
+  Bot,
   Check,
   ChevronRight,
   Copy,
   GitBranch,
   ListChecks,
+  MessageCircleQuestion,
   MessageSquareText,
   Play,
   RotateCcw,
@@ -34,12 +36,21 @@ import {
   parseBotDirectPromptHeader,
   parseBotDirectPromptMessageId,
   parseBotSystemTurnMessage,
+  parseDelegationCompletionWakeup,
+  stripScheduledUserEnvelope,
+  type BotDirectMessage,
   type ParsedBotSystemTurn,
 } from '../api/botContracts'
 import { BotAvatar } from './bots/BotAvatar'
 import { isVeryLightHex } from './bots/botAvatarUtils'
 import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
-import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
+import { findBotMentions, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
+import {
+  isRemoteBotConversationId,
+  resolvePeerBotVisual,
+  stripRemotePeerLabelPrefix,
+  usePeerBotSources,
+} from './bots/peerBotResolution'
 import { composerPluginScopeKey, findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composer/composerPluginsStore'
 import {
   findConversationMentions,
@@ -1688,14 +1699,19 @@ function estimateSystemCardLines(text: string): number {
 export function BotSystemTurnCard({
   turn,
   zh,
+  messageId,
+  timestamp,
   onOpenSourceConversation,
 }: {
   turn: Exclude<ParsedBotSystemTurn, { kind: 'kickoff' }>
   zh: boolean
+  messageId?: string
+  timestamp?: number
   onOpenSourceConversation?: ((conversationId: string, focusMessageId?: string) => void) | null
 }) {
   const t = useT()
-  const { bots } = useBotsSnapshot()
+  const history = useContext(BotDirectHistoryContext)
+  const { bots, catalog } = usePeerBotSources()
   const [expanded, setExpanded] = useState(false)
   const bodyId = useId()
 
@@ -1737,44 +1753,248 @@ export function BotSystemTurnCard({
     )
   }
 
+  if (turn.kind === 'delegation_question_wakeup') {
+    const label = zh ? '子代理等待回答提问' : 'Subagent waiting for answer'
+    const canOpenChild = Boolean(turn.childThreadId && onOpenSourceConversation)
+    const content = (
+      <>
+        <MessageCircleQuestion size={14} className="shrink-0" aria-hidden="true" />
+        <span className="kv-timeline-notice-name">{label}</span>
+      </>
+    )
+    return (
+      <div className="not-prose kv-timeline-notice" data-standalone="true" data-timeline-notice="delegation-question-wakeup">
+        <div className="kv-timeline-notice-row">
+          {canOpenChild && turn.childThreadId && onOpenSourceConversation ? (
+            <button
+              type="button"
+              className="kv-timeline-notice-pill"
+              title={label}
+              onClick={() => onOpenSourceConversation(turn.childThreadId!)}
+            >
+              {content}
+            </button>
+          ) : (
+            <span className="kv-timeline-notice-pill" title={label}>
+              {content}
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (turn.kind === 'external') {
+    const actionLabel = zh ? '消息来自' : 'Message from'
+    const entityLabel = `${turn.platform} · ${turn.senderName}`
+    const tooltip = [actionLabel, turn.platform, turn.channel, turn.senderName].filter(Boolean).join(' · ')
+    return (
+      <div className="not-prose kv-timeline-notice" data-standalone="true" data-timeline-notice="external-message">
+        <div className="kv-timeline-notice-row">
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            title={tooltip}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <span className="shrink-0">{actionLabel}</span>
+            <span className="kv-timeline-notice-entity">
+              <MessageSquareText size={14} className="shrink-0" aria-hidden="true" />
+              <span className="kv-timeline-notice-name">{entityLabel}</span>
+            </span>
+            <ChevronRight size={12} aria-hidden="true" className={expanded ? 'rotate-90' : undefined} />
+          </button>
+        </div>
+        <div
+          id={bodyId}
+          hidden={!expanded}
+          className="my-1.5 w-full max-w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-start text-[13px] leading-relaxed text-[var(--text)] select-text"
+        >
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (turn.kind === 'thread_message') {
+    const actionLabel = zh ? '消息来自对话' : 'Message from chat'
+    const tooltip = `${actionLabel} · ${turn.sourceTitle}`
+    return (
+      <div className="not-prose kv-timeline-notice" data-standalone="true" data-timeline-notice="thread-message">
+        <div className="kv-timeline-notice-row">
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            title={tooltip}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <span className="shrink-0">{actionLabel}</span>
+            <span className="kv-timeline-notice-entity">
+              <GitBranch size={14} className="shrink-0" aria-hidden="true" />
+              <span className="kv-timeline-notice-name">{turn.sourceTitle}</span>
+            </span>
+            <ChevronRight size={12} aria-hidden="true" className={expanded ? 'rotate-90' : undefined} />
+          </button>
+        </div>
+        <div
+          id={bodyId}
+          hidden={!expanded}
+          className="my-1.5 w-full max-w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-start text-[13px] leading-relaxed text-[var(--text)] select-text"
+        >
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
+          {turn.sourceConversationId && onOpenSourceConversation && (
+            <div className="mt-2">
+              <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(turn.sourceConversationId)}>
+                <ArrowUpRight size={13} aria-hidden="true" />
+                {zh ? '查看来源对话' : 'Open source chat'}
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   const fromChat = turn.kind === 'work_request'
-  const senderBot = turn.kind === 'work_reply'
-    ? resolveBotByRef(bots, { id: turn.senderBotId, name: turn.senderName })
+  const sourceId = turn.sourceConversationId
+  const isRemoteBot = isRemoteBotConversationId(sourceId)
+  const externalOrigin = Boolean(sourceId?.startsWith('auto_') || isRemoteBot)
+  const isBotSender = turn.kind === 'work_reply' || isRemoteBot
+  const senderBot = isBotSender
+    ? resolvePeerBotVisual(bots, catalog, {
+        id: turn.kind === 'work_reply' ? turn.senderBotId : undefined,
+        name: turn.senderName,
+        remoteHint: isRemoteBot || (turn.kind === 'work_reply' && !sourceId),
+      })
     : undefined
+  const displayName = isBotSender
+    ? (senderBot?.name || stripRemotePeerLabelPrefix(turn.senderName).botName || turn.senderName)
+    : turn.senderName
   const failed = turn.kind === 'work_reply' && turn.replyKind === 'failed'
   const status = turn.kind === 'work_request'
     ? turn.purpose === 'handoff' ? (zh ? '任务移交' : 'Handoff') : (zh ? '提问' : 'Question')
-    : failed ? 'Failed'
-      : turn.replyKind === 'needs_input' ? 'Needs input' : null
-  const sourceId = turn.sourceConversationId
-  const automation = sourceId?.startsWith('auto_')
+    : failed ? (zh ? '失败' : 'Failed')
+      : turn.replyKind === 'needs_input' ? (zh ? '需补充' : 'Needs input') : null
+  const actionLabel = fromChat && !externalOrigin
+    ? (zh ? '消息来自对话' : 'Message from chat')
+    : (zh ? '消息来自' : 'Message from')
+  const tooltip = [actionLabel, turn.senderName, status].filter(Boolean).join(' · ')
+  const canOpenDirectHistory = Boolean(history?.botId && isBotSender)
+
+  const openDirectHistory = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (!history?.botId) return
+    const isLocalSender = Boolean(
+      turn.kind === 'work_reply'
+      && turn.senderBotId
+      && bots.some((b) => b.id === turn.senderBotId),
+    )
+    let peerBotId: string
+    if (isRemoteBot && sourceId) {
+      peerBotId = sourceId
+    } else if (turn.kind === 'work_reply' && turn.senderBotId) {
+      peerBotId = !isLocalSender && senderBot?.environmentId
+        ? `remote:${senderBot.environmentId}:${turn.senderBotId}`
+        : turn.senderBotId
+    } else if (senderBot?.id) {
+      peerBotId = senderBot.environmentId && !bots.some((b) => b.id === senderBot.id)
+        ? `remote:${senderBot.environmentId}:${senderBot.id}`
+        : senderBot.id
+    } else {
+      peerBotId = `name:${displayName}`
+    }
+    const resolvedMessageId = turn.sourceMessageId || messageId || `seed_${peerBotId}`
+    const seedMessages: BotDirectMessage[] = [{
+      messageId: resolvedMessageId,
+      threadId: resolvedMessageId,
+      senderBotId: peerBotId,
+      recipientBotId: history.botId,
+      subject: turn.kind === 'work_request' ? turn.subject : '',
+      body: turn.body,
+      kind: turn.kind === 'work_request' ? turn.purpose : 'answer',
+      sequence: 1,
+      createdAt: timestamp || Math.floor(Date.now() / 1000),
+      deliveryState: failed ? 'failed' : 'delivered',
+      bindingVersion: 1,
+      targetConversationId: history.conversationId ?? '',
+      remote: isRemoteBot || (turn.kind === 'work_reply' && !isLocalSender),
+      ...(senderBot?.environmentId ? { environmentId: senderBot.environmentId } : {}),
+      ...(senderBot?.avatar ? { peerAvatar: senderBot.avatar } : {}),
+      ...(senderBot?.color ? { peerColor: senderBot.color } : {}),
+    }]
+    history.open({
+      botId: history.botId,
+      peerBotId,
+      messageId: resolvedMessageId,
+      peerName: displayName,
+      ...(senderBot?.avatar ? { peerAvatar: senderBot.avatar } : {}),
+      ...(senderBot?.color ? { peerColor: senderBot.color } : {}),
+      ...(senderBot?.environmentId ? { environmentId: senderBot.environmentId } : {}),
+      seedMessages,
+    }, event.currentTarget)
+  }
 
   return (
     <div className="not-prose kv-timeline-notice" data-standalone="true">
       <div className="kv-timeline-notice-row">
-        <button type="button" className="kv-timeline-notice-pill" aria-expanded={expanded}
-          aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
-          <span className="shrink-0">{fromChat && !automation ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
-          <span className="kv-timeline-notice-entity">
-            {senderBot
-              ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
-              : <GitBranch data-testid="bot-system-fallback-icon" size={14} aria-hidden="true" />}
-            <span className="kv-timeline-notice-name">{turn.senderName}</span>
-          </span>
-          {status && <span className={failed ? 'text-[var(--danger)]' : undefined}>· {status}</span>}
-          <ChevronRight size={12} aria-hidden="true" className={expanded ? 'rotate-90' : undefined} />
-        </button>
-      </div>
-      <div id={bodyId} hidden={!expanded} className="my-1 max-w-full select-text text-start text-xs text-[var(--text)]">
-        {turn.kind === 'work_request' && turn.subject && <p className="mb-1 font-medium">{turn.subject}</p>}
-        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
-        {!automation && sourceId && onOpenSourceConversation && (
-          <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(sourceId, turn.sourceMessageId)}>
-            <ArrowUpRight size={13} aria-hidden="true" />
-            {zh ? '查看来源对话' : 'Open source chat'}
-          </Button>
+        {canOpenDirectHistory ? (
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            title={tooltip}
+            onClick={openDirectHistory}
+          >
+            <span className="shrink-0">{actionLabel}</span>
+            <span className="kv-timeline-notice-entity">
+              <span className="inline-flex shrink-0 items-center" aria-hidden="true">
+                {senderBot
+                  ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
+                  : <Bot size={14} aria-hidden="true" />}
+              </span>
+              <span className="kv-timeline-notice-name">{displayName}</span>
+            </span>
+            {status && <span className={failed ? 'text-[var(--danger)]' : undefined}>· {status}</span>}
+          </button>
+        ) : (
+          <button type="button" className="kv-timeline-notice-pill" aria-expanded={expanded}
+            aria-controls={bodyId} title={tooltip} onClick={() => setExpanded(value => !value)}>
+            <span className="shrink-0">{actionLabel}</span>
+            <span className="kv-timeline-notice-entity">
+              <span className="inline-flex shrink-0 items-center" aria-hidden="true">
+                {senderBot
+                  ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
+                  : isBotSender
+                    ? <Bot size={14} aria-hidden="true" />
+                    : <GitBranch data-testid="bot-system-fallback-icon" size={14} aria-hidden="true" />}
+              </span>
+              <span className="kv-timeline-notice-name">{displayName}</span>
+            </span>
+            {status && <span className={failed ? 'text-[var(--danger)]' : undefined}>· {status}</span>}
+            <ChevronRight size={12} aria-hidden="true" className={expanded ? 'rotate-90' : undefined} />
+          </button>
         )}
       </div>
+      {!canOpenDirectHistory && (
+        <div
+          id={bodyId}
+          hidden={!expanded}
+          className="my-1.5 w-full max-w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-start text-[13px] leading-relaxed text-[var(--text)] select-text"
+        >
+          {turn.kind === 'work_request' && turn.subject && <p className="mb-1 font-medium">{turn.subject}</p>}
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
+          {!externalOrigin && sourceId && onOpenSourceConversation && (
+            <div className="mt-2">
+              <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(sourceId, turn.sourceMessageId)}>
+                <ArrowUpRight size={13} aria-hidden="true" />
+                {zh ? '查看来源对话' : 'Open source chat'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -2064,7 +2284,7 @@ function UserMessageText({
   externalAgentId?: string | null
 }) {
   const t = useT()
-  const displayText = asyncReplyDisplayText(text) ?? text
+  const displayText = asyncReplyDisplayText(text) ?? stripScheduledUserEnvelope(text) ?? text
   if (displayText.includes('@')) {
     return (
       <UserMessageTextWithMentions
@@ -2704,13 +2924,14 @@ function MessageBubbleComponent({
         )
       }
       if (!conversationStreaming && kickoffGraceExpired) {
+        const failedText = zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'
         return (
           <div
-            className="kv-bot-card-in my-1 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/25 dark:text-amber-200"
+            className="kv-bot-card-in my-1 flex min-w-0 items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/25 dark:text-amber-200"
             role="status"
           >
             <AlertCircle size={13.5} className="shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-            <span>{zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'}</span>
+            <span className="min-w-0 flex-1 truncate whitespace-nowrap" title={failedText}>{failedText}</span>
             {onRegenerateMessage && (
               <Button size="sm" variant="ghost" onClick={() => void onRegenerateMessage(message.id)}>
                 {zh ? '重试' : 'Retry'}
@@ -2721,11 +2942,11 @@ function MessageBubbleComponent({
       }
       return (
         <div
-          className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
+          className="flex min-w-0 items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
           role="status"
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
-          <span>Getting set up…</span>
+          <span className="min-w-0 truncate whitespace-nowrap">Getting set up…</span>
         </div>
       )
     }
@@ -2761,6 +2982,8 @@ function MessageBubbleComponent({
           key={message.id}
           turn={parsedBotSystemTurn}
           zh={zh}
+          messageId={message.id}
+          timestamp={message.timestamp}
           onOpenSourceConversation={openDelegatedConversation}
         />
       )
@@ -3062,8 +3285,30 @@ function MessageBubbleComponent({
 // memo：流式生成时历史消息 props 不变 → 跳过重渲染，避免每个 token 重新解析 Markdown
 export const MessageBubble = memo(function MessageBubble(props: MessageBubbleProps) {
   const irc = props.message.irc_message ?? props.message.ircMessage
-  const bubble = irc ? null : props.message.delegation_task_id
-    ? <DelegationCompletion taskId={props.message.delegation_task_id} timestamp={props.message.timestamp} />
+  const completion = !irc && props.message.role === 'user'
+    ? parseDelegationCompletionWakeup(props.message.content, Boolean(props.message.delegation_task_id))
+    : null
+  const primaryTaskId = props.message.delegation_task_id ?? completion?.tasks[0]?.taskId
+  const completionTaskIds = (() => {
+    if (!primaryTaskId && !completion) return null
+    const ids: string[] = []
+    if (completion) {
+      for (const task of completion.tasks) {
+        if (task.taskId && !ids.includes(task.taskId)) ids.push(task.taskId)
+      }
+    }
+    if (props.message.delegation_task_id && !ids.includes(props.message.delegation_task_id)) {
+      ids.unshift(props.message.delegation_task_id)
+    }
+    return ids
+  })()
+  const bubble = irc ? null : completionTaskIds !== null
+    ? <DelegationCompletion
+        taskId={primaryTaskId ?? ''}
+        taskIds={completionTaskIds}
+        fallbackTasks={completion?.tasks}
+        timestamp={props.message.timestamp}
+      />
     : <MessageBubbleComponent {...props} />
   if (!irc && props.message.role !== 'user') return bubble
   const events = props.message.segments?.filter(isSubagentTimelineSegment)

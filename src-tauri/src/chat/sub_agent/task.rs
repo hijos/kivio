@@ -1065,18 +1065,16 @@ async fn retire_unpublished_speculative_run(
     if let Some(handle) = handle {
         let _ = handle.await;
     }
-    if !super::registry::is_accepted(&record.session_file, &record.root, &record.id)
-        .unwrap_or(true)
+    if !super::registry::is_accepted(&record.session_file, &record.root, &record.id).unwrap_or(true)
     {
         let _ = tokio::fs::remove_file(&record.session_file).await;
         let _ = tokio::fs::remove_file(&record.output_file).await;
         let _ = tokio::fs::remove_file(super::lifecycle::tombstone(&record)).await;
         let state = app.state::<crate::state::AppState>();
-        state.sub_agents.registry.discard_unpublished(
-            &record.root,
-            &record.id,
-            record.generation,
-        );
+        state
+            .sub_agents
+            .registry
+            .discard_unpublished(&record.root, &record.id, record.generation);
     }
 }
 

@@ -1,6 +1,7 @@
 import { takeEditorPreload } from './editorPreload'
 import { editorOwner, subscribeEditorOwner } from './navigation'
 import { bindEmbeddedHost } from './embeddedHost'
+import { startPeerLinkAutoSync } from './peerLinkAutoSync'
 import { matchesTarget } from './targetedCommand'
 import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '@tauri-apps/api/core'
 import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
@@ -782,10 +783,12 @@ export function installDesktopMultiEnvironmentBridge(
     isEmbedded: () => registry.isEmbeddedPrimaryLocal(editorOwner(registry)),
     subscribeRemoteChat: (id, receive) => { remoteChannels.set(id, receive) },
   })
+  const stopPeerAutoSync = startPeerLinkAutoSync(registry)
   installed = true
   return () => {
     if (lifetime.signal.aborted) return
     lifetime.abort()
+    stopPeerAutoSync()
     eventRelay.attach(null)
     unsubFrames?.()
     unsubSource()

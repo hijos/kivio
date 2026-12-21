@@ -287,8 +287,7 @@ impl Store {
                     continue;
                 }
                 changed = true;
-                let viewing =
-                    !change.conversation.is_empty() && is_viewing(&change.conversation);
+                let viewing = !change.conversation.is_empty() && is_viewing(&change.conversation);
                 // Only live edges get a push. Recovery and delivery retries never
                 // rescan unread history or subscribe a new browser retroactively.
                 // When a screen is actively viewing this conversation, terminal
@@ -953,7 +952,8 @@ mod tests {
     }
 
     #[test]
-    fn active_viewer_suppresses_terminal_pushes_delays_prompt_pushes_and_conversation_read_keeps_prompts() {
+    fn active_viewer_suppresses_terminal_pushes_delays_prompt_pushes_and_conversation_read_keeps_prompts(
+    ) {
         use crate::kivio_link::ownership::ServerOwnershipGuard;
         let dir = tempfile::tempdir().unwrap();
         let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
@@ -976,7 +976,10 @@ mod tests {
             .unwrap();
         let rows = page(&store.db.lock(), 0).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].read, "actively viewed completion must land pre-read");
+        assert!(
+            rows[0].read,
+            "actively viewed completion must land pre-read"
+        );
         let pushes: i64 = store
             .db
             .lock()
@@ -1013,9 +1016,15 @@ mod tests {
         assert!(acknowledge_conversation(&mut store.db.lock(), "conv_viewed").unwrap());
         let after = page(&store.db.lock(), 0).unwrap();
         let approval = after.iter().find(|r| r.kind == "approval").unwrap();
-        assert!(!approval.read, "interactive approval must remain unread until answered");
         assert!(
-            after.iter().filter(|r| r.kind == "completed").all(|r| r.read),
+            !approval.read,
+            "interactive approval must remain unread until answered"
+        );
+        assert!(
+            after
+                .iter()
+                .filter(|r| r.kind == "completed")
+                .all(|r| r.read),
             "all terminal completions for conversation must be marked read"
         );
     }

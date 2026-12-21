@@ -57,7 +57,7 @@ interface DirectoryRow {
 }
 
 function taskLabel(task: DeviceTask, zh: boolean) {
-  if (task.live) return task.live === 'running' ? 'Running' : 'Queued'
+  if (task.live) return task.live === 'running' ? (zh ? '运行中' : 'Running') : (zh ? '排队中' : 'Queued')
   if (task.lastRunStatus === 'failed') return zh ? '上次失败' : 'Last run failed'
   if (task.lastRunStatus === 'interrupted') return zh ? '已中断' : 'Interrupted'
   if (task.status === 'completed') return zh ? '已完成' : 'Completed'
@@ -82,8 +82,22 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
   const threads: DirectoryRow[] = []
   for (const host of devices) {
     const { environmentId, snapshot } = host
-    const titles = new Map(snapshot?.threads.map(t => [t.id, t.title]))
-    const running = new Set(snapshot?.threads.filter(t => t.status === 'running' && t.botId).map(t => t.botId))
+    const archivedIds = new Set<string>()
+    for (const thread of snapshot?.archivedThreads ?? []) archivedIds.add(thread.id)
+    const titles = new Map<string, string>()
+    const running = new Set<string>()
+    for (const thread of snapshot?.threads ?? []) {
+      if (thread.archived || thread.archivedAt != null) {
+        archivedIds.add(thread.id)
+        continue
+      }
+      titles.set(thread.id, thread.title)
+      if (thread.status === 'running' && thread.botId) running.add(thread.botId)
+    }
+    const botConversationTitles = new Map<string, string>()
+    for (const bot of snapshot?.bots ?? []) {
+      if (bot.homeConversationId) botConversationTitles.set(bot.homeConversationId, bot.name)
+    }
     const untitled = zh ? '未命名对话' : 'Untitled conversation'
     const notified = new Set<string>()
     const attention = new Set<string>()
@@ -91,6 +105,8 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
       const { conversationId: id, kind } = notice
       const actionable = kind === 'question' || kind === 'approval'
       if (notice.read && actionable) continue
+      if (archivedIds.has(id)) continue
+      if (snapshot && !titles.has(id) && !botConversationTitles.has(id)) continue
       if (!notice.read) {
         notified.add(id)
         if (actionable) attention.add(JSON.stringify([id, kind]))
@@ -99,7 +115,7 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
       const list = notice.read ? earlier : notices
       list.push({
         key: scopedEntityKey(environmentId, 'notice:' + notice.id), host, notice, failed,
-        label: titles.get(id) || notice.title || untitled, available: host.online, muted: notice.read,
+        label: titles.get(id) || botConversationTitles.get(id) || notice.title || untitled, available: host.online, muted: notice.read,
         badge: noticeLabel(notice, zh), updatedAt: notice.createdAt,
         detail: host.label + ' · ' + formatRelativeTime(Math.floor(notice.createdAt / 1000), i18n[lang]),
         icon: failed ? CircleAlert : kind === 'question' ? CircleHelp : kind === 'approval' ? ShieldCheck : CircleCheck,
@@ -133,7 +149,7 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
         target: { environmentId, kind: 'bot', id: bot.id, homeConversationId: bot.homeConversationId ?? undefined },
         label: bot.name, host, bot, available: host.ready,
         badge: !host.ready ? undefined : bot.paused ? (zh ? '已暂停' : 'Paused')
-          : bot.runningCount || running.has(bot.id) ? 'Running' : bot.workingCount ? 'Working'
+          : bot.runningCount || running.has(bot.id) ? (zh ? '运行中' : 'Running') : bot.workingCount ? (zh ? '工作中' : 'Working')
             : bot.unseenItemActivity ? (zh ? '有更新' : 'New activity') : undefined,
       }
       bots.push(row)
@@ -142,17 +158,18 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
       }
     }
     for (const task of host.tasks) {
+      const activeFailure = !task.live && task.enabled && (task.lastRunStatus === 'failed' || task.lastRunStatus === 'interrupted')
       const row: DirectoryRow = {
         key: scopedEntityKey(environmentId, 'task:' + task.id),
         target: { environmentId, kind: 'schedule', id: task.id },
-        label: task.name, host, icon: CalendarClock, failed: !task.live && (task.lastRunStatus === 'failed' || task.lastRunStatus === 'interrupted'),
+        label: task.name, host, icon: CalendarClock, failed: activeFailure,
         available: host.online, badge: taskLabel(task, zh),
         muted: !task.live && (!task.enabled || task.status === 'completed'),
         detail: task.schedule?.kind === 'fileWatch' ? i18n[lang].chatSchedulesFileWatch
           : task.schedule && scheduleSummary(task.schedule, i18n[lang], lang),
       }
       tasks.push(row)
-      if (row.failed) inbox.push(row)
+      if (activeFailure) inbox.push(row)
     }
     for (const thread of snapshot?.threads ?? []) {
       if (thread.archived || thread.archivedAt != null || thread.lineage?.relationshipToParent === 'subagent') continue
@@ -161,7 +178,7 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
         target: { environmentId, kind: 'conversation', id: thread.id },
         updatedAt: threadTime(thread.updatedAt),
         label: thread.title || untitled, host, icon: MessageSquare, available: host.ready,
-        badge: host.ready && thread.status === 'running' ? 'Running' : undefined,
+        badge: host.ready && thread.status === 'running' ? (zh ? '运行中' : 'Running') : undefined,
       }
       threads.push(row)
       if (host.ready && thread.unread && !notified.has(thread.id)) inbox.push({ ...row, badge: zh ? '未读' : 'Unread' })

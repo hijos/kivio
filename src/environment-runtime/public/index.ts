@@ -284,3 +284,18 @@ export {
   resolveSignedEnvironmentAssetUrl,
   SIGNED_ASSET_REFRESH_SKEW_MS,
 } from '../activeEnvironmentBridge'
+
+export {
+  getPeerLinkAutoSyncSnapshot,
+  hasHealthyFullAccessLink,
+  isPeerEnvironmentSyncPaused,
+  markPeerEnvironmentUnlinked,
+  resetPeerLinkAutoSyncForTest,
+  selectValidPeerUrls,
+  startPeerLinkAutoSync,
+  syncPeerLinkForEnvironment,
+  usePeerLinkAutoSyncStatuses,
+  type PeerAutoSyncPhase,
+  type PeerAutoSyncStatus,
+  type PeerLinkAutoSyncOptions,
+} from '../peerLinkAutoSync'

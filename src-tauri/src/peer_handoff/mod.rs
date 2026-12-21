@@ -1208,4 +1208,304 @@ mod app_tests {
             .unwrap_err();
         assert!(bounce.contains("循环转交"));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_send_local_environment_normalization_schema_gating_and_diagnostics() {
+        use crate::{
+            bots::{
+                tools::{
+                    append_tools, execute_bot_tool, mcp_definitions_for_conversation, BOT_SEND_TOOL,
+                },
+                types::BotCreateInput,
+                Bots,
+            },
+            chat::{
+                orchestration_queue::OrchestrationQueue,
+                repository::{repository, ConversationRepository},
+            },
+            host::{AppHandle, Manager},
+            state::test_app_state,
+        };
+
+        let a = spawn_peer_node("local-host", RelayTimingConfig::default()).await;
+        let b = spawn_peer_node("remote-host", RelayTimingConfig::default()).await;
+        let root = a.temp.path();
+        let app = AppHandle::new(root.join("app"));
+        app.manage(Arc::clone(&a.service));
+        app.manage(test_app_state());
+        app.manage(ConversationRepository::default());
+        app.manage(OrchestrationQueue::load(&root.join("queue")).unwrap());
+        app.manage(Bots::load(root.join("bots")).unwrap());
+        app.manage(crate::app_mcp::KivioServer::default());
+
+        let store = &crate::bots::service(&app).store;
+        let cto = store
+            .create_bot(BotCreateInput {
+                name: "CTO".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        let monitor = store
+            .create_bot(BotCreateInput {
+                name: "监控喵".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        for (bot, id) in [(&cto, "conv_cto"), (&monitor, "conv_monitor")] {
+            let chat = serde_json::from_value(json!({
+                "id": id,
+                "title": bot.name,
+                "bot_id": bot.id,
+                "provider_id": "",
+                "model": "",
+                "messages": [],
+                "created_at": 1,
+                "updated_at": 1
+            }))
+            .unwrap();
+            repository(&app).create(&app, chat).await.unwrap();
+            store.set_home_conversation_id(&bot.id, id).unwrap();
+        }
+
+        // 1. With zero linked peers, tool schema omits `environment_id` in both native and MCP defs.
+        let mut native_tools = Vec::new();
+        append_tools(&app, "conv_cto", false, &mut native_tools);
+        let send_tool = native_tools
+            .iter()
+            .find(|t| t.name == BOT_SEND_TOOL)
+            .expect("bot_send mounted");
+        assert!(send_tool.input_schema["properties"]
+            .get("environment_id")
+            .is_none());
+        let mcp_defs = mcp_definitions_for_conversation(&app, "conv_cto", true);
+        let mcp_send = mcp_defs
+            .iter()
+            .find(|d| d["name"] == BOT_SEND_TOOL)
+            .expect("mcp bot_send mounted");
+        assert!(mcp_send["inputSchema"]["properties"]
+            .get("environment_id")
+            .is_none());
+
+        // 2. Local Bot sends succeed when `environment_id` is null, blank, "local", or self UUID (snake & camelCase).
+        let self_env = a.service.store().environment_id();
+        for (idx, extra) in [
+            json!({"environment_id": null}),
+            json!({"environment_id": ""}),
+            json!({"environment_id": "local"}),
+            json!({"environment_id": self_env}),
+            json!({"environmentId": self_env}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut payload = json!({
+                "action": "send",
+                "to": "监控喵",
+                "purpose": "question",
+                "subject": format!("巡检请求 {idx}"),
+                "body": format!("请检查监控告警 #{idx}"),
+                "operation_key": format!("local-norm-{idx}")
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let receipt = execute_bot_tool(&app, "conv_cto", BOT_SEND_TOOL, &payload)
+                .await
+                .unwrap_or_else(|e| panic!("case {idx} failed unexpectedly: {e}"));
+            assert_eq!(receipt["toBotId"], monitor.id);
+        }
+
+        // 3. Passing an unknown remote UUID for a local Bot name must NOT redirect locally,
+        //    and must give actionable local-Bot guidance instead of an opaque error.
+        let bogus_env = Uuid::new_v4();
+        let err = execute_bot_tool(
+            &app,
+            "conv_cto",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "send",
+                "environment_id": bogus_env,
+                "to": "监控喵",
+                "purpose": "question",
+                "subject": "巡检",
+                "body": "状态如何",
+                "operation_key": "bogus-env-op"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("该设备没有可用的完整宿主连接"));
+        assert!(err.contains("监控喵"));
+        assert!(err.contains("省略 environment_id"));
+
+        // 4. Restricted (WorkspaceWrite) persistent link keeps `environment_id` out of schema
+        //    and explains the exact access-level mismatch when invoked.
+        let remote_env = b.service.store().environment_id();
+        let restricted_invite = b
+            .service
+            .store()
+            .create_invite(
+                PeerAccessLevel::WorkspaceWrite,
+                None,
+                "remote-host".into(),
+                None,
+                vec![b.base_url.clone()],
+            )
+            .unwrap();
+        a.service
+            .store()
+            .link_peer(
+                PeerLinkCreateInput {
+                    url: b.base_url.clone(),
+                    alternate_urls: vec![],
+                    pairing_code: restricted_invite.code,
+                    access: PeerAccessLevel::WorkspaceWrite,
+                    expected_environment_id: Some(remote_env),
+                    expected_label: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let mut restricted_tools = Vec::new();
+        append_tools(&app, "conv_cto", false, &mut restricted_tools);
+        let restricted_send = restricted_tools
+            .iter()
+            .find(|t| t.name == BOT_SEND_TOOL)
+            .unwrap();
+        assert!(restricted_send.input_schema["properties"]
+            .get("environment_id")
+            .is_none());
+        let restricted_err = execute_bot_tool(
+            &app,
+            "conv_cto",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "list",
+                "environmentId": remote_env
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(restricted_err.starts_with("该设备没有可用的完整宿主连接"));
+        assert!(restricted_err.contains("workspace_write"));
+
+        // 5. Upgrading to a FullAccess persistent link exposes `environment_id` in the schema.
+        let full_invite = b
+            .service
+            .store()
+            .create_invite(
+                PeerAccessLevel::FullAccess,
+                None,
+                "remote-host".into(),
+                None,
+                vec![b.base_url.clone()],
+            )
+            .unwrap();
+        a.service
+            .store()
+            .link_peer(
+                PeerLinkCreateInput {
+                    url: b.base_url.clone(),
+                    alternate_urls: vec![],
+                    pairing_code: full_invite.code,
+                    access: PeerAccessLevel::FullAccess,
+                    expected_environment_id: Some(remote_env),
+                    expected_label: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let mut full_tools = Vec::new();
+        append_tools(&app, "conv_cto", false, &mut full_tools);
+        let full_send = full_tools.iter().find(|t| t.name == BOT_SEND_TOOL).unwrap();
+        assert!(full_send.input_schema["properties"]
+            .get("environment_id")
+            .is_some());
+
+        // 6. Unified bot_send(action="reply"): DM accepts request_id + reply_kind (or omitted kind),
+        //    and peer work request accepts reply_to + kind (or omitted kind).
+        let dm_question = execute_bot_tool(
+            &app,
+            "conv_cto",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "send",
+                "to": "监控喵",
+                "purpose": "question",
+                "subject": "统一回复参数测试",
+                "body": "请汇报系统负载",
+                "operation_key": "unified-dm-q1"
+            }),
+        )
+        .await
+        .unwrap();
+        let dm_id = dm_question["messageId"].as_str().unwrap().to_string();
+        assert!(dm_id.starts_with("msg_dm_"));
+        let dm_reply = execute_bot_tool(
+            &app,
+            "conv_monitor",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "reply",
+                "request_id": dm_id,
+                "reply_kind": "completed",
+                "body": "系统负载正常，CPU 18%"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dm_reply["status"], "saved");
+        assert_eq!(dm_reply["toBotId"], cto.id);
+
+        // Create an ordinary work conversation consultation (`msg_peer_*`) to 监控喵,
+        // then reply using DM-style `reply_to` + `kind: "answer"`.
+        let work_chat = serde_json::from_value(json!({
+            "id": "conv_work_consult",
+            "title": "发布检查",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app).create(&app, work_chat).await.unwrap();
+        let consult = execute_bot_tool(
+            &app,
+            "conv_work_consult",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "send",
+                "to": "监控喵",
+                "purpose": "question",
+                "subject": "确认告警",
+                "body": "现在是否有未消除告警？"
+            }),
+        )
+        .await
+        .unwrap();
+        let peer_id = consult["messageId"].as_str().unwrap().to_string();
+        assert!(peer_id.starts_with("msg_peer_"));
+        let peer_reply = execute_bot_tool(
+            &app,
+            "conv_monitor",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "reply",
+                "reply_to": peer_id,
+                "kind": "answer",
+                "body": "当前零告警，可以发布。"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer_reply["receiptKind"], "work_reply");
+        assert_eq!(peer_reply["replyKind"], "completed");
+        assert_eq!(peer_reply["requestId"], peer_id);
+    }
 }

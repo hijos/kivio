@@ -204,7 +204,10 @@ function createEntry(agentId: string, target: CliAccountScope) {
       listeners.add(listener)
       if (prepared && !view.loading) update({ loading: true })
       void connect().then(async () => {
-        if (!listeners.has(listener)) return
+        if (!listeners.has(listener)) {
+          if (listeners.size === 0 && !pending && view.loading && current()) update({ loading: false })
+          return
+        }
         if (cacheInvalidated) {
           cacheInvalidated = false
           nextCheckAt = 0
@@ -217,7 +220,12 @@ function createEntry(agentId: string, target: CliAccountScope) {
         if (listeners.has(listener)) void load('automatic')
         if (!pending && view.loading && current()) update({ loading: false })
       })
-      return () => { listeners.delete(listener) }
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0 && !pending && view.loading && current()) {
+          update({ loading: false })
+        }
+      }
     },
   }
 }

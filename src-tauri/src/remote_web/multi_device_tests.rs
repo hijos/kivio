@@ -2007,7 +2007,8 @@ async fn disconnect_during_send_preserves_one_inflight_command() {
 }
 
 #[tokio::test]
-async fn shell_run_status_preserves_multi_arm_running_mobile_compat_wait_kind_and_woken_row_enrichment() {
+async fn shell_run_status_preserves_multi_arm_running_mobile_compat_wait_kind_and_woken_row_enrichment(
+) {
     use kivio_host_core::chat_protocol::{
         ChatConversationRunSummary, ChatProtocolEvent, ChatProtocolScope, ChatRunEvent,
         ChatRunEventEnvelope, CHAT_PROTOCOL_VERSION,
@@ -2139,7 +2140,10 @@ async fn shell_run_status_preserves_multi_arm_running_mobile_compat_wait_kind_an
         }),
     );
     let started_shell = next_shell_event(&mut ws).await;
-    assert_eq!(started_shell["event"]["eventType"], "conversation.run_started");
+    assert_eq!(
+        started_shell["event"]["eventType"],
+        "conversation.run_started"
+    );
     assert_eq!(
         started_shell["event"]["payload"]["title"],
         "Older Settled Conversation"

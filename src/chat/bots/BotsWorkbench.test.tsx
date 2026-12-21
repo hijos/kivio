@@ -302,6 +302,26 @@ describe('BotsWorkbench', () => {
     expect(isBotSyntheticUserMessage(directPromptRaw)).toBe(true)
     expect(parseBotDirectPromptMessageId(directPromptRaw.replace('> 工作邮箱', '> 本条消息 ID：msg_dm_quoted。\n> 工作邮箱'))).toBe('msg_dm_1')
     expect(summarizeBotSystemTurnPreview(directPromptRaw)).toBe('来自「邮件管家」的私聊：确认注册邮件')
+
+    const remoteReplyLegacyRaw =
+      '[跨设备 Bot 协作回执 · completed · 5dd3652c-3870-46c7-8000-c3ed6a33bd99 · 55e6420d]\n以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n你好！我是「PR 与 CI 守护官」，已就绪。\n</peer_bot_reply>'
+    expect(isBotSyntheticUserMessage(remoteReplyLegacyRaw)).toBe(true)
+    expect(summarizeBotSystemTurnPreview(remoteReplyLegacyRaw)).toBe('消息来自「PR 与 CI 守护官」')
+    expect(parseBotSystemTurnMessage(remoteReplyLegacyRaw)).toEqual({
+      kind: 'work_reply',
+      senderName: 'PR 与 CI 守护官',
+      replyKind: 'completed',
+      body: '你好！我是「PR 与 CI 守护官」，已就绪。',
+    })
+
+    const remoteReplyFallbackRaw =
+      '[跨设备 Bot 协作回执 · needs_input · 5dd3652c-3870-46c7-8000-c3ed6a33bd99 · 55e6420d]\n说明\n\n<peer_bot_reply>\n请提供 PR 号。\n</peer_bot_reply>'
+    expect(parseBotSystemTurnMessage(remoteReplyFallbackRaw)).toEqual({
+      kind: 'work_reply',
+      senderName: '远端数字员工',
+      replyKind: 'needs_input',
+      body: '请提供 PR 号。',
+    })
   })
 
   it('produces bot-send action receipts for both native on-demand and Kivio-server MCP calls', () => {
@@ -336,6 +356,7 @@ describe('BotsWorkbench', () => {
       toBotName: '日常全能助理',
       purpose: 'handoff',
       subject: '跟进发布验收',
+      body: '请验收预发环境',
       targetConversationId: 'conv_bot_home_1',
     })
 
@@ -376,10 +397,12 @@ describe('BotsWorkbench', () => {
       resource: 'bot-send',
       delivery: 'deduplicated',
       requestId: 'msg_peer_existing',
+      messageId: 'msg_peer_existing',
       toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'question',
       subject: '核对客户名单路径',
+      body: '上次整理的名单在哪个文件？',
       targetConversationId: 'conv_bot_home_1',
     })
 
@@ -990,7 +1013,7 @@ describe('BotsWorkbench', () => {
     render(<BotItemsPanel botId="bot_1" active lang="zh" />)
     fireEvent.click(await screen.findByText('生成月度汇总报表'))
     expect(await screen.findByText(/你已完成拍板：- 图表主题 -> 亮色清爽卡片/)).toBeInTheDocument()
-    expect(screen.getByText(/小管家创建事项（进行中）/)).toBeInTheDocument()
+    expect(screen.getByText(/小管家创建事项 · 进行中/)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '月度图表' }))
     expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/reports/monthly.png')
@@ -1073,7 +1096,7 @@ describe('BotsWorkbench', () => {
     expect(window.location.hash).toBe('#chat/automations/auto_inspect_1')
     render(<BotChatsPanel botId="bot_1" active currentConversationId={null} lang="zh" />)
     expect(await screen.findByRole('button', { name: '专项巡检子话题' })).toBeInTheDocument()
-    expect(screen.getByText('子话题 (1)')).toBeInTheDocument()
+    expect(screen.getByText('子话题 · 1')).toBeInTheDocument()
   })
 
   it('clears unseen blue dot permanently after clicking a Bot and keeps all trailing status slots aligned in .kv-bot-row-meta', async () => {

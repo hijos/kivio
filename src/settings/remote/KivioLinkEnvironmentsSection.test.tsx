@@ -471,7 +471,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         <KivioLinkEnvironmentsSection lang="zh" />
       </RemoteWebSessionContext.Provider>,
     )
-    expect(screen.getByText(/全权设备会话（DPoP）/)).toBeTruthy()
+    expect(screen.getByText(/全权设备会话 · DPoP/)).toBeTruthy()
   })
 
   it('rolls back pendingOrders when reorderRoutes fails and clears dragging state on dragEnd', async () => {

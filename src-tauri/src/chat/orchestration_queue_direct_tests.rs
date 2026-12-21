@@ -347,8 +347,16 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
         .await
         .unwrap();
         assert_eq!(row().message.error, attempt.error);
+        assert!(row().message.has_reply);
 
-        // Old ledgers sometimes contain only the delivery acknowledgement for a terminal queue job.
+        // Old ledgers sometimes contain only the delivery acknowledgement for an unanswered terminal queue job.
+        store
+            .with_conn(|c| {
+                c.execute("DELETE FROM bot_dm_messages WHERE reply_to = ?1", [&id])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
         queue.release_finished_direct_attempt(&id).unwrap();
         queue
             .save_submission(

@@ -356,13 +356,200 @@ pub fn completion_message_id(task_id: &str) -> String {
 
 pub fn local_completion_task_id<'a>(id: &str, content: &'a str) -> Option<&'a str> {
     const LOCAL_COMPLETION_PREFIX: &str = "Kivio task completion notification. Delegated task ";
+    const LOCAL_COMPLETION_PLURAL_PREFIX: &str =
+        "Kivio task completion notification. Delegated tasks ";
     const COMPLETION_SUFFIX: &str = " has ended. Read task_status for the result.";
-    let line = content
-        .strip_prefix(LOCAL_COMPLETION_PREFIX)?
-        .lines()
-        .next()?;
-    let task = line
-        .strip_suffix(COMPLETION_SUFFIX)
-        .or_else(|| line.strip_suffix(" has ended."))?;
-    (completion_message_id(task) == id).then_some(task)
+    const PLURAL_COMPLETION_SUFFIX: &str = " have ended. Read task_status for the result.";
+
+    let first_line = content.lines().next()?;
+    if let Some(rest) = first_line.strip_prefix(LOCAL_COMPLETION_PREFIX) {
+        let task = rest
+            .strip_suffix(COMPLETION_SUFFIX)
+            .or_else(|| rest.strip_suffix(" has ended."))?;
+        return (completion_message_id(task) == id).then_some(task);
+    }
+    if let Some(rest) = first_line.strip_prefix(LOCAL_COMPLETION_PLURAL_PREFIX) {
+        let tasks = rest
+            .strip_suffix(PLURAL_COMPLETION_SUFFIX)
+            .or_else(|| rest.strip_suffix(" have ended."))?;
+        return tasks
+            .split(',')
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+            .find(|task| completion_message_id(task) == id);
+    }
+    None
+}
+
+/// Extract inner text from the first XML-like `<tag ...>...</tag>` block (case-sensitive tag name).
+pub fn extract_xml_tag_body<'a>(content: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let start = content.find(&open_prefix)?;
+    let after_prefix = &content[start + open_prefix.len()..];
+    let first_ch = after_prefix.chars().next()?;
+    if !matches!(first_ch, '>' | ' ' | '\t' | '\r' | '\n') {
+        return None;
+    }
+    let close_angle = after_prefix.find('>')?;
+    let body_start = start + open_prefix.len() + close_angle + 1;
+    let close_tag = format!("</{tag}>");
+    let body_end = content[body_start..].find(&close_tag)?;
+    Some(content[body_start..body_start + body_end].trim())
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_dynamic_xml_tag_body(content: &str, prefix: &str) -> Option<String> {
+    let start = content.find(prefix)?;
+    let after_lt = &content[start + 1..];
+    let close_angle = after_lt.find('>')?;
+    let open_inner = &after_lt[..close_angle];
+    let tag_name = open_inner.split_whitespace().next()?;
+    let body_start = start + 1 + close_angle + 1;
+    let close_tag = format!("</{tag_name}>");
+    let raw_body = if let Some(rel_end) = content[body_start..].find(&close_tag) {
+        &content[body_start..body_start + rel_end]
+    } else {
+        &content[body_start..]
+    };
+    let cleaned = collapse_whitespace(raw_body);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn extract_bot_dm_quote_body(content: &str) -> Option<String> {
+    let mut quoted_lines = Vec::new();
+    let mut started = false;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("> ") {
+            started = true;
+            quoted_lines.push(rest);
+        } else if line == ">" {
+            started = true;
+            quoted_lines.push("");
+        } else if started {
+            break;
+        }
+    }
+    if quoted_lines.is_empty() {
+        return None;
+    }
+    // First line in `[Bot 私聊]` is `来自「Sender」 · Subject`, followed by body lines.
+    if quoted_lines.len() > 1 && quoted_lines[0].starts_with("来自「") {
+        let body = collapse_whitespace(&quoted_lines[1..].join("\n"));
+        if !body.is_empty() {
+            return Some(body);
+        }
+        if let Some((_, subject)) = quoted_lines[0].split_once(" · ") {
+            let subject = subject.trim();
+            if !subject.is_empty() {
+                return Some(subject.to_string());
+            }
+        }
+    }
+    let joined = collapse_whitespace(&quoted_lines.join("\n"));
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn strip_leading_bracket_header(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let rest = if let Some(after_line) = trimmed.split_once('\n').map(|(_, r)| r) {
+        after_line.trim()
+    } else if let Some(end) = trimmed.find(']') {
+        trimmed[end + 1..].trim()
+    } else {
+        trimmed
+    };
+    let cleaned = collapse_whitespace(rest);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Sanitize a message's content for sidebar / index previews:
+/// strips synthetic envelope headers, UUIDs, and XML wrappers, returning clean human text.
+pub fn preview_text_for_message(role: &str, content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if role != "user" {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("[Bot 私聊]") {
+        if let Some(body) = extract_bot_dm_quote_body(trimmed) {
+            return body;
+        }
+    }
+    if trimmed.starts_with("[工作会话协同请求")
+        || trimmed.starts_with("[工作会话咨询回执")
+        || trimmed.starts_with("[跨数字员工")
+        || trimmed.starts_with("[跨设备 Bot 协作回执")
+    {
+        for tag in ["peer_bot_message", "peer_bot_reply"] {
+            if let Some(body) = extract_xml_tag_body(trimmed, tag) {
+                let cleaned = collapse_whitespace(body);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+        if let Some(body) = extract_bot_dm_quote_body(trimmed) {
+            return body;
+        }
+        if let Some(body) = strip_leading_bracket_header(trimmed) {
+            return body;
+        }
+    }
+    if trimmed.starts_with("[外部渠道消息") {
+        if let Some(body) = extract_xml_tag_body(trimmed, "external_message") {
+            let cleaned = collapse_whitespace(body);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        if let Some(body) = strip_leading_bracket_header(trimmed) {
+            return body;
+        }
+    }
+    if trimmed.starts_with("[事项看板唤醒") {
+        for tag in ["item_comment", "item_answer", "item_update", "item_message"] {
+            if let Some(body) = extract_xml_tag_body(trimmed, tag) {
+                let cleaned = collapse_whitespace(body);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+        if let Some(body) = extract_bot_dm_quote_body(trimmed) {
+            return body;
+        }
+        if let Some(body) = strip_leading_bracket_header(trimmed) {
+            return body;
+        }
+        return "事项看板更新".to_string();
+    }
+    if trimmed.starts_with("[Kivio: the agent in thread") {
+        if let Some(body) = strip_leading_bracket_header(trimmed) {
+            return body;
+        }
+    }
+    if trimmed.starts_with("<file-event-") {
+        if let Some(body) = extract_dynamic_xml_tag_body(trimmed, "<file-event-") {
+            return body;
+        }
+        return "文件变更事件".to_string();
+    }
+    if trimmed.starts_with("<webhook-data-") {
+        if let Some(body) = extract_dynamic_xml_tag_body(trimmed, "<webhook-data-") {
+            return body;
+        }
+        return "Webhook 事件".to_string();
+    }
+    if trimmed.starts_with("[静默巡检模式") {
+        if let Some(body) = strip_leading_bracket_header(trimmed) {
+            return body;
+        }
+        return "静默巡检".to_string();
+    }
+    trimmed.to_string()
 }

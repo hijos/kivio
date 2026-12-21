@@ -214,7 +214,11 @@ function AgentModelPickerBase({
   const usesChat = agentRuntime.kind === 'chat'
   const usesBuiltinAgent = !usesExternal && !usesChat
 
-  const { agents, availableAgents, status: agentStatus } = useExternalAgents(conversationId, !readOnly)
+  const { agents, availableAgents, status: agentStatus } = useExternalAgents(
+    conversationId,
+    !readOnly,
+    usesExternal ? agentRuntime.externalAgentId : null,
+  )
   const builtinCatalog = useBuiltinModelCatalog(providerId)
   const external = useExternalModelCatalog({
     agentRuntime,
@@ -347,6 +351,19 @@ function AgentModelPickerBase({
     )
     : null
   const searchPlaceholder = t.chatSearchAgentModels.replace('{agent}', agentLabel)
+  const railAgents = useMemo(() => {
+    if (!usesExternal || !agentRuntime.externalAgentId) return availableAgents
+    const activeId = agentRuntime.externalAgentId
+    if (availableAgents.some((agent) => agent.id === activeId)) return availableAgents
+    return [
+      ...availableAgents,
+      {
+        id: activeId,
+        name: agentLabel,
+        version: currentAgent?.version ?? null,
+      },
+    ]
+  }, [agentLabel, agentRuntime.externalAgentId, availableAgents, currentAgent?.version, usesExternal])
   // 档位落点：CLI 的 default 不占轨道位置；未显式选择时滑杆显示 CLI 实际在用的档。
   const effortSteps: EffortStep[] = usesExternal
     ? external.reasoningOptions
@@ -448,8 +465,8 @@ function AgentModelPickerBase({
                     disabled={(locked || busy) && !usesChat}
                     onSelect={() => switchRuntime(CHAT, usesChat)}
                   />
-                  {availableAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
-                  {availableAgents.map((agent) => {
+                  {railAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
+                  {railAgents.map((agent) => {
                     const active = usesExternal && agentRuntime.externalAgentId === agent.id
                     return (
                       <AgentOption

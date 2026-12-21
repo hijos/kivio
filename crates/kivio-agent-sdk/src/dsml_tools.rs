@@ -12,7 +12,12 @@ pub struct ParsedDsmlCall {
 const OPEN_PREFIXES: &[&str] = &["<|dsml|", "<||dsml||", "<｜dsml｜", "<｜｜dsml｜｜"];
 const CLOSE_PREFIXES: &[&str] = &["</|dsml|", "</||dsml||", "</｜dsml｜", "</｜｜dsml｜｜"];
 
-fn find_dsml_tag(content: &str, from: usize, prefixes: &[&str], tag: &str) -> Option<(usize, usize)> {
+fn find_dsml_tag(
+    content: &str,
+    from: usize,
+    prefixes: &[&str],
+    tag: &str,
+) -> Option<(usize, usize)> {
     let tail = content.get(from..)?;
     let mut best: Option<(usize, usize)> = None;
     for prefix in prefixes {
@@ -46,7 +51,10 @@ fn find_dsml_tag(content: &str, from: usize, prefixes: &[&str], tag: &str) -> Op
     best
 }
 
-fn first_dsml_wrapper_or_invoke(content: &str, from: usize) -> Option<(usize, &'static str, usize)> {
+fn first_dsml_wrapper_or_invoke(
+    content: &str,
+    from: usize,
+) -> Option<(usize, &'static str, usize)> {
     ["tool_calls", "function_calls", "calls", "invoke"]
         .into_iter()
         .filter_map(|tag| {
@@ -110,24 +118,22 @@ pub fn extract_dsml_tool_calls(content: &str) -> Vec<ParsedDsmlCall> {
         };
         let open_attrs = &after_head[..open_gt];
         let body_start = invoke_start + head_len + open_gt + 1;
-        let Some(tool_name) =
-            parse_quoted_attr(open_attrs, "name").filter(|name| !name.is_empty())
+        let Some(tool_name) = parse_quoted_attr(open_attrs, "name").filter(|name| !name.is_empty())
         else {
             search_from = body_start;
             continue;
         };
-        let (body_end, next_from) =
-            if let Some((close_start, close_head)) =
-                find_dsml_tag(content, body_start, CLOSE_PREFIXES, "invoke")
-            {
-                let next = content[close_start + close_head..]
-                    .find('>')
-                    .map(|gt| close_start + close_head + gt + 1)
-                    .unwrap_or(content.len());
-                (close_start, next)
-            } else {
-                (content.len(), content.len())
-            };
+        let (body_end, next_from) = if let Some((close_start, close_head)) =
+            find_dsml_tag(content, body_start, CLOSE_PREFIXES, "invoke")
+        {
+            let next = content[close_start + close_head..]
+                .find('>')
+                .map(|gt| close_start + close_head + gt + 1)
+                .unwrap_or(content.len());
+            (close_start, next)
+        } else {
+            (content.len(), content.len())
+        };
         let arguments = parse_parameters(&content[body_start..body_end]);
         calls.push(ParsedDsmlCall {
             name: tool_name,
@@ -150,8 +156,7 @@ fn parse_quoted_attr(slice: &str, attr: &str) -> Option<String> {
 fn parse_parameters(block: &str) -> Map<String, Value> {
     let mut args = Map::new();
     let mut from = 0usize;
-    while let Some((param_start, head_len)) =
-        find_dsml_tag(block, from, OPEN_PREFIXES, "parameter")
+    while let Some((param_start, head_len)) = find_dsml_tag(block, from, OPEN_PREFIXES, "parameter")
     {
         let after_head = &block[param_start + head_len..];
         let Some(open_gt) = after_head.find('>') else {
@@ -167,18 +172,17 @@ fn parse_parameters(block: &str) -> Map<String, Value> {
         };
         let is_non_string = parse_quoted_attr(open_attrs, "string")
             .is_some_and(|flag| flag.eq_ignore_ascii_case("false"));
-        let (val_end, next_from) =
-            if let Some((close_start, close_head)) =
-                find_dsml_tag(block, val_start, CLOSE_PREFIXES, "parameter")
-            {
-                let next = block[close_start + close_head..]
-                    .find('>')
-                    .map(|gt| close_start + close_head + gt + 1)
-                    .unwrap_or(block.len());
-                (close_start, next)
-            } else {
-                (block.len(), block.len())
-            };
+        let (val_end, next_from) = if let Some((close_start, close_head)) =
+            find_dsml_tag(block, val_start, CLOSE_PREFIXES, "parameter")
+        {
+            let next = block[close_start + close_head..]
+                .find('>')
+                .map(|gt| close_start + close_head + gt + 1)
+                .unwrap_or(block.len());
+            (close_start, next)
+        } else {
+            (block.len(), block.len())
+        };
         let raw_val = &block[val_start..val_end];
         let trimmed = raw_val.trim();
         let parsed_value = if is_non_string {
@@ -256,7 +260,8 @@ mod tests {
 
     #[test]
     fn plain_prose_mentioning_dsml_and_invoke_never_forges_tools_or_strips_html() {
-        let prose = "DeepSeek uses DSML to invoke tools; for example <input name=\"bash\" value=\"1\">.";
+        let prose =
+            "DeepSeek uses DSML to invoke tools; for example <input name=\"bash\" value=\"1\">.";
         assert!(!contains_dsml_tool_markup(prose));
         assert!(extract_dsml_tool_calls(prose).is_empty());
         assert_eq!(strip_dsml_tool_markup(prose), prose);

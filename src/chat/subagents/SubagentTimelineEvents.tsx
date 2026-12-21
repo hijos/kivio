@@ -38,16 +38,17 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
     : null
   if (parallel?.length) {
     const agents = [event, ...parallel]
+    const parallelTitle = `${agents.map(a => a.name || a.agentId).join(', ')} ${action}`
     return <div className={className}>
-      <span className="flex max-w-[40%] shrink-0 flex-wrap items-center gap-1">
+      <span className="flex shrink-0 items-center gap-1">
         {agents.map(agent => <AgentAvatar key={agent.agentId} agentId={agent.agentId} />)}
       </span>
-      <span className="min-w-0 text-[13px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">
+      <span className="min-w-0 flex-1 truncate whitespace-nowrap text-[13px] leading-5 text-[var(--text-muted)]" title={parallelTitle}>
         {agents.map((agent, index) => {
           const name = agent.name || agent.agentId
           return <Fragment key={agent.agentId}>
             {index > 0 && (index === agents.length - 1 ? ' and ' : ', ')}
-            {open ? <button type="button" className="kv-agent-event-link max-w-full align-baseline"
+            {open ? <button type="button" className="kv-agent-event-link inline align-baseline"
               aria-label={`${name} ${action}`}
               onClick={() => open(agent.agentId)}>{name}</button> : name}
           </Fragment>

@@ -277,7 +277,7 @@ type CachedBaseMessageProjection = {
   hasSubagentWorkInHistory: boolean
   botDirectReceiptOwners: Map<string, { messageId: string; toolId: string }>
   botDirectReplyTargets: Map<string, { peerBotId?: string; peerName?: string }>
-  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>
+  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>
   conversationArtifactsById: Map<string, ChatToolArtifact>
   settledAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
   liveAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
@@ -294,13 +294,15 @@ type SingleMessageBaseFacts = {
   workRequest: {
     reqId: string
     alsoMessageId: boolean
-    target: { sourceConversationId?: string; senderName: string; subject?: string }
+    target: { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }
     isQuestion: boolean
     sourceConversationId?: string
     senderName: string
+    subject?: string
   } | null
   hasExplicitBotReply: boolean
   hasCompletedNonEmptyAnswer: boolean
+  completedAnswerText?: string
   directReceipts: Array<{ id: string; recipientBotId?: string; peerName?: string; silent: boolean; toolId: string }>
   artifacts: Array<[string, ChatToolArtifact]>
 }
@@ -322,6 +324,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
   let workRequest: SingleMessageBaseFacts['workRequest'] = null
   let hasExplicitBotReply = false
   let hasCompletedNonEmptyAnswer = false
+  let completedAnswerText: string | undefined
 
   if (message.role === 'user') {
     retiredInBotChat = isRetiredBotRelay(message.content, true)
@@ -347,10 +350,13 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
             ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
             senderName: systemTurn.senderName,
             ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
+            ...(systemTurn.body ? { body: systemTurn.body } : {}),
+            ...(message.timestamp ? { createdAt: message.timestamp } : {}),
           },
           isQuestion: systemTurn.purpose === 'question',
           sourceConversationId: systemTurn.sourceConversationId,
           senderName: systemTurn.senderName,
+          ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
         }
       }
     }
@@ -366,6 +372,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
     if (!outcome || outcome === 'completed') {
       const text = messageBodyText(message).trim()
       hasCompletedNonEmptyAnswer = text.length > 0 && text !== 'NO_REPLY'
+      if (hasCompletedNonEmptyAnswer) completedAnswerText = text
     }
   }
 
@@ -403,6 +410,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
     workRequest,
     hasExplicitBotReply,
     hasCompletedNonEmptyAnswer,
+    ...(completedAnswerText ? { completedAnswerText } : {}),
     directReceipts,
     artifacts,
   }
@@ -1123,14 +1131,16 @@ function MessageListBase({
     const seenHistoryGroupIds = new Set<string>()
     const owners = new Map<string, { messageId: string; toolId: string }>()
     const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
-    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>()
+    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>()
     const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
 
     const settledAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
     const liveAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
-    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string } | null = null
+    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string; subject?: string } | null = null
     let hasExplicitReply = false
     let lastCompletedAnswerId: string | null = null
+    let lastCompletedAnswerText: string | undefined
+    let lastCompletedAnswerTimestamp: number | undefined
     const flushQuestion = (includeSettledTail: boolean) => {
       if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
         const receipt: BotWorkReplyReceiptData = {
@@ -1138,6 +1148,9 @@ function MessageListBase({
           requestId: activeQuestion.requestId,
           ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
           targetConversationTitle: activeQuestion.senderName,
+          ...(activeQuestion.subject ? { subject: activeQuestion.subject } : {}),
+          ...(lastCompletedAnswerText ? { body: lastCompletedAnswerText } : {}),
+          ...(lastCompletedAnswerTimestamp ? { createdAt: lastCompletedAnswerTimestamp } : {}),
         }
         settledAutoWorkReplies.set(lastCompletedAnswerId, receipt)
         if (!includeSettledTail) liveAutoWorkReplies.set(lastCompletedAnswerId, receipt)
@@ -1145,6 +1158,8 @@ function MessageListBase({
       activeQuestion = null
       hasExplicitReply = false
       lastCompletedAnswerId = null
+      lastCompletedAnswerText = undefined
+      lastCompletedAnswerTimestamp = undefined
     }
 
     for (let visibleIndex = 0; visibleIndex < visibleMessages.length; visibleIndex++) {
@@ -1177,12 +1192,17 @@ function MessageListBase({
               requestId: facts.workRequest.reqId,
               sourceConversationId: facts.workRequest.sourceConversationId,
               senderName: facts.workRequest.senderName,
+              ...(facts.workRequest.subject ? { subject: facts.workRequest.subject } : {}),
             }
           }
         }
       } else if (message.role === 'assistant' && activeQuestion) {
         if (facts.hasExplicitBotReply) hasExplicitReply = true
-        if (facts.hasCompletedNonEmptyAnswer) lastCompletedAnswerId = message.id
+        if (facts.hasCompletedNonEmptyAnswer) {
+          lastCompletedAnswerId = message.id
+          lastCompletedAnswerText = facts.completedAnswerText
+          lastCompletedAnswerTimestamp = message.timestamp || undefined
+        }
       }
 
       for (const receipt of facts.directReceipts) {
@@ -3746,16 +3766,18 @@ function MessageListBase({
           return <AgentHandoffDivider handoff={item.handoff} pending={item.pending} lang={lang} />
         case 'fork-origin': {
           const label = lang === 'zh' ? '分叉自对话' : 'Forked from conversation'
-          return <TimelineDivider label={label} action={onOpenConversation && {
-            label: `${label} · ${item.title}`, open: () => onOpenConversation(item.sourceId),
-          }}><GitFork size={13} aria-hidden="true" />{label} · {item.title}</TimelineDivider>
+          const summary = `${label} · ${item.title}`
+          return <TimelineDivider label={label} title={summary} action={onOpenConversation && {
+            label: summary, open: () => onOpenConversation(item.sourceId),
+          }}><GitFork size={13} className="shrink-0" aria-hidden="true" /><span className="min-w-0 truncate">{summary}</span></TimelineDivider>
         }
         case 'interruption': {
           const label = 'Run interrupted'
           const message = item.message
           const detail = message.degraded?.reason || ((message.group_id ?? message.groupId) && message.model)
-          return <TimelineDivider label={label}><CircleStop size={13} aria-hidden="true" />
-            {label}{detail && <span>· {detail}</span>}
+          const summary = detail ? `${label} · ${detail}` : label
+          return <TimelineDivider label={label} title={summary}><CircleStop size={13} className="shrink-0" aria-hidden="true" />
+            <span className="shrink-0">{label}</span>{detail && <span className="min-w-0 truncate">· {detail}</span>}
           </TimelineDivider>
         }
         case 'message': {

@@ -46,9 +46,9 @@ export function SidebarDeviceGlyph({ host, className = 'ml-auto' }: {
   )
 }
 
-export function DeviceThreadLink({ row, navigate, lang, nested, cardLayout }: {
+export function DeviceThreadLink({ row, navigate, lang, nested, cardLayout, active = false }: {
   cardLayout?: boolean
-  row: DeviceThread; navigate: NavigateDevice; lang: Lang; nested?: boolean
+  row: DeviceThread; navigate: NavigateDevice; lang: Lang; nested?: boolean; active?: boolean
 }) {
   const { host, thread } = row
   const isRunning = thread.status === 'running'
@@ -60,13 +60,14 @@ export function DeviceThreadLink({ row, navigate, lang, nested, cardLayout }: {
   return (
     <button type="button" disabled={!host.ready} {...editorIntent(host.environmentId)}
       title={cardLayout ? undefined : host.label} aria-description={cardLayout ? undefined : host.label}
-      className={`relative flex w-full min-w-0 items-center rounded-lg text-left text-[13px] hover:bg-[var(--theme-surface-hover)] disabled:opacity-50 ${layout}`}
+      aria-current={active ? 'page' : undefined}
+      className={`relative flex w-full min-w-0 items-center rounded-lg text-left text-[13px] disabled:opacity-50 ${layout}${active ? ' is-active' : ' hover:bg-[var(--theme-surface-hover)]'}`}
       onClick={() => navigate({ kind: 'conversation', environmentId: host.environmentId, id: thread.id })}>
       <span aria-hidden="true" className={`pointer-events-none absolute left-1.5 flex h-5 w-[18px] items-center justify-center ${cardLayout ? 'top-2' : 'top-1/2 -translate-y-1/2'}`}>
         <span
           className="kv-run-mark"
           data-running={isRunning ? '' : undefined}
-          data-mark={!isRunning && thread.unread ? 'unread' : undefined}
+          data-mark={!isRunning && !active && thread.unread ? 'unread' : undefined}
         >
           {isRunning && (
             <span className="kv-run-mark-ring" aria-hidden="true">
@@ -92,7 +93,10 @@ export function DeviceThreadLink({ row, navigate, lang, nested, cardLayout }: {
   )
 }
 
-export function DeviceGroups({ host, kind, threads, previewLimit, navigate, lang, collapsed, onToggle, showAll, onToggleAll }: {
+export function DeviceGroups({
+  host, kind, threads, previewLimit, navigate, lang, collapsed, onToggle, showAll, onToggleAll,
+  activeConversationId, activeEnvironmentId,
+}: {
   host: DeviceDirectory
   kind: 'project' | 'set'
   threads: DeviceThread[]
@@ -103,6 +107,8 @@ export function DeviceGroups({ host, kind, threads, previewLimit, navigate, lang
   onToggle: (key: string) => void
   showAll: ReadonlySet<string>
   onToggleAll: (key: string) => void
+  activeConversationId?: string
+  activeEnvironmentId?: string
 }) {
   const { snapshot, environmentId } = host
   const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
@@ -193,7 +199,16 @@ export function DeviceGroups({ host, kind, threads, previewLimit, navigate, lang
         </div>
         {expanded && visible.length > 0 && (
           <div className="py-0.5">
-            {visible.map(row => <DeviceThreadLink key={row.key} row={row} nested lang={lang} navigate={navigate} />)}
+            {visible.map(row => (
+              <DeviceThreadLink
+                key={row.key}
+                row={row}
+                nested
+                lang={lang}
+                navigate={navigate}
+                active={Boolean(activeConversationId && host.environmentId === activeEnvironmentId && row.id === activeConversationId)}
+              />
+            ))}
           </div>
         )}
         {expanded && children.length > previewLimit && (

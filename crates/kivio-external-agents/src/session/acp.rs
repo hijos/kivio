@@ -2955,6 +2955,45 @@ fn model_set_rpc(
     }
 }
 
+/// When Antigravity falls back to `session/set_model` (no `model` entry in `configOptions`),
+/// `models.availableModels` exposes effort-suffixed IDs (`gemini-4-neon-high`) while Kivio stores
+/// separated base model + reasoning (`gemini-4-neon` + `high`). Resolve to a valid catalog ID
+/// instead of sending bare `gemini-4-neon` which `agy acp` rejects with `Unknown model ID`.
+fn resolve_antigravity_set_model_id(
+    chosen: &str,
+    reasoning: Option<&str>,
+    catalog: &AcpModelCatalog,
+) -> Option<String> {
+    let trimmed = chosen.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if catalog.model(trimmed).is_some() {
+        return Some(trimmed.to_string());
+    }
+    let find_ci = |candidate: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|option| option.id.eq_ignore_ascii_case(candidate))
+            .map(|option| option.id.clone())
+    };
+    if let Some(exact) = find_ci(trimmed) {
+        return Some(exact);
+    }
+    if let Some(effort) = normalize_opt(reasoning) {
+        if let Some(matched) = find_ci(&format!("{trimmed}-{effort}")) {
+            return Some(matched);
+        }
+    }
+    for effort in ["high", "medium", "low", "xhigh", "max"] {
+        if let Some(matched) = find_ci(&format!("{trimmed}-{effort}")) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
 /// 会话模式（OpenCode 的 build / plan）。T3 `AcpSessionRuntime.setMode` 同款：优先
 /// `category:"mode"` 的 select configOption（也兼容缺失 type），否则 ACP v1 的
 /// `modes` → `session/set_mode`。只发 CLI 自报过的取值：其他 ACP CLI 的 sandbox 档
@@ -3215,6 +3254,98 @@ impl AcpSession {
         additional_directories: &[String],
         session_instructions: Option<&str>,
     ) -> Result<Self, String> {
+        Self::connect_with_retry_backoff(
+            agent_id,
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            reasoning,
+            mode,
+            mcp,
+            resume_session,
+            additional_directories,
+            session_instructions,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_retry_backoff(
+        agent_id: &str,
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        mode: Option<&str>,
+        mcp: Option<&crate::mcp_protocol::McpCredentialHandle>,
+        resume_session: Option<&str>,
+        additional_directories: &[String],
+        session_instructions: Option<&str>,
+        catalog_retry_backoff: Duration,
+    ) -> Result<Self, String> {
+        let first = Self::connect_with_instructions_once(
+            agent_id,
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            reasoning,
+            mode,
+            mcp,
+            resume_session,
+            additional_directories,
+            session_instructions,
+        )
+        .await;
+        if agent_id == "antigravity" {
+            if let Err(err) = first {
+                // Zero prompt has been sent yet. Retry once after a short backoff when `agy acp`
+                // hit a transient network blip fetching its upstream model catalog at `session/new`.
+                if err.contains(crate::errors::ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE)
+                    && !crate::errors::is_auth_error(&err, agent_id)
+                {
+                    if !catalog_retry_backoff.is_zero() {
+                        tokio::time::sleep(catalog_retry_backoff).await;
+                    }
+                    return Self::connect_with_instructions_once(
+                        agent_id,
+                        resolved_bin,
+                        args,
+                        cwd,
+                        model,
+                        reasoning,
+                        mode,
+                        mcp,
+                        resume_session,
+                        additional_directories,
+                        session_instructions,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+        first
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_instructions_once(
+        agent_id: &str,
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
+        mode: Option<&str>,
+        mcp: Option<&crate::mcp_protocol::McpCredentialHandle>,
+        resume_session: Option<&str>,
+        additional_directories: &[String],
+        session_instructions: Option<&str>,
+    ) -> Result<Self, String> {
         let mut command = crate::spawn::cli_command(resolved_bin);
         let antigravity = agent_id == "antigravity";
         let kivio_tools = ManagedAcpTools {
@@ -3453,9 +3584,22 @@ impl AcpSession {
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
             let default_model = model_catalog.current_model.clone();
             let chosen_model = normalize_opt(model);
+            let chosen_reasoning = normalize_opt(reasoning);
             if let Some(chosen) = chosen_model.as_deref() {
+                let empty_antigravity_catalog =
+                    antigravity && model_config_id.is_none() && model_catalog.models.is_empty();
+                let effective_model = if antigravity && model_config_id.is_none() {
+                    resolve_antigravity_set_model_id(
+                        chosen,
+                        chosen_reasoning.as_deref(),
+                        &model_catalog,
+                    )
+                    .unwrap_or_else(|| chosen.to_string())
+                } else {
+                    chosen.to_string()
+                };
                 let (set_method, set_params) =
-                    model_set_rpc(&session_id, model_config_id.as_deref(), chosen);
+                    model_set_rpc(&session_id, model_config_id.as_deref(), &effective_model);
                 write_rpc(&mut stdin, next_id, set_method, set_params)
                     .await
                     .map_err(|e| format!("session-new: {e}"))?;
@@ -3463,12 +3607,24 @@ impl AcpSession {
                     &mut reader,
                     &mut stdin,
                     terminals.as_mut(),
-                    model_catalog.handshake(Some(&session_id), Some(chosen)),
+                    model_catalog.handshake(Some(&session_id), Some(&effective_model)),
                     next_id,
                     Duration::from_secs(10),
                 )
                 .await?
-                .into_result()?;
+                .into_result()
+                .map_err(|err| {
+                    // Older `agy` / minimal ACP peers omit `models`/`configOptions` and accept
+                    // `session/set_model` directly. Only treat an empty catalog as an upstream
+                    // catalog outage when `agy acp` rejects the chosen model as unknown.
+                    if empty_antigravity_catalog
+                        && err.to_ascii_lowercase().contains("unknown model id")
+                    {
+                        crate::errors::ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE.to_string()
+                    } else {
+                        err
+                    }
+                })?;
                 apply_acp_live_config(&mut mode_state, &mut model_catalog, &selected, None);
                 current_mode = acp_current_mode(&mode_state).or(current_mode);
                 if selected.get("models").is_some() {
@@ -3706,22 +3862,48 @@ impl AcpSession {
             let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
             if desired_model != self.current_model {
                 if let Some(chosen) = desired_model.as_deref() {
+                    let empty_antigravity_catalog = self.agent_id == "antigravity"
+                        && self.model_config_id.is_none()
+                        && self.model_catalog.models.is_empty();
+                    let effective_model =
+                        if self.agent_id == "antigravity" && self.model_config_id.is_none() {
+                            resolve_antigravity_set_model_id(
+                                chosen,
+                                normalize_opt(reasoning).as_deref(),
+                                &self.model_catalog,
+                            )
+                            .unwrap_or_else(|| chosen.to_string())
+                        } else {
+                            chosen.to_string()
+                        };
                     let id = self.next_id;
                     self.next_id += 1;
-                    let (method, params) =
-                        model_set_rpc(&self.session_id, self.model_config_id.as_deref(), chosen);
+                    let (method, params) = model_set_rpc(
+                        &self.session_id,
+                        self.model_config_id.as_deref(),
+                        &effective_model,
+                    );
                     write_rpc(&mut self.stdin, id, method, params).await?;
                     let selected = acp_read_until_id(
                         &mut self.reader,
                         &mut self.stdin,
                         self.terminals.as_mut(),
                         self.model_catalog
-                            .handshake(Some(&self.session_id), Some(chosen)),
+                            .handshake(Some(&self.session_id), Some(&effective_model)),
                         id,
                         Duration::from_secs(10),
                     )
                     .await?
-                    .into_result()?;
+                    .into_result()
+                    .map_err(|err| {
+                        if empty_antigravity_catalog
+                            && err.to_ascii_lowercase().contains("unknown model id")
+                        {
+                            NEEDS_RECONNECT.to_string()
+                        } else {
+                            err
+                        }
+                    })?;
                     if self.sync_live_config(&selected, None) {
                         self.default_reasoning = self.current_reasoning.clone();
                     }
@@ -9610,6 +9792,169 @@ mod tests {
         assert_eq!(method, "session/set_model");
         assert_eq!(params["sessionId"], json!("sess-1"));
         assert_eq!(params["modelId"], json!("sonnet-4"));
+    }
+
+    #[test]
+    fn resolve_antigravity_set_model_id_maps_base_model_to_available_effort_id() {
+        let mut catalog = AcpModelCatalog::default();
+        catalog.merge_available_models(&json!({
+            "availableModels": [
+                { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
+                { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
+                { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+            ]
+        }));
+        assert_eq!(
+            resolve_antigravity_set_model_id("gemini-4-neon", Some("xhigh"), &catalog).as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            resolve_antigravity_set_model_id("gemini-4-neon", None, &catalog).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            resolve_antigravity_set_model_id(
+                "gemini-pro-orchestrator-neon",
+                Some("high"),
+                &catalog
+            )
+            .as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(
+            resolve_antigravity_set_model_id("gemini-4-neon-low", Some("high"), &catalog)
+                .as_deref(),
+            Some("gemini-4-neon-low")
+        );
+        assert!(
+            resolve_antigravity_set_model_id("unknown-model", Some("high"), &catalog).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_empty_catalog_retries_once_and_recovers_without_sending_unknown_model_id()
+    {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let counter_path = dir.path().join("attempts.txt");
+        let script_path = dir.path().join("mock-agy-catalog-blip.cjs");
+        let script = r#"
+const fs = require('fs')
+const readline = require('readline')
+const counterFile = process.argv[2]
+const attempt = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) + 1 : 1
+fs.writeFileSync(counterFile, String(attempt))
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  if (req.method === 'initialize') {
+    send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'antigravity', version: '1.6.1' } } })
+  } else if (req.method === 'session/new') {
+    if (attempt === 1) {
+      // Simulate transient upstream catalog fetch failure: mode-only configOptions, no models.
+      send({
+        id: req.id,
+        result: {
+          sessionId: 'agy-blip-1',
+          configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'accept-edits', options: [{ value: 'accept-edits' }] }],
+        },
+      })
+    } else if (attempt === 2) {
+      // Second attempt recovers with effort-suffixed availableModels only (no configOptions.model).
+      send({
+        id: req.id,
+        result: {
+          sessionId: 'agy-blip-2',
+          models: {
+            currentModelId: 'gemini-4-neon-high',
+            availableModels: [
+              { modelId: 'gemini-4-neon-low' },
+              { modelId: 'gemini-4-neon-high' },
+              { modelId: 'gemini-4-neon-xhigh' },
+            ],
+          },
+        },
+      })
+    } else {
+      // Persistent outage: always empty catalog.
+      send({
+        id: req.id,
+        result: {
+          sessionId: 'agy-blip-outage',
+          configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'accept-edits', options: [{ value: 'accept-edits' }] }],
+        },
+      })
+    }
+  } else if (req.method === 'session/set_model') {
+    if (req.params.modelId === 'gemini-4-neon-xhigh') {
+      send({ id: req.id, result: {} })
+    } else {
+      send({ id: req.id, error: { code: -32602, message: `Unknown model ID: ${req.params.modelId}` } })
+    }
+  } else if (req.id !== undefined) {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write mock");
+        let args = vec![
+            script_path.to_string_lossy().into_owned(),
+            counter_path.to_string_lossy().into_owned(),
+        ];
+
+        // Attempt 1 returns empty catalog -> retried automatically -> Attempt 2 maps
+        // `gemini-4-neon` + `xhigh` to `gemini-4-neon-xhigh` and succeeds cleanly!
+        let session = AcpSession::connect_with_retry_backoff(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("transient catalog blip must self-heal on retry");
+        assert_eq!(session.session_id(), "agy-blip-2");
+        assert_eq!(std::fs::read_to_string(&counter_path).unwrap().trim(), "2");
+        session.close().await;
+
+        // Persistent outage (attempts 3 & 4 both empty): fails with clear catalog diagnostic,
+        // NOT `Unknown model ID`.
+        let err = match AcpSession::connect_with_retry_backoff(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            Some("gemini-4-neon"),
+            Some("high"),
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Duration::from_millis(10),
+        )
+        .await
+        {
+            Ok(_) => panic!("persistent empty catalog must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(crate::errors::ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE),
+            "unexpected error: {err}"
+        );
+        assert!(!err.contains("Unknown model ID"), "{err}");
+        assert_eq!(std::fs::read_to_string(&counter_path).unwrap().trim(), "4");
     }
 
     #[test]

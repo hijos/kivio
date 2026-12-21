@@ -94,7 +94,11 @@ impl<'a> ExternalRun<'a> {
         self.reply.run_id()
     }
 
-    fn stage_protocol(&self, app: &AppHandle, conversation: &Conversation) -> Result<String, String> {
+    fn stage_protocol(
+        &self,
+        app: &AppHandle,
+        conversation: &Conversation,
+    ) -> Result<String, String> {
         let mut slot = self.protocol.lock();
         if let Some((message_id, _)) = slot.as_ref() {
             return Ok(message_id.clone());
@@ -188,21 +192,15 @@ pub async fn run_external_cli_slash_command(
     if !is_cli_slash_input(slash_command) {
         return Err("外部 CLI slash 命令必须以 / 开头".to_string());
     }
-    let _bot_activity = conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(app)
-                .inner()
-                .begin_activity(bot_id, &conversation.id)
-        })
-        .transpose()?;
-    let bot_guard = conversation
+    let trimmed_bot_id = conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_string(), conversation.id.clone()));
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(app, bot_id, &conversation.id))
+        .transpose()?;
+    let bot_guard = trimmed_bot_id.map(|id| (id.to_string(), conversation.id.clone()));
     if let Some((ref bot_id, ref conv_id)) = bot_guard {
         crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
     }
@@ -219,6 +217,9 @@ pub async fn run_external_cli_slash_command(
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
+        if let Some(activity) = bot_activity.take() {
+            activity.release_for_emit();
+        }
         let ok = matches!(res, Ok(ExternalCliTurnOutcome::Completed));
         crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, ok);
     }

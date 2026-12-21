@@ -172,7 +172,6 @@ pub(crate) fn is_delegated_child_conversation(
 }
 
 impl SubAgentManager {
-
     /// Lock order: interruption state before runtime run reservations.
     pub(crate) fn with_interruption_epoch<R>(
         &self,

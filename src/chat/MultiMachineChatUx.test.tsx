@@ -311,7 +311,7 @@ describe('Multi-Device Diagnostics, Project Ownership, Peer SSE Drawer & Thread 
 
     await waitFor(() => {
       expect(screen.getByText('Cargo workspace check passed!')).toBeTruthy()
-      expect(screen.getByText('run_command (completed)')).toBeTruthy()
+      expect(screen.getByText('run_command · completed')).toBeTruthy()
       expect(screen.getByText('completed: All checks green')).toBeTruthy()
     })
 

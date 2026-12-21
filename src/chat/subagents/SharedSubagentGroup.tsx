@@ -141,7 +141,8 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
         {count > 3 && <span className="kv-subagent-provider">+{count - 3}</span>}
       </span>
       <span className="kv-subagent-row-text">
-        <span className="truncate font-medium">{title}</span>
+        <span className="shrink-0 font-medium">{title}</span>
+        <span aria-hidden="true" className="shrink-0 text-[var(--text-muted)]">·</span>
         <span id={summaryId} className="kv-subagent-counts" aria-live="polite">
           <GroupStatus members={members} />
         </span>
@@ -165,7 +166,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
         const status = <span id={statusId} className="shrink-0">
           <AgentStatus state={member.state} label={member.statusLabel} />
         </span>
-        const name = <span className="truncate font-medium">{member.name}</span>
+        const name = <span className={`truncate font-medium${preview ? ' max-w-[50%] shrink-0' : ' min-w-0'}`}>{member.name}</span>
         const showDetails = () => {
           setExpanded(true)
           setHoverId(null)
@@ -180,9 +181,15 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
             aria-haspopup={member.onOpen ? undefined : 'dialog'} onClick={member.onOpen ?? showDetails}>
             <SubagentProvider provider={member.provider} state={member.state} />
             <span className="kv-subagent-row-text">
-              {isCompletionNotice ? <span className="flex min-w-0 items-baseline gap-2">{name}{status}</span> : name}
-              {preview && <span id={previewId} aria-hidden="true" className="truncate kv-subagent-preview" data-error={Boolean(member.error)}>{preview}</span>}
-              {!isCompletionNotice && !preview && status}
+              {isCompletionNotice ? <span className="flex min-w-0 shrink-0 items-baseline gap-1.5">{name}<span aria-hidden="true" className="text-[var(--text-muted)]">·</span>{status}</span> : name}
+              {preview && <>
+                <span aria-hidden="true" className="shrink-0 text-[var(--text-muted)]">·</span>
+                <span id={previewId} aria-hidden="true" className="min-w-0 flex-1 truncate kv-subagent-preview" data-error={Boolean(member.error)} title={preview}>{preview}</span>
+              </>}
+              {!isCompletionNotice && !preview && <>
+                <span aria-hidden="true" className="shrink-0 text-[var(--text-muted)]">·</span>
+                {status}
+              </>}
             </span>
             {!isCompletionNotice && preview && <span className={member.state === 'completed' && member.provider ? 'sr-only' : 'shrink-0'}>{status}</span>}
             {member.reportedAt != null

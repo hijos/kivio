@@ -40,8 +40,8 @@ use super::resolve_thinking;
 use super::tooling::{
     allowed_mcp_server_ids, append_agent_ask_user_tools, append_agent_todo_tools,
     append_goal_tools, apply_agent_plan_tool_filter, apply_chat_mode_tool_filter,
-    apply_web_search_mode_tool_filter,
-    await_chat_tool_discovery, list_tools_for_chat, resolve_request_skill,
+    apply_web_search_mode_tool_filter, await_chat_tool_discovery, list_tools_for_chat,
+    resolve_request_skill,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -213,33 +213,27 @@ pub(super) async fn complete_assistant_reply(
     options: ReplyOptions<'_>,
 ) -> Result<Option<String>, String> {
     crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
-    let _bot_activity = conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(app)
-                .inner()
-                .begin_activity(bot_id, &conversation.id)
-        })
-        .transpose()?;
-    let bot_turn_meta = conversation
+    let trimmed_bot_id = conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|bot_id| {
-            let last_user = conversation
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "user");
-            (
-                bot_id.to_string(),
-                conversation.id.clone(),
-                last_user.map(|m| m.id.clone()),
-                last_user.map(|m| m.content.clone()),
-            )
-        });
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(app, bot_id, &conversation.id))
+        .transpose()?;
+    let bot_turn_meta = trimmed_bot_id.map(|bot_id| {
+        let last_user = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user");
+        (
+            bot_id.to_string(),
+            conversation.id.clone(),
+            last_user.map(|m| m.id.clone()),
+            last_user.map(|m| m.content.clone()),
+        )
+    });
     if let Some((ref bot_id, ref conv_id, _, _)) = bot_turn_meta {
         crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
     }
@@ -368,6 +362,9 @@ pub(super) async fn complete_assistant_reply(
         {
             *terminal.bot_finish.lock() = Some(finish);
         } else {
+            if let Some(activity) = bot_activity.take() {
+                activity.release_for_emit();
+            }
             finish.finish(app, false);
         }
     }

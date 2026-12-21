@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { onRemoteBridgeTeardown } from '../../api/remoteBridge'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -288,6 +289,17 @@ function getSnapshot(): BotsSnapshot {
 
 const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
 
+onRemoteBridgeTeardown(() => {
+  // The remote bridge clears its own listener table on stop/replacement; reset so
+  // `ensureInitialized()` re-subscribes `bots-changed` cleanly on the replacement bridge.
+  initialized = false
+  queueMicrotask(() => {
+    if (listeners.size > 0 && isTauriRuntime()) {
+      ensureInitialized()
+    }
+  })
+})
+
 subscribeEnvironmentView(() => {
   pendingRuntimeWrites.clear()
   loadingPromise = null
@@ -297,7 +309,8 @@ subscribeEnvironmentView(() => {
   const remembered = nextSession > 0 ? sessionBotsSnapshots.get(nextSession) : undefined
   currentSnapshot = remembered ?? pendingSnapshot
   emit()
-  if (remembered && listeners.size > 0) {
+  if (listeners.size > 0) {
+    ensureInitialized()
     void refreshBotsSnapshot().catch(() => {})
   }
 })

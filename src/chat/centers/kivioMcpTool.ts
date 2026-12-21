@@ -36,7 +36,8 @@ type Invocation = { name: string; args: Record<string, unknown>; nestedStatus?: 
 
 function invocation(name: string, args: Record<string, unknown>): Invocation | null {
   if (name.toLowerCase() === 'tool_call') {
-    return typeof args.name === 'string' ? { name: args.name, args: parsedRecord(args.arguments) } : null
+    const innerName = typeof args.name === 'string' ? args.name.trim().toLowerCase() : ''
+    return innerName ? { name: innerName, args: parsedRecord(args.arguments) } : null
   }
   return { name: name.toLowerCase(), args }
 }
@@ -114,7 +115,8 @@ function computeKivioMcpInvocation(
       const input = getInput()
       if (structured.rawInput || input.rawInput) return invocation('tool_call', getArgs())
       // Gemini sends a display title without raw input. The qualified call ID identifies the dispatcher.
-      if (/^tool_call\(name: schedule(?:,|\))/.test(text(structured.title))) return { name: 'schedule', args: {} }
+      const titleMatch = /^tool_call\(name:\s*([a-z0-9_]+)(?:,|\))/i.exec(text(structured.title))
+      if (titleMatch) return { name: titleMatch[1].toLowerCase(), args: {} }
       return null
     }
   }
