@@ -1028,4 +1028,67 @@ mod tests {
             "all terminal completions for conversation must be marked read"
         );
     }
+
+    #[tokio::test]
+    async fn chat_get_conversation_honors_mark_viewed_false_for_unread_notifications() {
+        use crate::kivio_link::ownership::ServerOwnershipGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let app = AppHandle::new(dir.path().to_owned());
+        app.manage(crate::state::test_app_state());
+        app.manage(crate::chat::repository::ConversationRepository::default());
+        install(&app, dir.path(), owner.write_permit()).unwrap();
+
+        let conv: crate::chat::Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_unread_probe",
+            "title": "Unread probe",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        crate::chat::repository::repository(&app)
+            .create(&app, conv)
+            .await
+            .unwrap();
+
+        let inbox = app.state::<Store>();
+        inbox.pending.lock().push(Change {
+            conversation: "conv_unread_probe".into(),
+            run: "chat:r_unread_probe".into(),
+            at: 1000,
+            action: Action::Finish(Some("completed")),
+        });
+        inbox.flush_with_viewing(&[], |_| false).unwrap();
+
+        crate::chat::commands::catalog::chat_get_conversation(
+            app.clone(),
+            "conv_unread_probe".into(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let after_probe = page(&inbox.db.lock(), 0).unwrap();
+        assert_eq!(after_probe.len(), 1);
+        assert!(
+            !after_probe[0].read,
+            "markViewed=false read must not mark unread terminal notifications as read"
+        );
+
+        crate::chat::commands::catalog::chat_get_conversation(
+            app.clone(),
+            "conv_unread_probe".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let after_open = page(&inbox.db.lock(), 0).unwrap();
+        assert_eq!(after_open.len(), 1);
+        assert!(
+            after_open[0].read,
+            "default conversation open must mark terminal notifications as read"
+        );
+    }
 }

@@ -908,6 +908,7 @@ async fn dispatch_direct_rust_command(
             crate::chat::commands::catalog::chat_get_conversation(
                 app,
                 req_arg(&args, "conversationId", "conversation_id")?,
+                opt_arg(&args, "markViewed", "mark_viewed")?,
             )
             .await,
         ),

@@ -1165,6 +1165,7 @@ export class EnvironmentRegistry {
         credentials: 'omit',
         headers: { 'X-Remote-Client': '1' },
         signal: AbortSignal.timeout(5000),
+        surviveSessionClose: true,
       })
       // Alternate independently paired endpoints can carry separate grants.
       const saved = connectionRoutes(entry).filter(route =>

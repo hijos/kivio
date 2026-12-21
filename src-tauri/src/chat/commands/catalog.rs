@@ -403,6 +403,7 @@ pub(crate) async fn chat_session_skills(
 pub(crate) async fn chat_get_conversation(
     app: AppHandle,
     conversation_id: String,
+    mark_viewed: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let repository = crate::chat::repository::repository(&app);
     // 存量迁移：老会话的 `model_messages` 里可能还躺着图片 base64（外置是后来才补的）。
@@ -422,7 +423,9 @@ pub(crate) async fn chat_get_conversation(
         }
     };
     reconcile_conversation_orphan_tool_segments(&mut conversation);
-    mark_conversation_viewed_all(&app, &conversation_id);
+    if mark_viewed.unwrap_or(true) {
+        mark_conversation_viewed_all(&app, &conversation_id);
+    }
     strip_transcripts_for_frontend(&mut conversation);
     let mut conv_value = serde_json::to_value(&conversation).map_err(|e| e.to_string())?;
     crate::peer_handoff::attach_thread_peer_metadata(&app, &conversation.id, &mut conv_value);

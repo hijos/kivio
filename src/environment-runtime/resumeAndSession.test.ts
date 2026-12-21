@@ -616,6 +616,34 @@ describe('mutation receipt recovery', () => {
     }
   })
 
+  it('lets logout requests with surviveSessionClose finish even when the session closes mid-flight', async () => {
+    let finishFetch!: (res: Response) => void
+    let seenSignal: AbortSignal | null | undefined
+    const fetchImpl = vi.fn((_input: unknown, init?: RequestInit) => {
+      seenSignal = init?.signal
+      return new Promise<Response>((resolve) => {
+        finishFetch = resolve
+      })
+    })
+    const session = connect(fetchImpl, true)
+    try {
+      const req = session.fetchAuthorized('/api/v1/auth/logout', {
+        method: 'POST',
+        credentials: 'omit',
+        surviveSessionClose: true,
+      })
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+      // Server revokes the session and closes the WebSocket before the HTTP 200 finishes.
+      session.close()
+      expect(seenSignal?.aborted).toBe(false)
+      finishFetch(Response.json({ ok: true }))
+      const res = await req
+      expect(res.ok).toBe(true)
+    } finally {
+      session.close()
+    }
+  })
+
   it('shares a burst of identical editor reads without merging later reads or writes', async () => {
     const fetchImpl = vi.fn(async () => Response.json({}))
     const session = connect(fetchImpl, true)

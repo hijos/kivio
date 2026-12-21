@@ -369,6 +369,11 @@ export class SlidingWindowAckTracker {
   }
 }
 
+export interface AuthorizedFetchInit extends RequestInit {
+  /** Keep the HTTP request alive if the server closes the session WebSocket mid-flight (e.g. logout). */
+  readonly surviveSessionClose?: boolean
+}
+
 export interface EnvironmentRpcSession {
   readonly prepared: PreparedConnection
   readonly ready: Promise<SessionHelloPayload>
@@ -387,7 +392,7 @@ export interface EnvironmentRpcSession {
     args?: Record<string, unknown>,
     options?: { readonly commandId?: string; readonly signal?: AbortSignal },
   ): Promise<T>
-  fetchAuthorized(path: string, init?: RequestInit): Promise<Response>
+  fetchAuthorized(path: string, init?: AuthorizedFetchInit): Promise<Response>
   close(): void
 }
 
@@ -997,7 +1002,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     readonly dispose: () => void
   }
 
-  function createRequestSignal(callerSignal?: AbortSignal): ManagedRequestSignal {
+  function createRequestSignal(
+    callerSignal?: AbortSignal,
+    ignoreSessionAbort = false,
+  ): ManagedRequestSignal {
     const controller = new AbortController()
     let timedOut = false
     let sessionAborted = false
@@ -1029,11 +1037,13 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
 
     if (callerSignal?.aborted) {
       onCallerAbort()
-    } else if (closed || sessionAbort.signal.aborted) {
+    } else if (!ignoreSessionAbort && (closed || sessionAbort.signal.aborted)) {
       onSessionAbort()
     } else {
       callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
-      sessionAbort.signal.addEventListener('abort', onSessionAbort, { once: true })
+      if (!ignoreSessionAbort) {
+        sessionAbort.signal.addEventListener('abort', onSessionAbort, { once: true })
+      }
       if (rpcTimeoutMs > 0 && Number.isFinite(rpcTimeoutMs)) {
         timer = setTimeout(() => {
           timer = null
@@ -1056,7 +1066,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
           timer = null
         }
         callerSignal?.removeEventListener('abort', onCallerAbort)
-        sessionAbort.signal.removeEventListener('abort', onSessionAbort)
+        if (!ignoreSessionAbort) {
+          sessionAbort.signal.removeEventListener('abort', onSessionAbort)
+        }
       },
     }
   }
@@ -1120,6 +1132,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     init: RequestInit,
     reqSignal: ManagedRequestSignal,
     state?: { dispatched: boolean },
+    ignoreSessionAbort = false,
   ): Promise<{ readonly response: Response; readonly usedAuth: PreparedHttpAuthorization }> {
     const url = path.startsWith('http://') || path.startsWith('https://')
       ? path
@@ -1132,7 +1145,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     }
     const method = (init.method ?? 'GET').toUpperCase()
     const checkRequest = () => {
-      if (closed || reqSignal.signal.aborted) throw reqSignal.abortError()
+      if ((!ignoreSessionAbort && closed) || reqSignal.signal.aborted) throw reqSignal.abortError()
     }
     checkRequest()
     let authorization = currentHttpAuth
@@ -1174,18 +1187,25 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     }
   }
 
-  async function fetchAuthorized(path: string, init: RequestInit = {}): Promise<Response> {
-    const reqSignal = createRequestSignal(init.signal ?? undefined)
+  async function fetchAuthorized(path: string, init: AuthorizedFetchInit = {}): Promise<Response> {
+    const { surviveSessionClose = false, ...fetchInit } = init
+    const reqSignal = createRequestSignal(fetchInit.signal ?? undefined, surviveSessionClose)
     try {
-      const { response: res, usedAuth } = await fetchAuthorizedInternal(path, init, reqSignal)
-      if (res.status === 401 && options.refreshHttpAuthorization) {
+      const { response: res, usedAuth } = await fetchAuthorizedInternal(
+        path,
+        fetchInit,
+        reqSignal,
+        undefined,
+        surviveSessionClose,
+      )
+      if (res.status === 401 && !surviveSessionClose && options.refreshHttpAuthorization) {
         const rejectedToken = usedAuth.kind === 'Dpop' ? usedAuth.accessToken : undefined
         const refreshed = await raceWithAbort(
           refreshCurrentHttpAuth(usedAuth, rejectedToken),
           reqSignal,
         ).catch(() => null)
         if (refreshed && refreshed !== usedAuth && !closed && !reqSignal.signal.aborted) {
-          return (await fetchAuthorizedInternal(path, init, reqSignal)).response
+          return (await fetchAuthorizedInternal(path, fetchInit, reqSignal)).response
         }
       }
       return res
