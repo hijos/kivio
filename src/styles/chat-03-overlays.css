@@ -186,6 +186,16 @@
 .chat-conversation-loading {
   background: var(--theme-surface);
 }
+.chat-conversation-loading__hint {
+  animation: chat-loading-hint-in var(--kv-dur-normal) var(--kv-ease-out) both;
+}
+@keyframes chat-loading-hint-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-conversation-loading__hint { animation: none; }
+}
 
 /* ===== 侧边栏旁路提问（单行极简标题栏 + 纯净对话画布 + 嵌入式悬浮输入卡） ===== */
 .kv-side-ask {

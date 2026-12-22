@@ -50,12 +50,16 @@ export const ConversationLoadingState = memo(function ConversationLoadingState({
           {retry}
         </div>
       ) : (
-        <>
+        <div className="relative flex items-center justify-center">
           <StreamDotLogo size={104} />
-          {slow
-            ? <span className="text-xs text-muted-foreground">{zh ? '正在等待设备响应…' : 'Waiting for the device…'}</span>
-            : <span className="sr-only">{loading}…</span>}
-        </>
+          {slow ? (
+            <span className="chat-conversation-loading__hint absolute left-1/2 top-full mt-2 -translate-x-1/2 whitespace-nowrap text-xs text-muted-foreground">
+              {zh ? '正在等待设备响应…' : 'Waiting for the device…'}
+            </span>
+          ) : (
+            <span className="sr-only">{loading}…</span>
+          )}
+        </div>
       )}
     </div>
   )
