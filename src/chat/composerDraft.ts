@@ -8,6 +8,7 @@ import {
   readClientCacheFallbackSync,
   writeClientCache,
 } from '../utils/clientCacheDb'
+import type { ChatQuote, ChatQuoteSource } from './chatQuote'
 import type { PendingAttachment } from './types'
 
 export type ComposerAttachment = PendingAttachment & { offset?: number }
@@ -21,7 +22,7 @@ export type BotDirectReplyQuote = { messageId: string; label: string }
  */
 export interface ComposerDraft {
   input: string
-  quotes: string[]
+  quotes: ChatQuote[]
   attachments: ComposerAttachment[]
   attachmentError?: string
   botDirectReply?: BotDirectReplyQuote
@@ -29,7 +30,7 @@ export interface ComposerDraft {
 
 interface PersistedComposerDraft {
   readonly input: string
-  readonly quotes: string[]
+  readonly quotes: ChatQuote[]
   readonly botDirectReply?: BotDirectReplyQuote
 }
 
@@ -59,10 +60,47 @@ function isValidBotDirectReplyQuote(value: unknown): value is BotDirectReplyQuot
   return isRecord(value) && typeof value.messageId === 'string' && typeof value.label === 'string'
 }
 
+function isValidChatQuoteSource(value: unknown): value is ChatQuoteSource {
+  return (
+    isRecord(value)
+    && typeof value.messageId === 'string'
+    && value.messageId.length > 0
+    && typeof value.scope === 'string'
+    && typeof value.start === 'number'
+    && Number.isSafeInteger(value.start)
+    && value.start >= 0
+    && typeof value.length === 'number'
+    && Number.isSafeInteger(value.length)
+    && value.length > 0
+    && typeof value.prefix === 'string'
+    && value.prefix.length > 0
+    && value.prefix.length <= value.length
+    && typeof value.suffix === 'string'
+    && value.suffix.length <= value.length
+  )
+}
+
+function isValidChatQuote(value: unknown): value is ChatQuote {
+  if (typeof value === 'string') return true
+  if (!isRecord(value) || typeof value.text !== 'string') return false
+  if (value.comment !== undefined && typeof value.comment !== 'string') return false
+  if (value.source !== undefined && !isValidChatQuoteSource(value.source)) return false
+  return true
+}
+
+function cloneChatQuote(quote: ChatQuote): ChatQuote {
+  if (typeof quote === 'string') return quote
+  return {
+    text: quote.text,
+    ...(quote.comment !== undefined ? { comment: quote.comment } : {}),
+    ...(quote.source ? { source: { ...quote.source } } : {}),
+  }
+}
+
 function isValidPersistedComposerDraft(payload: unknown): payload is PersistedComposerDraft {
   if (!isRecord(payload)) return false
   if (typeof payload.input !== 'string') return false
-  if (!Array.isArray(payload.quotes) || !payload.quotes.every((quote) => typeof quote === 'string')) {
+  if (!Array.isArray(payload.quotes) || !payload.quotes.every(isValidChatQuote)) {
     return false
   }
   if (payload.botDirectReply !== undefined && !isValidBotDirectReplyQuote(payload.botDirectReply)) {
@@ -87,7 +125,7 @@ function toPersistedDraft(draft: ComposerDraft): PersistedComposerDraft | null {
   if (!draft.input && draft.quotes.length === 0 && !draft.botDirectReply) return null
   return {
     input: draft.input,
-    quotes: [...draft.quotes],
+    quotes: draft.quotes.map(cloneChatQuote),
     ...(draft.botDirectReply ? { botDirectReply: { ...draft.botDirectReply } } : {}),
   }
 }
@@ -95,7 +133,7 @@ function toPersistedDraft(draft: ComposerDraft): PersistedComposerDraft | null {
 function fromPersistedDraft(persisted: PersistedComposerDraft): ComposerDraft {
   return {
     input: persisted.input,
-    quotes: [...persisted.quotes],
+    quotes: persisted.quotes.map(cloneChatQuote),
     attachments: [],
     ...(persisted.botDirectReply ? { botDirectReply: { ...persisted.botDirectReply } } : {}),
   }

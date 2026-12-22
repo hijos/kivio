@@ -1,24 +1,27 @@
 import { updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
 import { restoreImageReferences } from './attachmentPresentation'
 import type { PendingAttachment } from './types'
+import type { ChatQuoteSource } from './chatQuote'
 
 type Listener = (text: string) => void
+type QuoteListener = (text: string, source?: ChatQuoteSource) => void
 
 // Cached chat and center pages can coexist; the latest mounted composer owns insertion.
-const listeners: Listener[] = []
+const listeners: { listener: QuoteListener; conversationId?: string | null }[] = []
 
-export function onComposerInsert(cb: Listener): () => void {
-  listeners.push(cb)
+export function onComposerInsert(listener: QuoteListener, conversationId?: string | null): () => void {
+  const registration = { listener, conversationId }
+  listeners.push(registration)
   return () => {
-    const index = listeners.indexOf(cb)
+    const index = listeners.indexOf(registration)
     if (index >= 0) listeners.splice(index, 1)
   }
 }
 
-export function insertIntoComposer(text: string): boolean {
-  const target = listeners[listeners.length - 1]
+export function insertIntoComposer(text: string, source?: ChatQuoteSource, conversationId?: string | null): boolean {
+  const target = (conversationId ? listeners.filter(item => item.conversationId === conversationId) : listeners).at(-1)
   if (!target) return false
-  target(text)
+  target.listener(text, source)
   return true
 }
 

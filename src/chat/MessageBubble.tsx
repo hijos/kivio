@@ -28,6 +28,7 @@ import {
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
+import { parseChatQuoteSource, requestChatQuoteSource } from './chatQuote'
 import { api } from '../api/tauri'
 import {
   botDirectMessageRef,
@@ -2199,10 +2200,12 @@ const EMPTY_MENTION_CONVERSATIONS: readonly ComposerConversationItem[] = []
 function UserMessageTextBubble({
   displayText,
   visibleText,
+  conversationId,
   renderPart,
 }: {
   displayText: string
   visibleText: string
+  conversationId?: string | null
   renderPart: (part: string) => ReactNode
 }) {
   const t = useT()
@@ -2216,6 +2219,25 @@ function UserMessageTextBubble({
         {hasAnchorLinks
           ? displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
             const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
+            const source = link && parseChatQuoteSource(link[2])
+            if (link && source !== undefined) {
+              return (
+                <a
+                  key={index}
+                  href={link[2]}
+                  className="underline underline-offset-2"
+                  onFocus={() => setExpanded(true)}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    if (!source || !requestChatQuoteSource(conversationId, source)) {
+                      notifyError(t.chatQuoteSourceUnavailable)
+                    }
+                  }}
+                >
+                  {link[1]}
+                </a>
+              )
+            }
             return link
               ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
               : <Fragment key={index}>{renderPart(part)}</Fragment>
@@ -2224,7 +2246,7 @@ function UserMessageTextBubble({
       </div>
       {collapsible && (
         <div className="mt-1.5 flex justify-end">
-          <Button size="sm" variant="ghost" aria-expanded={expanded} aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
+          <Button size="sm" variant="ghost" data-chat-quote-expand aria-expanded={expanded} aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
             {expanded ? t.chatShowLess : t.chatMessageExpand}
           </Button>
         </div>
@@ -2260,6 +2282,7 @@ function UserMessageTextWithMentions({
     <UserMessageTextBubble
       displayText={displayText}
       visibleText={visibleText}
+      conversationId={conversationId}
       renderPart={(part) => renderUserTextEntities(
         part,
         bots,
@@ -2302,6 +2325,7 @@ function UserMessageText({
     <UserMessageTextBubble
       displayText={displayText}
       visibleText={visibleText}
+      conversationId={conversationId}
       renderPart={(part) => (hasInlineToken
         ? renderUserTextEntities(
           part,

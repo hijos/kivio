@@ -6,7 +6,7 @@ import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEf
 import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, Layers, MessageSquareText, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, MessageSquarePlus, MessageSquareText, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
 import { FileIcon } from '../components/FileIcon'
 import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
@@ -17,6 +17,7 @@ import { ComposerAddMenu } from './composer/ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './composer/useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
+import { chatQuoteSourceHref, formatChatQuote, requestChatQuoteSource, type ChatQuote, type ChatQuoteSource } from './chatQuote'
 import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, isEmptyDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './composer/ComposerEditor'
 import { canOptimizeComposerText } from './composer/promptOptimize'
@@ -24,6 +25,8 @@ import { AssistantPicker } from './centers/AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './subagents/AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
+import { TextArea } from '../settings/public/controls'
+import { notifyError } from '../components/appNoticeStore'
 import { useLang, useT } from '../components/i18n'
 import { api, type ChatToolDefinition, type ChatMcpServer, type RunningSubmitMode } from '../api/tauri'
 import { isMac } from './platform'
@@ -486,7 +489,8 @@ export const InputBar = memo(function InputBar({
     editorRef.current?.setSelectionRange(historyCaretRef.current, historyCaretRef.current)
     historyCaretRef.current = null
   }, [input])
-  const [quotes, setQuotes] = useState<string[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [quotes, setQuotes] = useState<ChatQuote[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [editingQuote, setEditingQuote] = useState<number | null>(null)
   const [botDirectReply, setBotDirectReply] = useState(() => getComposerDraft(draftKeyValue)?.botDirectReply)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
   const [imageThumbnails, setImageThumbnails] = useState<ReadonlyMap<string, string>>(() => new Map())
@@ -577,6 +581,7 @@ export const InputBar = memo(function InputBar({
     const d = getComposerDraft(draftKeyValue)
     setInput(d?.input ?? '')
     setQuotes(d?.quotes ?? [])
+    setEditingQuote(null)
     setBotDirectReply(d?.botDirectReply)
     setAttachments(d?.attachments ?? [])
     setAttachmentError(d?.attachmentError ?? '')
@@ -672,14 +677,14 @@ export const InputBar = memo(function InputBar({
   }, [attachmentsFromPaths, t])
 
   // 消息区「添加到聊天」：把选中文字作为引用卡片挂到输入框上方（发送时才拼进正文）。
-  const insertQuoteFromSelection = useCallback((text: string) => {
+  const insertQuoteFromSelection = useCallback((text: string, source?: ChatQuoteSource) => {
     const trimmed = text.trim()
     if (!trimmed) return
-    setQuotes((prev) => [...prev, trimmed])
+    setQuotes((prev) => [...prev, source ? { text: trimmed, source } : trimmed])
     requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
   }, [])
 
-  useEffect(() => onComposerInsert(insertQuoteFromSelection), [insertQuoteFromSelection])
+  useEffect(() => onComposerInsert(insertQuoteFromSelection, conversationId), [conversationId, insertQuoteFromSelection])
 
   // Right Dock「插入 @ 引用」等：文本直接追加到输入框正文（与引用卡片信道并列）。
   const insertTextAtEnd = useCallback((text: string) => {
@@ -1163,6 +1168,7 @@ export const InputBar = memo(function InputBar({
     historyReadRef.current = null
     setInput('')
     setQuotes([])
+    setEditingQuote(null)
     setBotDirectReply(undefined)
     setAttachments([])
     setAttachmentError('')
@@ -1264,7 +1270,7 @@ export const InputBar = memo(function InputBar({
     // 生成中通过同一个运行时发送入口提交补充消息。
     if (disabled && !onSendWhileRunning) return
     const quotedBlock = quotes
-      .map((q) => q.split('\n').map((line) => `> ${line}`).join('\n'))
+      .map(quote => formatChatQuote(quote, t.chatQuoteOpenSource, t.chatQuoteComment))
       .join('\n\n')
     // Keep native slash commands and their arguments verbatim.
     const body = !quotedBlock && trimmed.startsWith('/')
@@ -2223,21 +2229,54 @@ export const InputBar = memo(function InputBar({
                   <X size={13} aria-hidden="true" />
                 </IconButton>
               </div>}
-              {quotes.map((q, i) => (
-                <div key={i} className="kv-quote-chip">
-                  <TextQuote size={14} className="kv-quote-chip-icon" />
-                  <span className="kv-quote-chip-text">{q.replace(/\[([^\]]+)\]\((#[^)]+)\)/g, '$1')}</span>
-                  <button
-                    type="button"
-                    className="kv-quote-chip-remove"
-                    onClick={() => setQuotes((prev) => prev.filter((_, idx) => idx !== i))}
-                    aria-label={t.chatRemoveQuote}
-                    data-tauri-drag-region="false"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              ))}
+              {quotes.map((entry, index) => {
+                const quote = typeof entry === 'string' ? { text: entry } : entry
+                const { source } = quote
+                return (
+                  <div key={index} className="kv-quote-chip">
+                    <TextQuote size={14} className="kv-quote-chip-icon" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      {source ? (
+                        <a href={chatQuoteSourceHref(source)} className="kv-quote-chip-text kv-quote-chip-link" title={t.chatQuoteOpenSource} onClick={event => {
+                          event.preventDefault()
+                          if (!requestChatQuoteSource(conversationId, source)) notifyError(t.chatQuoteSourceUnavailable)
+                        }}>{quote.text}</a>
+                      ) : <span className="kv-quote-chip-text">{quote.text.replace(/\[([^\]]+)\]\((#[^)]+)\)/g, '$1')}</span>}
+                      {(editingQuote === index || quote.comment) && (
+                        <div className="mt-1.5">
+                          <TextArea
+                            variant="plain"
+                            rows={1}
+                            maxRows={4}
+                            aria-label={t.chatQuoteComment}
+                            placeholder={t.chatQuoteCommentPlaceholder}
+                            value={quote.comment ?? ''}
+                            autoFocus={editingQuote === index}
+                            onKeyDown={event => {
+                              if (event.key === 'Escape' && !quote.comment) {
+                                event.stopPropagation()
+                                setEditingQuote(null)
+                                editorRef.current?.focus({ preventScroll: true })
+                              }
+                            }}
+                            onChange={comment => setQuotes(current => current.map((item, at) => at === index
+                              ? { ...(typeof item === 'string' ? { text: item } : item), comment } : item))}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {editingQuote !== index && !quote.comment && (
+                      <IconButton size="xs" variant="ghost" label={t.chatQuoteAddComment} onClick={() => setEditingQuote(index)}>
+                        <MessageSquarePlus size={13} />
+                      </IconButton>
+                    )}
+                    <IconButton size="xs" variant="ghost" label={t.chatRemoveQuote} onClick={() => {
+                      setEditingQuote(null)
+                      setQuotes(current => current.filter((_, at) => at !== index))
+                    }}><X size={13} /></IconButton>
+                  </div>
+                )
+              })}
             </div>
           )}
           {(sendDisabledReason || toolStatusHint) && !attachmentError && (
