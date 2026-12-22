@@ -106,6 +106,79 @@ describe('InputBar 发送清草稿', () => {
     expect(onSend).not.toHaveBeenCalled()
   })
 
+  it('swaps Enter and Ctrl/Cmd+Enter between queue and steer and updates running hints', () => {
+    const onSendWhileRunning = vi.fn()
+    const { rerender } = render(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="queue"
+        canSteerWhileRunning
+      />,
+    )
+    const input = screen.getByRole('textbox')
+    expect(input.getAttribute('placeholder')).toContain('Enter 排队')
+    expect(input.getAttribute('placeholder')).toContain('引导当前运行')
+
+    fireEvent.change(input, { target: { value: '默认回车排队' } })
+    expect(screen.getByRole('button', { name: '发送' }).getAttribute('title')).toContain('加入队列（Enter）')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('默认回车排队', [], undefined, 'queue')
+
+    fireEvent.change(input, { target: { value: 'Ctrl回车引导' } })
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('Ctrl回车引导', [], undefined, 'steer')
+
+    fireEvent.change(input, { target: { value: 'Cmd回车引导' } })
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('Cmd回车引导', [], undefined, 'steer')
+
+    rerender(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="steer"
+        canSteerWhileRunning
+      />,
+    )
+    expect(input.getAttribute('placeholder')).toContain('Enter 引导当前运行')
+
+    fireEvent.change(input, { target: { value: '切换后回车引导' } })
+    expect(screen.getByRole('button', { name: '发送' }).getAttribute('title')).toContain('引导当前运行（Enter）')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后回车引导', [], undefined, 'steer')
+
+    fireEvent.change(input, { target: { value: '切换后Ctrl回车排队' } })
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后Ctrl回车排队', [], undefined, 'queue')
+
+    fireEvent.change(input, { target: { value: '切换后点按钮引导' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后点按钮引导', [], undefined, 'steer')
+
+    rerender(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="steer"
+        canSteerWhileRunning={false}
+      />,
+    )
+    expect(input.getAttribute('placeholder')).toBe(i18n.zh.chatRunningPlaceholderQueueOnly)
+  })
+
   it('appends an inserted reference exactly once without remounting', () => {
     render(<InputBar onSend={() => {}} conversationId="insert-once" />)
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'existing draft' } })

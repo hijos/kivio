@@ -8,7 +8,8 @@ import type { I18n, Lang } from '../../components/i18n'
 import { api } from '../../api/tauri'
 import { needsHomeScreen, pushPermissionChanged, supportsBrowserPush } from '../../api/browserPush'
 import { isRemoteWebSession } from '../../api/remoteBridge'
-import type { Settings as SettingsData, PermissionStatus, NetworkProxySettings } from '../../api/tauri'
+import type { Settings as SettingsData, PermissionStatus, NetworkProxySettings, RunningSubmitMode } from '../../api/tauri'
+import { getPlatform } from '../utils'
 
 /**
  * 可搜索字体选择器：聚焦展开、输入过滤，每项以自身字体预览。界面字体/代码字体共用。
@@ -160,15 +161,26 @@ export function BehaviorGroup({
   t,
   lang,
   onUpdateSettings,
+  onUpdateChat,
   hideStartupWindow = false,
 }: {
   settings: SettingsData
   t: I18n
   lang: Lang
   onUpdateSettings: (updates: Partial<SettingsData>) => void
+  onUpdateChat?: (updates: Partial<NonNullable<SettingsData['chat']>>) => void
   hideStartupWindow?: boolean
 }) {
   const zh = lang === 'zh'
+  const modKey = getPlatform() === 'macos' ? '⌘' : 'Ctrl'
+  const runningSubmitMode: RunningSubmitMode = settings.chat?.runningSubmitMode === 'steer' ? 'steer' : 'queue'
+  const updateRunningSubmitMode = (mode: RunningSubmitMode) => {
+    if (onUpdateChat) {
+      onUpdateChat({ runningSubmitMode: mode })
+      return
+    }
+    onUpdateSettings({ chat: { ...settings.chat, runningSubmitMode: mode } })
+  }
   const [permission, setPermission] = useState<ReturnType<typeof browserPermission> | 'failed'>(browserPermission)
   const [requesting, setRequesting] = useState(false)
   useEffect(() => {
@@ -237,6 +249,21 @@ export function BehaviorGroup({
     )}
 
     <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
+      <SettingRow
+        label={t.chatRunningSubmitMode}
+        description={t.chatRunningSubmitModeDesc.replaceAll('{mod}', modKey)}
+      >
+        <Select
+          className="kv-ctl"
+          menuMinWidth={240}
+          value={runningSubmitMode}
+          onChange={(v) => updateRunningSubmitMode(v === 'steer' ? 'steer' : 'queue')}
+          options={[
+            { value: 'queue', label: t.chatRunningSubmitModeQueue.replaceAll('{mod}', modKey) },
+            { value: 'steer', label: t.chatRunningSubmitModeSteer.replaceAll('{mod}', modKey) },
+          ]}
+        />
+      </SettingRow>
       <SettingRow label={t.chatCompletionNotifications} description={description}>
         {settings.chatCompletionNotifications && (permission === 'default' || permission === 'failed') &&
           <Button size="sm" variant="ghost" disabled={requesting} onClick={() => void allowBrowser()}>

@@ -1168,6 +1168,31 @@ pub struct ChatConfig {
     /// Kivio Chat 运行时专属设置（与 Kivio Agent 的工具/提示词分离）。
     #[serde(default)]
     pub chat_mode: ChatModeConfig,
+    /// 运行中按 Enter 与 Ctrl/Cmd+Enter 的引导/排队映射（默认 `queue`：Enter 排队、Ctrl/Cmd+Enter 引导）。
+    #[serde(default, deserialize_with = "deserialize_running_submit_mode")]
+    pub running_submit_mode: RunningSubmitMode,
+}
+
+/// 运行中输入栏 Enter 与 Ctrl/Cmd+Enter 对应的提交动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunningSubmitMode {
+    /// Enter 排队，Ctrl/Cmd+Enter 立刻引导当前运行（默认，保持既有习惯）。
+    #[default]
+    Queue,
+    /// Enter 立刻引导当前运行，Ctrl/Cmd+Enter 排队。
+    Steer,
+}
+
+fn deserialize_running_submit_mode<'de, D>(deserializer: D) -> Result<RunningSubmitMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref() {
+        Some("steer") => RunningSubmitMode::Steer,
+        _ => RunningSubmitMode::Queue,
+    })
 }
 
 /// Kivio Chat runtime settings — conversational tools + optional custom prompt.
@@ -1218,6 +1243,7 @@ impl Default for ChatConfig {
             external_cli_agents: std::collections::HashMap::new(),
             antigravity_quota_enabled: true,
             chat_mode: ChatModeConfig::default(),
+            running_submit_mode: RunningSubmitMode::default(),
         }
     }
 }
@@ -4398,6 +4424,33 @@ mod tests {
             assert_eq!(saved["antigravityQuotaEnabled"], enabled);
             let reloaded: ChatConfig = serde_json::from_value(saved).unwrap();
             assert_eq!(reloaded.antigravity_quota_enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn running_submit_mode_defaults_to_queue_and_roundtrips_saved_choice() {
+        assert_eq!(
+            Settings::default().chat.running_submit_mode,
+            RunningSubmitMode::Queue
+        );
+        let legacy: ChatConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.running_submit_mode, RunningSubmitMode::Queue);
+
+        let unknown: ChatConfig =
+            serde_json::from_value(serde_json::json!({"runningSubmitMode": "invalid"})).unwrap();
+        assert_eq!(unknown.running_submit_mode, RunningSubmitMode::Queue);
+
+        for (raw, expected) in [
+            ("queue", RunningSubmitMode::Queue),
+            ("steer", RunningSubmitMode::Steer),
+        ] {
+            let config: ChatConfig =
+                serde_json::from_value(serde_json::json!({"runningSubmitMode": raw})).unwrap();
+            assert_eq!(config.running_submit_mode, expected);
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved["runningSubmitMode"], raw);
+            let reloaded: ChatConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.running_submit_mode, expected);
         }
     }
 

@@ -1223,6 +1223,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   t={t}
                   lang={lang}
                   onUpdateSettings={updateSettings}
+                  onUpdateChat={updateChat}
                   hideStartupWindow={!hasHostPhysicalTools}
                 />
 

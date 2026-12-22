@@ -25,7 +25,8 @@ import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './subagents/AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT } from '../components/i18n'
-import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
+import { api, type ChatToolDefinition, type ChatMcpServer, type RunningSubmitMode } from '../api/tauri'
+import { isMac } from './platform'
 import { chatApi } from './api'
 import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
 import {
@@ -302,12 +303,21 @@ export interface InputBarProps {
   /** Keep local drafting available while the selected conversation catches up. */
   draftOnly?: boolean
   /**
-   * 生成中（`disabled`）时的发送入口。默认直接注入当前运行，
-   * 不支持注入时由发送负责人保留消息并说明回退行为。
+   * 生成中（`disabled`）时的发送入口。`mode` 由按键映射决定（默认 `queue`，可切换 `steer`），
+   * 不支持引导时由发送负责人平滑回退为排队。
    * 传了它还会放开附件相关的门（选择 / 粘贴 / 拖入）——那些是纯本地状态，运行中做没有风险；
    * 斜杠命令 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
    */
-  onSendWhileRunning?: (content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => void
+  onSendWhileRunning?: (
+    content: string,
+    attachments: PendingAttachment[],
+    botDirectReply?: BotDirectReplyQuote,
+    mode?: RunningSubmitMode,
+  ) => void
+  /** 运行中 Enter 触发的主动作（另一动作由 Ctrl/Cmd+Enter 触发）；默认 queue。 */
+  runningSubmitMode?: RunningSubmitMode
+  /** 当前对话的运行时是否支持运行中立刻引导（steer），用于动态展示按键提示。 */
+  canSteerWhileRunning?: boolean
   onCancel?: () => void
   onStopBackgroundWait?: () => void
   cancelVisible?: boolean
@@ -395,6 +405,8 @@ export const InputBar = memo(function InputBar({
   disabled,
   draftOnly = false,
   onSendWhileRunning,
+  runningSubmitMode = 'queue',
+  canSteerWhileRunning = false,
   onCancel,
   onStopBackgroundWait,
   cancelVisible,
@@ -1212,7 +1224,7 @@ export const InputBar = memo(function InputBar({
     }
   }
 
-  const handleSend = async () => {
+  const handleSend = async (runningAction: RunningSubmitMode = runningSubmitMode) => {
     if (draftView !== environmentView()) return
     const trimmed = input.trim()
     if (changingBranch || sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
@@ -1267,8 +1279,8 @@ export const InputBar = memo(function InputBar({
       return file
     })
     if (disabled && onSendWhileRunning) {
-      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply)
-      else onSendWhileRunning(content, files)
+      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply, runningAction)
+      else onSendWhileRunning(content, files, undefined, runningAction)
       clearSentDraft(draftScopeRef.current.key)
     } else {
       const sendingScope = beginComposerDraftOperation(draftScopeRef.current.key)
@@ -1457,7 +1469,11 @@ export const InputBar = memo(function InputBar({
 
     if (e.key !== 'Enter' || e.shiftKey) return
     e.preventDefault()
-    void handleSend()
+    const modifierEnter = e.ctrlKey || e.metaKey
+    const runningAction: RunningSubmitMode = modifierEnter
+      ? (runningSubmitMode === 'steer' ? 'queue' : 'steer')
+      : runningSubmitMode
+    void handleSend(runningAction)
   }
 
   const handleInput = (nextValue: string, cursor: number, nextAttachments: ComposerAttachment[]) => {
@@ -1874,6 +1890,30 @@ export const InputBar = memo(function InputBar({
   // 发送键 —— 就是原本那个键、原本的样子，按下去直接发送补充消息。这一刻停止走 Esc（见
   // handleKeyDown）或清空输入框让停止键回来；否则用户在生成中打完字会发现没有键可按。
   const stopOwnsSendSlot = Boolean(cancelVisible && onCancel) && !(runningInputMode && canSend)
+  const submitModifierLabel = isMac ? '⌘' : 'Ctrl'
+  const runningSteerHintAvailable = canSteerWhileRunning && !botDirectReply
+  const composerPlaceholder = runningInputMode
+    ? (
+      runningSteerHintAvailable
+        ? (runningSubmitMode === 'steer' ? t.chatRunningPlaceholderSteer : t.chatRunningPlaceholderQueue)
+          .replaceAll('{mod}', submitModifierLabel)
+        : t.chatRunningPlaceholderQueueOnly
+    )
+    : (usesChatRuntime ? t.chatComposerChatPlaceholder : t.chatComposerPlaceholder)
+  const sendButtonTitle = sendDisabledReason || (
+    canSend
+      ? (
+        runningInputMode
+          ? (
+            runningSteerHintAvailable
+              ? (runningSubmitMode === 'steer' ? t.chatSendRunningSteerHint : t.chatSendRunningQueueHint)
+                .replaceAll('{mod}', submitModifierLabel)
+              : t.chatSendRunningQueueOnlyHint
+          )
+          : t.chatSend
+      )
+      : t.chatSendHintEmpty
+  )
 
   const wrapperClass =
     layout === 'inline'
@@ -2226,7 +2266,7 @@ export const InputBar = memo(function InputBar({
                 onAnimationEnd={(event) => {
                   if (event.animationName === 'chat-composer-optimize-in') setOptimizeMotion('idle')
                 }}
-                placeholder={usesChatRuntime ? t.chatComposerChatPlaceholder : t.chatComposerPlaceholder}
+                placeholder={composerPlaceholder}
                 className={`${optimizing ? 'is-optimizing' : ''} ${optimizeMotion === 'out' ? 'is-optimize-out' : ''} ${optimizeMotion === 'in' ? 'is-optimize-reveal' : ''}`}
               />
               {composerContextMenu.menu}
@@ -2403,7 +2443,7 @@ export const InputBar = memo(function InputBar({
                 onClick={() => void handleSend()}
                 disabled={!canSend}
                 tabIndex={stopOwnsSendSlot ? -1 : undefined}
-                title={sendDisabledReason || (canSend ? t.chatSend : t.chatSendHintEmpty)}
+                title={sendButtonTitle}
                 aria-label={sendDisabledReason || t.chatSend}
                 aria-hidden={stopOwnsSendSlot}
                 className={`chat-composer-send absolute inset-0 flex items-center justify-center rounded-full transition-[opacity,transform,background-color,color] ease-kv-standard ${

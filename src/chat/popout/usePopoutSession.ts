@@ -18,7 +18,7 @@ import {
 } from '../api'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { useMessageActions } from '../hooks/useMessageActions'
-import { useMessageQueue, type QueuedMessage } from '../hooks/useMessageQueue'
+import { useMessageQueue, useRunningSubmitMode, type QueuedMessage } from '../hooks/useMessageQueue'
 import { keepNewerTodoState, patchTodoState } from '../subagents/agentTodoState'
 import { keepNewerContextMeasurement } from '../contextPanel'
 import { findSubagentToolIndex, mergeSubagentProgress, messageToolCalls, userPromptEventToRecord, isStreamTerminal } from '../streamApply'
@@ -686,6 +686,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   )
 
   const currentQueuedMessages = messageQueue.queued[conversationId] ?? NO_QUEUED_MESSAGES
+  const runningSubmitMode = useRunningSubmitMode()
   const activeReplyModels = conversation?.reply_models ?? conversation?.replyModels ?? []
   const canSteerCurrentConversation =
     (!usesExternalRuntime || externalAgent?.capabilities.steering === 'native')
@@ -696,10 +697,16 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     content: string,
     attachments: PendingAttachment[],
     botDirectReply?: BotDirectReplyQuote,
+    mode?: 'queue' | 'steer',
   ) => {
     const conv = committedConversationRef.current
-    if (conv) queueCommands.sendWhileRunning(conv, content, attachments, botDirectReply)
-  }, [queueCommands])
+    if (conv) {
+      queueCommands.sendWhileRunning(conv, content, attachments, botDirectReply, {
+        mode: mode ?? 'queue',
+        canSteer: canSteerCurrentConversation,
+      })
+    }
+  }, [canSteerCurrentConversation, queueCommands])
 
   const handleInsertQueuedMessage = useCallback(async (messageId: string) => {
     const conv = committedConversationRef.current
@@ -763,6 +770,8 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     detectedExternalAgents,
     onSend: handleSend,
     onSendWhileRunning: handleSendWhileRunning,
+    runningSubmitMode,
+    canSteerWhileRunning: canSteerCurrentConversation,
     onCancel: handleCancel,
     cancelVisible: streamCoarse.streaming || (currentInFlight && !cancellingInteractions),
     cancelling: streamCoarse.cancelling,

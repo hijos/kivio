@@ -632,6 +632,8 @@ export type SkillFileEntry = {
 import type { AgentRuntimeConfig } from './externalCliSettings'
 export type { AgentRuntimeConfig } from './externalCliSettings'
 
+export type RunningSubmitMode = 'queue' | 'steer'
+
 export type ChatModeConfig = {
   systemPrompt?: string
   webSearch?: boolean
@@ -669,6 +671,8 @@ export type ChatConfig = {
   antigravityQuotaEnabled?: boolean
   /** Kivio Chat 运行时专属设置（与 Agent 分离）。 */
   chatMode?: ChatModeConfig
+  /** 运行中按 Enter 与 Ctrl/Cmd+Enter 的引导/排队映射（默认 queue）。 */
+  runningSubmitMode?: RunningSubmitMode
 }
 
 export type ExternalCliAgentConfig = {

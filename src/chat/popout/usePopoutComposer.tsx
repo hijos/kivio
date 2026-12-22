@@ -81,6 +81,8 @@ type UsePopoutComposerArgs = {
     options?: Parameters<InputBarProps['onSend']>[2] & { attachmentSkillId?: string | null },
   ) => ReturnType<InputBarProps['onSend']>
   onSendWhileRunning?: InputBarProps['onSendWhileRunning']
+  runningSubmitMode?: InputBarProps['runningSubmitMode']
+  canSteerWhileRunning?: InputBarProps['canSteerWhileRunning']
   onCancel: () => void
   cancelVisible: boolean
   cancelling: boolean
@@ -121,6 +123,8 @@ export function usePopoutComposer({
   detectedExternalAgents,
   onSend,
   onSendWhileRunning,
+  runningSubmitMode,
+  canSteerWhileRunning,
   onCancel,
   cancelVisible,
   cancelling,
@@ -497,6 +501,8 @@ export function usePopoutComposer({
     compressConversation,
     onSend: send,
     onSendWhileRunning: savingSelection ? undefined : onSendWhileRunning,
+    runningSubmitMode,
+    canSteerWhileRunning,
     disabled: disabled || savingSelection || contextCompressing,
     onCancel,
     cancelVisible,

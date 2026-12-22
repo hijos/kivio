@@ -54,6 +54,7 @@ vi.mock('../../api/chatProtocol', () => ({
 }))
 vi.mock('../../api/settingsCache', () => ({
   getSettingsCached: vi.fn().mockResolvedValue({}),
+  subscribeSettings: vi.fn(() => () => {}),
   updateSettingsCached: vi.fn(),
 }))
 vi.mock('../api', () => ({

@@ -137,6 +137,38 @@ describe('useMessageQueue', () => {
     expect(result.current.queued['conv-1']).toBeUndefined()
   })
 
+  it('sendWhileRunning respects mode=steer when steering is available and falls back to queue otherwise', async () => {
+    const { result } = setup()
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '立刻改方向', [], undefined, {
+        mode: 'steer',
+        canSteer: true,
+      })
+    })
+    expect(mockSteer).toHaveBeenCalledTimes(1)
+    expect(mockSteer).toHaveBeenCalledWith('conv-1', result.current.queued['conv-1'][0].id, '立刻改方向', [])
+    expect(result.current.queued['conv-1'][0].steering).toBe(true)
+
+    mockSteer.mockClear()
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '不支持引导时排队', [], undefined, {
+        mode: 'steer',
+        canSteer: false,
+      })
+    })
+    expect(mockSteer).not.toHaveBeenCalled()
+    expect(result.current.queued['conv-1'][1]).toMatchObject({ content: '不支持引导时排队', steering: false })
+
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '明确排队', [], undefined, {
+        mode: 'queue',
+        canSteer: true,
+      })
+    })
+    expect(mockSteer).not.toHaveBeenCalled()
+    expect(result.current.queued['conv-1'][2]).toMatchObject({ content: '明确排队', steering: false })
+  })
+
   it.each(['steer', 'followUp'] as const)('deferred skill %s preserves the original task and attachments for normal sending', async (kind) => {
     mockSteer.mockResolvedValue(false)
     mockFollowUp.mockResolvedValue(false)

@@ -37,7 +37,7 @@ import { BotDirectHistoryProvider, BotDirectHistoryTitlebar } from './bots/BotDi
 import { createChatRunCommands, type RunCommandPresentationEvent } from './chatRunCommands'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import { useExternalSendQueue } from './hooks/useExternalSendQueue'
-import { useMessageQueue } from './hooks/useMessageQueue'
+import { useMessageQueue, useRunningSubmitMode } from './hooks/useMessageQueue'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { useComposerDraft } from './hooks/useComposerDraft'
 import { useProjectDevelopment, withHostProjectModel, type ProjectModels } from './projectDevelopment'
@@ -2446,13 +2446,24 @@ const ChatEditor = memo(function ChatEditor({
   const currentQueuedMessages = currentConversation
     ? messageQueue.queued[currentConversation.id] ?? NO_QUEUED_MESSAGES
     : NO_QUEUED_MESSAGES
+  const runningSubmitMode = useRunningSubmitMode()
   const canSteerCurrentConversation =
     (!usesExternalRuntime || activeExternalAgent?.capabilities.steering === 'native')
     && activeReplyModels.length < 2
-  const handleSendWhileRunning = useCallback((content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => {
+  const handleSendWhileRunning = useCallback((
+    content: string,
+    attachments: PendingAttachment[],
+    botDirectReply?: BotDirectReplyQuote,
+    mode?: 'queue' | 'steer',
+  ) => {
     const conversation = currentConversationRef.current
-    if (conversation) queueCommands.sendWhileRunning(conversation, content, attachments, botDirectReply)
-  }, [queueCommands])
+    if (conversation) {
+      queueCommands.sendWhileRunning(conversation, content, attachments, botDirectReply, {
+        mode: mode ?? 'queue',
+        canSteer: canSteerCurrentConversation,
+      })
+    }
+  }, [canSteerCurrentConversation, queueCommands])
 
   const handleInsertQueuedMessage = useCallback(async (messageId: string) => {
     const conversation = currentConversationRef.current
@@ -3343,6 +3354,8 @@ const ChatEditor = memo(function ChatEditor({
   } : ({
     onSend: handleSendMessage,
     onSendWhileRunning: savingSelection ? undefined : handleSendWhileRunning,
+    runningSubmitMode,
+    canSteerWhileRunning: canSteerCurrentConversation,
     disabled: savingSelection || currentConversationBusy,
     onCancel: handleCancelStream,
     cancelVisible: streamCoarse.streaming || (currentConversationInFlight && !currentConversationCancellationRequested),
@@ -3445,6 +3458,8 @@ const ChatEditor = memo(function ChatEditor({
     handleExternalPresetChange,
     handleOpenChatSettings,
     handleSendWhileRunning,
+    runningSubmitMode,
+    canSteerCurrentConversation,
     handleSelectAssistant,
     handleSendMessage,
     handleSetWebSearchMode,
