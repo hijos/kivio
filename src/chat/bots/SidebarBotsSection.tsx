@@ -820,6 +820,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   ? topics.some((c) => c.id === currentConversationId)
                   : row.environmentId === hostId && linkedTopics.some((t) => t.id === currentConversationId)
                 const isBotGenerating = isRunning(row)
+                const showNeedsYou = !bot.paused && bot.needsYouCount > 0
                 const homeWait =
                   (homeId ? waitingConversations?.get(homeId) : undefined)
                   ?? (!expandedTopics
@@ -928,52 +929,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             <span className="min-w-0 flex-1 truncate">{bot.name}</span>
                           </button>
 
-                          {topicCount > 0 && (
-                            <button
-                              type="button"
-                              data-no-drag
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setExpandedBotIds((prev) => {
-                                  const next = new Set(prev)
-                                  if (next.has(id)) next.delete(id)
-                                  else next.add(id)
-                                  return next
-                                })
-                              }}
-                              aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
-                              aria-expanded={expandedTopics}
-                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
-                            >
-                              <ChevronRight
-                                size={12}
-                                strokeWidth={2}
-                                className={`transition-transform duration-[var(--kv-dur-fast)] ${expandedTopics ? 'rotate-90' : ''}`}
-                              />
-                            </button>
-                          )}
-
                           <div className="kv-bot-row-trailing">
                             <span className="kv-bot-row-meta pointer-events-none">
                               {bot.paused ? (
                                 <span className="kv-bot-count-pill">
                                   {zh ? '暂停' : 'Paused'}
                                 </span>
-                              ) : bot.needsYouCount > 0 ? (
-                                <button
-                                  type="button"
-                                  data-no-drag
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void openRow(row, 'bot_items')
-                                  }}
-                                  disabled={!row.ready}
-                                  title={zh ? '有事项等待你拍板' : 'Items need your input'}
-                                  className="kv-bot-pop pointer-events-auto inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-500/16 px-[5.5px] text-[10.5px] font-semibold leading-none tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
-                                >
-                                  {bot.needsYouCount}
-                                </button>
-                              ) : bot.workingCount > 0 ? (
+                              ) : showNeedsYou ? null : bot.workingCount > 0 ? (
                                 <span
                                   title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
                                   className="kv-bot-pop kv-bot-count-pill"
@@ -1030,6 +992,46 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               </IconButton>
                             </div>}
                           </div>
+                          {/* 待拍板和展开按钮都可点击，保留在可变宽操作区右侧。 */}
+                          {showNeedsYou && (
+                            <button
+                              type="button"
+                              data-no-drag
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void openRow(row, 'bot_items')
+                              }}
+                              disabled={!row.ready}
+                              title={zh ? '有事项等待你拍板' : 'Items need your input'}
+                              className="kv-bot-pop mr-1 inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-500/16 px-[5.5px] text-[10.5px] font-semibold leading-none tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                            >
+                              {bot.needsYouCount}
+                            </button>
+                          )}
+                          {topicCount > 0 && (
+                            <button
+                              type="button"
+                              data-no-drag
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setExpandedBotIds((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(id)) next.delete(id)
+                                  else next.add(id)
+                                  return next
+                                })
+                              }}
+                              aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
+                              aria-expanded={expandedTopics}
+                              className="mr-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
+                            >
+                              <ChevronRight
+                                size={12}
+                                strokeWidth={2}
+                                className={`transition-transform duration-[var(--kv-dur-fast)] ${expandedTopics ? 'rotate-90' : ''}`}
+                              />
+                            </button>
+                          )}
                         </>
                       )}
                     </div>

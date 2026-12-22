@@ -556,33 +556,7 @@ const ConversationRow = memo(function ConversationRow({
           </span>
         )}
       </button>
-      {!nested && forkCount > 0 && (
-        <button
-          type="button"
-          data-no-drag
-          onClick={(e) => {
-            e.stopPropagation()
-            onToggleForkExpanded(conv.id)
-          }}
-          aria-label={forksExpanded ? t.chatCollapseBranches : t.chatExpandBranches}
-          aria-expanded={forksExpanded}
-          title={t.chatBranchCount.replace('{count}', String(forkCount))}
-          className={`mr-0.5 flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] font-medium tabular-nums text-neutral-400 transition-colors hover:bg-neutral-900/[0.06] hover:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-200 ${
-            rowCardLayout ? 'mt-2 self-start' : ''
-          }`}
-        >
-          {!forksExpanded && <span>{forkCount}</span>}
-          <ChevronRight
-            size={12}
-            strokeWidth={2}
-            className={`transition-transform duration-[var(--kv-dur-fast)] ${
-              forksExpanded ? 'rotate-90' : ''
-            }`}
-          />
-        </button>
-      )}
-      {/* 行尾状态（优化版 2 + 细节 B）：[临时等待微标][worktree 分支标][钉][triage][溢出时钟][本地 CLI 图标]。
-          悬停或键盘焦点时整体换成置顶 + 归档（槽宽由 CSS 撑开）。 */}
+      {/* 操作区在展开按钮左侧伸缩，避免悬停或键盘聚焦时挤走点击目标。 */}
       <div
         className={`kv-conv-trailing ${rowCardLayout ? activeDevice ? 'absolute right-8 bottom-[7px]' : 'absolute right-1 bottom-[7px]' : 'relative mr-1'} flex h-[22px] shrink-0 items-center justify-end`}
         data-pinned={conv.pinned ? '' : undefined}
@@ -640,6 +614,31 @@ const ConversationRow = memo(function ConversationRow({
           </button>
         </div>
       </div>
+      {!nested && forkCount > 0 && (
+        <button
+          type="button"
+          data-no-drag
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleForkExpanded(conv.id)
+          }}
+          aria-label={forksExpanded ? t.chatCollapseBranches : t.chatExpandBranches}
+          aria-expanded={forksExpanded}
+          title={t.chatBranchCount.replace('{count}', String(forkCount))}
+          className={`mr-0.5 flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] font-medium tabular-nums text-neutral-400 transition-colors hover:bg-neutral-900/[0.06] hover:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-200 ${
+            rowCardLayout ? 'mt-2 self-start' : ''
+          }`}
+        >
+          {!forksExpanded && <span>{forkCount}</span>}
+          <ChevronRight
+            size={12}
+            strokeWidth={2}
+            className={`transition-transform duration-[var(--kv-dur-fast)] ${
+              forksExpanded ? 'rotate-90' : ''
+            }`}
+          />
+        </button>
+      )}
       {/* Keep the device outside the hover actions so it never gives up its column. */}
       {rowCardLayout && activeDevice && <SidebarDeviceGlyph host={activeDevice} className="mr-2 mt-2 self-start" />}
       </div>

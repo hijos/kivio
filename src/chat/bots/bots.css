@@ -395,14 +395,13 @@
 .kv-bot-row-trailing {
   position: relative;
   display: flex;
-  min-width: 28px;
   height: 24px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
 }
 
-.kv-bot-row-meta {
+.kv-bot-row-meta:not(:empty) {
   display: inline-flex;
   min-width: 28px;
   height: 24px;
