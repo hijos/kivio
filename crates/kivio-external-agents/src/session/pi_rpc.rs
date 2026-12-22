@@ -57,6 +57,146 @@ fn pi_model_reasoning(model: &Value) -> Vec<RuntimeModelOption> {
     options
 }
 
+const PI_ANTHROPIC_FAST_MODE_MODELS: &[&str] = &[
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+];
+
+fn pi_model_service_tiers(model: &Value) -> Vec<crate::types::ModelServiceTier> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert("default".to_string());
+    if let Some(tiers) = model.get("serviceTiers").and_then(Value::as_array) {
+        for tier in tiers {
+            let Some(id) = tier
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let label = tier
+                .get("name")
+                .or_else(|| tier.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let description = tier
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(crate::types::ModelServiceTier {
+                id: id.to_string(),
+                label,
+                description,
+            });
+        }
+    } else if model.get("api").and_then(Value::as_str) == Some("anthropic-messages")
+        && model
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| PI_ANTHROPIC_FAST_MODE_MODELS.contains(&id))
+    {
+        out.push(crate::types::ModelServiceTier {
+            id: "fast".to_string(),
+            label: "Fast".to_string(),
+            description: None,
+        });
+    }
+    out
+}
+
+fn pi_model_capabilities(model: &Value) -> crate::types::ModelCapabilities {
+    let service_tiers = pi_model_service_tiers(model);
+    let default_service_tier = (!service_tiers.is_empty()).then(|| "default".to_string());
+    crate::types::ModelCapabilities {
+        input_modalities: model.get("input").and_then(Value::as_array).map(|types| {
+            types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        }),
+        service_tiers,
+        default_service_tier,
+    }
+}
+
+/// Pi 1.11+ allows declaring non-chat models (`"type": "classifier"` / `"image"`) in `models.json`.
+/// Exclude those from the conversation model picker while keeping ordinary chat models.
+fn is_pi_chat_model(model: &Value) -> bool {
+    match model.get("type").and_then(Value::as_str).map(str::trim) {
+        None | Some("") => true,
+        Some(kind) => !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "classifier" | "image" | "embedding" | "audio" | "video" | "rerank"
+        ),
+    }
+}
+
+fn build_pi_models_probe(models: &[Value], state: Option<&Value>) -> Option<PiModelsProbe> {
+    let mut out = PiModelsProbe {
+        models: vec![default_model_option()],
+        reasoning_by_model: HashMap::new(),
+        current_model: None,
+        current_reasoning: None,
+    };
+    for model in models {
+        if !is_pi_chat_model(model) {
+            continue;
+        }
+        let Some(provider) = model.get("provider").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(id) = model.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let full_id = format!("{provider}/{id}");
+        out.reasoning_by_model
+            .insert(full_id.clone(), pi_model_reasoning(model));
+        out.models.push(RuntimeModelOption {
+            capabilities: Some(pi_model_capabilities(model)),
+            id: full_id,
+            label: format!("{id} · {provider}"),
+            context_window_tokens: model
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .and_then(|tokens| u32::try_from(tokens).ok()),
+        });
+    }
+    if let Some(state) = state {
+        if let Some(model) = state.get("model").filter(|model| model.is_object()) {
+            out.reasoning_by_model
+                .insert("default".to_string(), pi_model_reasoning(model));
+            out.models[0].context_window_tokens = model
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .and_then(|tokens| u32::try_from(tokens).ok());
+            out.models[0].capabilities = Some(pi_model_capabilities(model));
+            out.current_model = model
+                .get("provider")
+                .and_then(Value::as_str)
+                .zip(model.get("id").and_then(Value::as_str))
+                .map(|(provider, id)| format!("{provider}/{id}"));
+        }
+        out.current_reasoning = state
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    (out.models.len() > 1).then_some(out)
+}
+
 /// Read-only RPC discovery. No set_model (which persists settings), no prompt or session file.
 pub async fn detect_pi_models(bin: &Path, cwd: &Path, timeout_secs: u64) -> Option<PiModelsProbe> {
     let def = &crate::providers::pi::PI_AGENT_DEF;
@@ -91,42 +231,7 @@ pub async fn detect_pi_models(bin: &Path, cwd: &Path, timeout_secs: u64) -> Opti
             }
             if models.is_some() && state.is_some() { break; }
         }
-        let mut out = PiModelsProbe {
-            models: vec![default_model_option()], reasoning_by_model: HashMap::new(),
-            current_model: None, current_reasoning: None,
-        };
-        for model in models? {
-            let provider = model.get("provider")?.as_str()?;
-            let id = model.get("id")?.as_str()?;
-            let full_id = format!("{provider}/{id}");
-            out.reasoning_by_model.insert(full_id.clone(), pi_model_reasoning(&model));
-            out.models.push(RuntimeModelOption {
-                capabilities: Some(crate::types::ModelCapabilities {
-                    input_modalities: model.get("input").and_then(Value::as_array)
-                        .map(|types| types.iter().filter_map(Value::as_str).map(str::to_string).collect()),
-                    ..Default::default()
-                }),
-id: full_id, label: format!("{id} · {provider}"),
-                context_window_tokens: model.get("contextWindow").and_then(Value::as_u64)
-                    .and_then(|tokens| u32::try_from(tokens).ok()),
-            });
-        }
-        if let Some(state) = state {
-            if let Some(model) = state.get("model").filter(|model| model.is_object()) {
-                out.reasoning_by_model.insert("default".to_string(), pi_model_reasoning(model));
-                out.models[0].context_window_tokens = model.get("contextWindow").and_then(Value::as_u64)
-                    .and_then(|tokens| u32::try_from(tokens).ok());
-                out.models[0].capabilities = Some(crate::types::ModelCapabilities {
-                    input_modalities: model.get("input").and_then(Value::as_array)
-                        .map(|types| types.iter().filter_map(Value::as_str).map(str::to_string).collect()),
-                    ..Default::default()
-                });
-                out.current_model = model.get("provider").and_then(Value::as_str).zip(model.get("id").and_then(Value::as_str))
-                    .map(|(provider, id)| format!("{provider}/{id}"));
-            }
-            out.current_reasoning = state.get("thinkingLevel").and_then(Value::as_str).map(str::to_string);
-        }
-        (out.models.len() > 1).then_some(out)
+        build_pi_models_probe(models.as_deref()?, state.as_ref())
     }).await.ok().flatten();
     let _ = child.start_kill();
     let _ = child.wait().await;
@@ -344,15 +449,19 @@ pub async fn detect_pi_commands(
                     continue;
                 };
                 if seen.insert(name.to_string()) {
+                    let description = raw
+                        .get("description")
+                        .or_else(|| raw.pointer("/sourceInfo/shortDescription"))
+                        .or_else(|| raw.pointer("/interface/shortDescription"))
+                        .or_else(|| raw.get("shortDescription"))
+                        .and_then(|v| v.as_str())
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty());
                     out.push(ExternalCliSlashCommand {
                         is_skill: raw.get("source").and_then(Value::as_str) == Some("skill"),
                         slash: format!("/{name}"),
                         name: name.to_string(),
-                        description: raw
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(|d| d.trim().to_string())
-                            .filter(|d| !d.is_empty()),
+                        description,
                         argument_hint: None,
                     });
                 }
@@ -1168,13 +1277,31 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                         if !is_error && pi_subagent_details_failed(details) {
                             is_error = true;
                         }
-                        if content.trim().is_empty() {
-                            let (_, details_preview) = pi_subagent_steps_and_preview(details);
-                            if !details_preview.is_empty() {
-                                content = details_preview;
-                            }
+                        let (steps, details_preview) = pi_subagent_steps_and_preview(details);
+                        if content.trim().is_empty() && !details_preview.is_empty() {
+                            content = details_preview.clone();
+                        }
+                        if is_error {
+                            let preview = if !content.trim().is_empty() {
+                                content.clone()
+                            } else {
+                                details_preview
+                            };
+                            sink(UnifiedAgentEvent::SubagentProgress {
+                                task_id: tool_use_id.clone(),
+                                status: "failed".to_string(),
+                                preview,
+                                steps,
+                            });
                         }
                     }
+                } else if is_error {
+                    sink(UnifiedAgentEvent::SubagentProgress {
+                        task_id: tool_use_id.clone(),
+                        status: "failed".to_string(),
+                        preview: content.clone(),
+                        steps: Vec::new(),
+                    });
                 }
             }
             if matches!(tool_name, "bash" | "powershell") {
@@ -1931,10 +2058,25 @@ where
 }
 
 #[derive(Default)]
+struct PiTextBlock {
+    id: String,
+    deferred: String,
+    emitted: bool,
+}
+
+#[derive(Default)]
+struct PiStreamedToolBlock {
+    id: String,
+    last_args_json: Option<String>,
+}
+
+#[derive(Default)]
 struct PiMessageBlocks {
     thinking: std::collections::BTreeMap<u64, String>,
     // The item ID survives duplicate starts so Kivio can replace the preview in place.
-    text: std::collections::BTreeMap<u64, (String, String)>,
+    text: std::collections::BTreeMap<u64, PiTextBlock>,
+    tool_calls: std::collections::BTreeMap<u64, PiStreamedToolBlock>,
+    streamed_tool_ids: std::collections::HashSet<String>,
     next_text_id: u64,
 }
 
@@ -1962,49 +2104,166 @@ impl PiMessageBlocks {
                     );
                 }
                 if self.thinking.is_empty() {
-                    for (id, deferred) in self.text.values_mut() {
-                        Self::emit_text(id, std::mem::take(deferred), sink);
+                    for block in self.text.values_mut() {
+                        Self::flush_text_block(block, sink);
                     }
                 }
             }
             Some("text_start") => {
-                if let Some((id, deferred)) = self.text.get_mut(&index) {
-                    deferred.clear();
-                    sink(UnifiedAgentEvent::TextItemCompleted {
-                        id: id.clone(),
-                        text: String::new(),
-                        phase: None,
-                    });
+                if let Some(block) = self.text.get_mut(&index) {
+                    block.deferred.clear();
+                    if block.emitted {
+                        sink(UnifiedAgentEvent::TextItemCompleted {
+                            id: block.id.clone(),
+                            text: String::new(),
+                            phase: None,
+                        });
+                    }
                 } else {
                     self.next_text_id += 1;
                     self.text.insert(
                         index,
-                        (format!("pi-text-{}", self.next_text_id), String::new()),
+                        PiTextBlock {
+                            id: format!("pi-text-{}", self.next_text_id),
+                            deferred: String::new(),
+                            emitted: false,
+                        },
                     );
                 }
             }
             Some("text_delta") => {
-                let Some((id, deferred)) = self.text.get_mut(&index) else {
+                let Some(block) = self.text.get_mut(&index) else {
                     return false;
                 };
                 let delta = event["delta"].as_str().unwrap_or_default();
+                block.deferred.push_str(delta);
                 if self.thinking.is_empty() {
-                    Self::emit_text(id, delta.to_owned(), sink);
-                } else {
-                    deferred.push_str(delta);
+                    Self::flush_text_block(block, sink);
                 }
             }
             Some("text_end") => {
-                if let Some((id, deferred)) = self.text.remove(&index) {
+                if let Some(mut block) = self.text.remove(&index) {
                     if let Some(text) = event["content"].as_str() {
+                        // Gemini and DeepSeek emit empty or whitespace-only text blocks before tool
+                        // calls. Suppress them unless visible text was already emitted for this block.
+                        if !block.emitted && text.trim().is_empty() {
+                            return true;
+                        }
                         self.flush_thinking(sink);
                         sink(UnifiedAgentEvent::TextItemCompleted {
-                            id,
+                            id: block.id,
                             text: text.to_owned(),
                             phase: None,
                         });
                     } else {
-                        Self::emit_text(&id, deferred, sink);
+                        Self::flush_text_block(&mut block, sink);
+                    }
+                }
+            }
+            Some("toolcall_start") => {
+                let Some(part) = event
+                    .pointer(&format!("/partial/content/{index}"))
+                    .filter(|part| part.is_object())
+                else {
+                    return false;
+                };
+                let id = part
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let name = part
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if id.is_empty() || name.is_empty() {
+                    return false;
+                }
+                self.flush_thinking(sink);
+                let input = part
+                    .get("arguments")
+                    .filter(|args| !args.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let last_args_json = Some(input.to_string());
+                self.streamed_tool_ids.insert(id.to_string());
+                self.tool_calls.insert(
+                    index,
+                    PiStreamedToolBlock {
+                        id: id.to_string(),
+                        last_args_json,
+                    },
+                );
+                sink(UnifiedAgentEvent::ToolUse {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                });
+            }
+            Some("toolcall_delta" | "toolcall_end") => {
+                let is_end = event["type"].as_str() == Some("toolcall_end");
+                let part = event
+                    .get("toolCall")
+                    .or_else(|| event.pointer(&format!("/partial/content/{index}")));
+                let args = part
+                    .and_then(|part| part.get("arguments"))
+                    .filter(|args| args.is_object());
+                let entry = if is_end {
+                    self.tool_calls.remove(&index)
+                } else {
+                    self.tool_calls.get(&index).map(|b| PiStreamedToolBlock {
+                        id: b.id.clone(),
+                        last_args_json: b.last_args_json.clone(),
+                    })
+                };
+                if let (Some(mut block), Some(args)) = (entry, args) {
+                    let serialized = args.to_string();
+                    if block.last_args_json.as_deref() != Some(serialized.as_str()) {
+                        block.last_args_json = Some(serialized);
+                        sink(UnifiedAgentEvent::ToolInputUpdated {
+                            tool_use_id: block.id.clone(),
+                            input: args.clone(),
+                        });
+                        if !is_end {
+                            if let Some(stored) = self.tool_calls.get_mut(&index) {
+                                stored.last_args_json = block.last_args_json;
+                            }
+                        }
+                    }
+                } else if !is_end {
+                    // Tool call block wasn't opened on toolcall_start; try opening once id/name appear.
+                    if let Some(part) = part.filter(|p| p.is_object()) {
+                        let id = part
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        let name = part
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        if !id.is_empty()
+                            && !name.is_empty()
+                            && !self.streamed_tool_ids.contains(id)
+                        {
+                            self.flush_thinking(sink);
+                            let input = args.cloned().unwrap_or_else(|| json!({}));
+                            self.streamed_tool_ids.insert(id.to_string());
+                            self.tool_calls.insert(
+                                index,
+                                PiStreamedToolBlock {
+                                    id: id.to_string(),
+                                    last_args_json: Some(input.to_string()),
+                                },
+                            );
+                            sink(UnifiedAgentEvent::ToolUse {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                input,
+                            });
+                        }
                     }
                 }
             }
@@ -2013,14 +2272,24 @@ impl PiMessageBlocks {
         true
     }
 
-    fn emit_text(id: &str, delta: String, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
-        if !delta.is_empty() {
-            sink(UnifiedAgentEvent::TextItemDelta {
-                id: id.to_owned(),
-                delta,
-                phase: None,
-            });
+    fn take_streamed_tool(&mut self, tool_call_id: &str) -> bool {
+        self.streamed_tool_ids.remove(tool_call_id)
+    }
+
+    fn flush_text_block(block: &mut PiTextBlock, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        if block.deferred.is_empty() {
+            return;
         }
+        if !block.emitted && block.deferred.trim().is_empty() {
+            return;
+        }
+        let delta = std::mem::take(&mut block.deferred);
+        block.emitted = true;
+        sink(UnifiedAgentEvent::TextItemDelta {
+            id: block.id.clone(),
+            delta,
+            phase: None,
+        });
     }
 
     fn emit_thinking(delta: String, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
@@ -2037,9 +2306,10 @@ impl PiMessageBlocks {
 
     fn flush(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
         self.flush_thinking(sink);
-        for (id, deferred) in std::mem::take(&mut self.text).into_values() {
-            Self::emit_text(&id, deferred, sink);
+        for mut block in std::mem::take(&mut self.text).into_values() {
+            Self::flush_text_block(&mut block, sink);
         }
+        self.tool_calls.clear();
     }
 }
 
@@ -2468,6 +2738,19 @@ where
             continue;
         }
 
+        if kind == "tool_execution_start" {
+            if let Some(id) = value.get("toolCallId").and_then(Value::as_str) {
+                if message_blocks.take_streamed_tool(id) {
+                    let input = value.get("args").cloned().unwrap_or(Value::Null);
+                    sink(UnifiedAgentEvent::ToolInputUpdated {
+                        tool_use_id: id.to_string(),
+                        input,
+                    });
+                    continue;
+                }
+            }
+        }
+
         let outcome = map_pi_rpc_event(&value, &mut |event| match event {
             UnifiedAgentEvent::Error { message } => {
                 if pending_error.is_none() || kind == "turn_end" && message != "Pi agent error" {
@@ -2678,7 +2961,34 @@ fn pi_native_session_present_in(
     false
 }
 
+fn pi_native_session_present_in_dirs(dirs: &[PathBuf], session_id: &str) -> bool {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return false;
+    }
+    for dir in dirs {
+        let mut candidates = vec![dir.clone(), dir.join(session_id)];
+        candidates.dedup();
+        for candidate in candidates {
+            let Ok(entries) = fs::read_dir(&candidate) else {
+                continue;
+            };
+            if entries.flatten().any(|entry| {
+                let path = entry.path();
+                path.is_file() && pi_jsonl_matches_session(&path, session_id)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn pi_native_session_present(session_id: &str, cwd: &Path) -> bool {
+    let configured = crate::import::pi::configured_directories(&cwd.to_string_lossy());
+    if pi_native_session_present_in_dirs(&configured, session_id) {
+        return true;
+    }
     pi_sessions_root()
         .is_some_and(|root| pi_native_session_present_in(&root, session_id, Some(cwd)))
 }
@@ -3031,6 +3341,8 @@ pub struct PiRpcSession {
     resumed: bool,
     selection: PiSelection,
     default_selection: PiSelection,
+    applied_service_tier: Option<String>,
+    staged_service_tier: Option<String>,
     stderr_tail: Arc<Mutex<String>>,
     _stderr_task: tokio::task::JoinHandle<()>,
     _mcp_extension: Option<tempfile::NamedTempFile>,
@@ -3043,6 +3355,7 @@ impl Drop for PiRpcSession {
 }
 
 impl PiRpcSession {
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         bin: &Path,
         args: &[String],
@@ -3050,6 +3363,8 @@ impl PiRpcSession {
         resume_native: Option<&str>,
         imported_source: Option<&Path>,
         mcp: Option<(&str, &str)>,
+        sandbox: Option<&str>,
+        service_tier: Option<&str>,
     ) -> Result<Self, String> {
         // The persisted live handle is the authoritative binding for this Kivio conversation.
         // It can exist even when the regular binding was not flushed before a crash.
@@ -3081,18 +3396,32 @@ impl PiRpcSession {
             .kill_on_drop(true);
         command
             .env_remove("KIVIO_MCP_URL")
-            .env_remove("KIVIO_MCP_AUTHORIZATION");
-        let mcp_extension = mcp
-            .map(|(url, authorization)| {
-                let file = crate::providers::pi::chat_mcp_extension()?;
+            .env_remove("KIVIO_MCP_AUTHORIZATION")
+            .env_remove("KIVIO_PI_RUNTIME_MODE")
+            .env_remove("KIVIO_PI_EXTENSION_PATH")
+            .env_remove("KIVIO_PI_SERVICE_TIER");
+        let runtime_mode = crate::providers::pi::normalize_pi_sandbox(sandbox);
+        let initial_service_tier =
+            crate::providers::pi::normalize_pi_service_tier(service_tier).map(str::to_string);
+        let mcp_extension = if !crate::wsl::is_wsl_target(bin) {
+            let file = crate::providers::pi::chat_mcp_extension()?;
+            command
+                .arg("--extension")
+                .arg(file.path())
+                .env("KIVIO_PI_RUNTIME_MODE", runtime_mode)
+                .env("KIVIO_PI_EXTENSION_PATH", file.path());
+            if let Some(tier) = initial_service_tier.as_deref() {
+                command.env("KIVIO_PI_SERVICE_TIER", tier);
+            }
+            if let Some((url, authorization)) = mcp {
                 command
-                    .arg("--extension")
-                    .arg(file.path())
                     .env("KIVIO_MCP_URL", url)
                     .env("KIVIO_MCP_AUTHORIZATION", authorization);
-                Ok::<_, String>(file)
-            })
-            .transpose()?;
+            }
+            Some(file)
+        } else {
+            None
+        };
         let mut child = crate::spawn::AgentChild::spawn(&mut command)
             .map_err(|error| format!("start Pi RPC: {error}"))?;
         let stdin = child
@@ -3147,6 +3476,8 @@ impl PiRpcSession {
             resumed,
             selection: initial_selection,
             default_selection,
+            applied_service_tier: initial_service_tier.clone(),
+            staged_service_tier: initial_service_tier,
             stderr_tail,
             _stderr_task: stderr_task,
             _mcp_extension: mcp_extension,
@@ -3244,12 +3575,23 @@ pub fn spawn_pi_rpc_session_actor(
                     )
                     .map_err(|_| crate::session::acp::NEEDS_RECONNECT.to_string())
                     .map(|mut commands| {
+                        if session._mcp_extension.is_some()
+                            && session.staged_service_tier != session.applied_service_tier
+                        {
+                            let msg = match session.staged_service_tier.as_deref() {
+                                Some(tier) => format!("/kivio-service-tier {tier}"),
+                                None => "/kivio-service-tier".to_string(),
+                            };
+                            commands.push(json!({"type": "prompt", "message": msg}));
+                        }
                         for command in &mut commands {
                             command["id"] = json!(format!("kivio-control-{next_control_id}"));
                             next_control_id = next_control_id.saturating_add(1);
                         }
                         commands
                     });
+                    let target_service_tier = session.staged_service_tier.clone();
+                    let mut applied_service_tier = session.applied_service_tier.clone();
                     let default_selection = session.default_selection.clone();
                     let mut selection = std::mem::take(&mut session.selection);
                     let generation_cancelled = cancelled;
@@ -3316,6 +3658,16 @@ pub fn spawn_pi_rpc_session_actor(
                                                 .map(str::to_string)
                                                 .or_else(|| default_selection.reasoning.clone())
                                     }
+                                    Some("prompt")
+                                        if command
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|m| {
+                                                m.starts_with("/kivio-service-tier")
+                                            }) =>
+                                    {
+                                        applied_service_tier = target_service_tier.clone();
+                                    }
                                     _ => {}
                                 }
                             }
@@ -3367,17 +3719,18 @@ pub fn spawn_pi_rpc_session_actor(
                         drop(event_tx);
                         let _ = forward.await;
                         let _ = done.send(result.clone());
-                        (result, selection)
+                        (result, selection, applied_service_tier)
                     });
 
                     let _turn_owner = crate::session::live::AbortOnDrop(turn.abort_handle());
                     let mut close_after_turn = false;
-                    let (turn_result, updated_selection) = loop {
+                    let (turn_result, updated_selection, updated_service_tier) = loop {
                         tokio::select! {
                             joined = &mut turn => {
                                 break joined.unwrap_or_else(|error| (
                                     Err(format!("Pi session actor task failed: {error}")),
                                     PiSelection::default(),
+                                    None,
                                 ));
                             }
                             next = rx.recv() => {
@@ -3449,13 +3802,15 @@ pub fn spawn_pi_rpc_session_actor(
                                     }
                                     Some(
                                         SessionCommand::StopTask { .. }
-                                        | SessionCommand::StageCodexTurnOptions { .. },
+                                        | SessionCommand::StageCodexTurnOptions { .. }
+                                        | SessionCommand::StagePiTurnOptions { .. },
                                     ) => {}
                                 }
                             }
                         }
                     };
                     session.selection = updated_selection;
+                    session.applied_service_tier = updated_service_tier;
                     fail_pending_controls(
                         &pending_controls,
                         "Pi turn ended before the control command was acknowledged",
@@ -3473,6 +3828,11 @@ pub fn spawn_pi_rpc_session_actor(
                 }
                 SessionCommand::Cancel => {}
                 SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. } => {}
+                SessionCommand::StagePiTurnOptions { service_tier } => {
+                    session.staged_service_tier =
+                        crate::providers::pi::normalize_pi_service_tier(service_tier.as_deref())
+                            .map(str::to_string);
+                }
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -6508,6 +6868,358 @@ mod tests {
         assert!(!widget_events
             .iter()
             .any(|event| matches!(event, UnifiedAgentEvent::StatusNote { .. })));
+    }
+
+    #[test]
+    fn build_pi_models_probe_excludes_classifier_and_image_models() {
+        let models = vec![
+            json!({
+                "provider": "anthropic",
+                "id": "claude-opus-5-6",
+                "reasoning": true,
+                "contextWindow": 1000000,
+                "input": ["text", "image"]
+            }),
+            json!({
+                "provider": "cloudflare-workers-ai",
+                "id": "@cf/cloudflare/clef-2",
+                "type": "classifier",
+                "contextWindow": 32768
+            }),
+            json!({
+                "provider": "openai",
+                "id": "gpt-image-1",
+                "type": "image"
+            }),
+            json!({
+                "provider": "openai",
+                "id": "gpt-6.3-astra",
+                "type": "chat",
+                "reasoning": true,
+                "contextWindow": 400000
+            }),
+        ];
+        let state = json!({
+            "model": {
+                "provider": "anthropic",
+                "id": "claude-opus-5-6",
+                "reasoning": true,
+                "contextWindow": 1000000
+            },
+            "thinkingLevel": "medium"
+        });
+        let probe = build_pi_models_probe(&models, Some(&state)).expect("probe");
+        let ids: Vec<&str> = probe.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "anthropic/claude-opus-5-6",
+                "openai/gpt-6.3-astra"
+            ]
+        );
+        assert_eq!(
+            probe.current_model.as_deref(),
+            Some("anthropic/claude-opus-5-6")
+        );
+        assert_eq!(probe.current_reasoning.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn build_pi_models_probe_exposes_service_tiers_on_models_and_default_slot() {
+        let models = vec![
+            json!({
+                "provider": "anthropic",
+                "id": "claude-opus-5-6",
+                "api": "anthropic-messages",
+                "reasoning": true,
+                "contextWindow": 1000000
+            }),
+            json!({
+                "provider": "openai",
+                "id": "gpt-6.3-astra",
+                "reasoning": true,
+                "serviceTiers": [
+                    { "id": "priority", "name": "Fast", "description": "Priority throughput" },
+                    { "id": "default", "name": "Standard" }
+                ]
+            }),
+        ];
+        let state = json!({
+            "model": {
+                "provider": "anthropic",
+                "id": "claude-opus-5-6",
+                "api": "anthropic-messages",
+                "reasoning": true,
+                "contextWindow": 1000000
+            },
+            "thinkingLevel": "medium"
+        });
+        let probe = build_pi_models_probe(&models, Some(&state)).expect("probe");
+        let default_tiers = &probe.models[0].capabilities.as_ref().unwrap().service_tiers;
+        assert_eq!(default_tiers.len(), 1);
+        assert_eq!(default_tiers[0].id, "fast");
+        assert_eq!(default_tiers[0].label, "Fast");
+
+        let claude_tiers = &probe.models[1].capabilities.as_ref().unwrap().service_tiers;
+        assert_eq!(claude_tiers.len(), 1);
+        assert_eq!(claude_tiers[0].id, "fast");
+
+        let openai_tiers = &probe.models[2].capabilities.as_ref().unwrap().service_tiers;
+        assert_eq!(openai_tiers.len(), 1);
+        assert_eq!(openai_tiers[0].id, "priority");
+        assert_eq!(
+            openai_tiers[0].description.as_deref(),
+            Some("Priority throughput")
+        );
+    }
+
+    #[test]
+    fn pi_message_blocks_suppresses_whitespace_only_text_and_streams_tool_calls() {
+        let mut blocks = PiMessageBlocks::default();
+        let mut events = Vec::new();
+        // Whitespace-only text block (DeepSeek/Gemini before tool call) must produce no text events.
+        assert!(blocks.handle(
+            &json!({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}}),
+            &mut |e| events.push(e)
+        ));
+        assert!(blocks.handle(
+            &json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "\n\n  "}}),
+            &mut |e| events.push(e)
+        ));
+        assert!(blocks.handle(
+            &json!({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0, "content": "\n\n  "}}),
+            &mut |e| events.push(e)
+        ));
+        assert!(
+            events.is_empty(),
+            "whitespace-only block should not emit: {events:?}"
+        );
+
+        // Streamed toolcall_start -> toolcall_delta -> toolcall_end.
+        assert!(blocks.handle(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "toolcall_start",
+                    "contentIndex": 1,
+                    "partial": { "content": [{}, { "type": "toolCall", "id": "tc_1", "name": "write", "arguments": {} }] }
+                }
+            }),
+            &mut |e| events.push(e)
+        ));
+        assert!(blocks.handle(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "toolcall_delta",
+                    "contentIndex": 1,
+                    "partial": { "content": [{}, { "type": "toolCall", "id": "tc_1", "name": "write", "arguments": {"path": "a.rs"} }] }
+                }
+            }),
+            &mut |e| events.push(e)
+        ));
+        assert!(blocks.handle(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "toolcall_end",
+                    "contentIndex": 1,
+                    "toolCall": { "id": "tc_1", "name": "write", "arguments": {"path": "a.rs", "content": "fn main() {}"} }
+                }
+            }),
+            &mut |e| events.push(e)
+        ));
+        assert!(blocks.take_streamed_tool("tc_1"));
+        assert!(!blocks.take_streamed_tool("tc_1"));
+        assert!(matches!(
+            &events[0],
+            UnifiedAgentEvent::ToolUse { id, name, .. } if id == "tc_1" && name == "write"
+        ));
+        assert!(matches!(
+            &events[1],
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "tc_1" && input["path"] == "a.rs"
+        ));
+        assert!(matches!(
+            &events[2],
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "tc_1" && input["content"] == "fn main() {}"
+        ));
+    }
+
+    #[test]
+    fn pi_failed_subagent_emits_terminal_failed_progress() {
+        let mut events = Vec::new();
+        map_pi_rpc_event(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "sub_fail_1",
+                "toolName": "subagent",
+                "isError": true,
+                "result": {
+                    "content": [{ "type": "text", "text": "Agent 'missing' not found" }]
+                }
+            }),
+            &mut |e| events.push(e),
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::SubagentProgress { task_id, status, preview, .. }
+                if task_id == "sub_fail_1" && status == "failed" && preview.contains("not found")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::ToolResult { tool_use_id, is_error: true, .. }
+                if tool_use_id == "sub_fail_1"
+        )));
+    }
+
+    #[test]
+    fn pi_native_session_present_finds_custom_session_dir_from_settings_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project = dir.path().join("project");
+        let custom_sessions = dir.path().join("custom-pi-sessions");
+        std::fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&custom_sessions).unwrap();
+        std::fs::write(
+            home.join(".pi").join("agent").join("settings.json"),
+            json!({ "sessionDir": custom_sessions.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            custom_sessions.join("2026-12-22_sess-custom-1.jsonl"),
+            r#"{"type":"session","id":"sess-custom-1"}"#,
+        )
+        .unwrap();
+
+        let dirs = crate::import::pi::session_directories(&project, &home, |_| None);
+        assert!(pi_native_session_present_in_dirs(&dirs, "sess-custom-1"));
+        assert!(!pi_native_session_present_in_dirs(&dirs, "sess-missing"));
+    }
+
+    #[test]
+    fn pi_extension_hooks_enforce_permissions_fast_tier_trust_and_image_mime() {
+        let node = std::path::PathBuf::from("node");
+        if std::process::Command::new(&node)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let ext_file = crate::providers::pi::chat_mcp_extension().expect("temp ext");
+        let work = tempfile::tempdir().expect("work dir");
+        let inside = work.path().join("inside.txt");
+        let outside = work
+            .path()
+            .parent()
+            .unwrap()
+            .join("kivio-pi-ext-outside.txt");
+        std::fs::write(&inside, "ok").unwrap();
+
+        let harness = work.path().join("run-ext-check.mjs");
+        let script = r#"
+import { pathToFileURL } from 'node:url'
+
+const extPath = process.env.KIVIO_PI_EXTENSION_PATH
+const insidePath = process.env.TEST_INSIDE_PATH
+const outsidePath = process.env.TEST_OUTSIDE_PATH
+const extModule = await import(pathToFileURL(extPath).href)
+
+const handlers = new Map()
+const commands = new Map()
+const notices = []
+const confirms = []
+const pi = {
+  on(name, fn) {
+    if (!handlers.has(name)) handlers.set(name, [])
+    handlers.get(name).push(fn)
+  },
+  registerCommand(name, def) { commands.set(name, def) },
+  registerTool() {},
+  getAllTools() {
+    return [
+      { name: 'read', sourceInfo: { source: 'builtin', path: 'builtin:read' } },
+      { name: 'write', sourceInfo: { source: 'builtin', path: 'builtin:write' } },
+      { name: 'bash', sourceInfo: { source: 'builtin', path: 'builtin:bash' } },
+    ]
+  },
+}
+
+await extModule.default(pi)
+
+// 1. Untrusted workspace triggers warning notice once.
+const ctx = {
+  cwd: process.cwd(),
+  isProjectTrusted: () => false,
+  ui: {
+    notify(msg, level) { notices.push({ msg, level }) },
+    async confirm(title, detail) { confirms.push({ title, detail }); return false },
+  },
+  model: { provider: 'anthropic', id: 'claude-opus-5-6', api: 'anthropic-messages' },
+}
+for (const fn of handlers.get('before_agent_start') ?? []) await fn({}, ctx)
+for (const fn of handlers.get('before_agent_start') ?? []) await fn({}, ctx)
+if (notices.length !== 1 || notices[0].level !== 'warning') {
+  throw new Error('expected 1 untrusted workspace warning, got ' + JSON.stringify(notices))
+}
+
+// 2. Service tier command + Anthropic speed + OpenRouter max_tokens cap.
+await commands.get('kivio-service-tier').handler('fast')
+const anthropicReq = (await handlers.get('before_provider_request')[0]({ payload: { model: 'claude-opus-5-6' } }, ctx))
+if (anthropicReq?.speed !== 'fast') {
+  throw new Error('expected speed=fast, got ' + JSON.stringify(anthropicReq))
+}
+const orReq = (await handlers.get('before_provider_request')[0](
+  { payload: { max_tokens: 65536 } },
+  { ...ctx, model: { provider: 'openrouter', id: 'x', api: 'openai-completions' } },
+))
+if (orReq?.max_tokens !== 32768) {
+  throw new Error('expected openrouter max_tokens=32768, got ' + JSON.stringify(orReq))
+}
+
+// 3. Context hook relabels PNG bytes mislabelled as image/jpeg.
+const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString('base64')
+const ctxRes = await handlers.get('context')[0]({
+  messages: [{ role: 'user', content: [{ type: 'image', data: pngBase64, mimeType: 'image/jpeg' }] }],
+})
+if (ctxRes?.messages?.[0]?.content?.[0]?.mimeType !== 'image/png') {
+  throw new Error('expected relabelled image/png, got ' + JSON.stringify(ctxRes))
+}
+
+// 4. Permissions in auto-accept-edits: read & inside write allowed, bash & outside write prompt & block.
+const toolCall = handlers.get('tool_call')[0]
+if (await toolCall({ toolName: 'read', input: { path: insidePath } }, ctx) !== undefined) {
+  throw new Error('read should auto-allow')
+}
+if (await toolCall({ toolName: 'write', input: { path: insidePath } }, ctx) !== undefined) {
+  throw new Error('workspace write should auto-allow in auto-accept-edits')
+}
+const bashDecision = await toolCall({ toolName: 'bash', input: { command: 'rm -rf .' } }, ctx)
+if (!bashDecision?.block) throw new Error('declined bash should block')
+const outsideDecision = await toolCall({ toolName: 'write', input: { path: outsidePath } }, ctx)
+if (!outsideDecision?.block) throw new Error('declined outside write should block')
+if (confirms.length !== 2) throw new Error('expected 2 confirms, got ' + confirms.length)
+"#;
+        std::fs::write(&harness, script).unwrap();
+        let output = std::process::Command::new(&node)
+            .arg(&harness)
+            .current_dir(work.path())
+            .env("KIVIO_PI_EXTENSION_PATH", ext_file.path())
+            .env("KIVIO_PI_RUNTIME_MODE", "auto-accept-edits")
+            .env("TEST_INSIDE_PATH", &inside)
+            .env("TEST_OUTSIDE_PATH", &outside)
+            .output()
+            .expect("run node harness");
+        assert!(
+            output.status.success(),
+            "pi extension harness failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

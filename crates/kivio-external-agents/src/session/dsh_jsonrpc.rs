@@ -850,7 +850,10 @@ impl DshJsonRpcSession {
                 Ok(SessionCommand::StopTask { task_id }) => {
                     self.send_stop_task(&task_id).await;
                 }
-                Ok(SessionCommand::StageCodexTurnOptions { .. }) => {}
+                Ok(
+                    SessionCommand::StageCodexTurnOptions { .. }
+                    | SessionCommand::StagePiTurnOptions { .. },
+                ) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string());
@@ -1394,7 +1397,8 @@ pub fn spawn_dsh_session_actor_with_sink(
                 SessionCommand::StopTask { task_id } => {
                     session.send_stop_task(&task_id).await;
                 }
-                SessionCommand::StageCodexTurnOptions { .. } => {}
+                SessionCommand::StageCodexTurnOptions { .. }
+                | SessionCommand::StagePiTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;

@@ -12,7 +12,8 @@ use tokio::time::timeout;
 use super::acp_terminal::{AcpTerminalHost, TerminalReply};
 use crate::platform::NoConsoleWindow;
 use crate::providers::antigravity::{
-    antigravity_supports_prompt_steer, AntigravityOutcomeWatcher, AntigravityReplyText,
+    antigravity_supports_eager_mcp_servers, antigravity_supports_prompt_steer,
+    diagnose_antigravity_disk_full_log, AntigravityOutcomeWatcher, AntigravityReplyText,
 };
 use crate::session::live::{
     ApprovalAsk, ApprovalBridge, ApprovalDecision, SessionCommand, TurnDelivery,
@@ -126,44 +127,91 @@ fn build_session_new_params_with_meta(
 /// - `antigravity` advertises `agentCapabilities._meta.antigravity.systemPrompt.append: true` at
 ///   `initialize` and accepts `_meta.antigravity.systemPrompt.append` on `session/new`; older
 ///   binaries without that capability fall back to prepending `<kivio_instructions>` on turn 1.
+#[cfg(test)]
 fn acp_session_new_instructions_meta(
     agent_id: &str,
     init_result: &Value,
     session_instructions: Option<&str>,
 ) -> (Option<Value>, Option<String>) {
-    let Some(text) = session_instructions
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (None, None);
-    };
-    match agent_id {
-        "grok" => (Some(json!({ "rules": text })), None),
-        "antigravity" => {
-            if init_result
-                .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                (
-                    Some(json!({ "antigravity": { "systemPrompt": { "append": text } } })),
-                    None,
-                )
-            } else {
-                (None, Some(text.to_string()))
+    acp_session_new_meta(agent_id, init_result, session_instructions, false)
+}
+
+fn acp_antigravity_eager_mcp_meta(
+    agent_id: &str,
+    init_result: &Value,
+    has_kivio_mcp: bool,
+) -> Option<Value> {
+    if agent_id == "antigravity"
+        && has_kivio_mcp
+        && antigravity_supports_eager_mcp_servers(init_result)
+    {
+        Some(json!({
+            "antigravity": {
+                "eagerMcpServers": [crate::mcp_protocol::SERVER_NAME],
             }
+        }))
+    } else {
+        None
+    }
+}
+
+fn acp_session_new_meta(
+    agent_id: &str,
+    init_result: &Value,
+    session_instructions: Option<&str>,
+    has_kivio_mcp: bool,
+) -> (Option<Value>, Option<String>) {
+    let text = session_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match agent_id {
+        "grok" => (text.map(|rules| json!({ "rules": rules })), None),
+        "antigravity" => {
+            let mut agy = serde_json::Map::new();
+            let mut fallback = None;
+            if let Some(text) = text {
+                if init_result
+                    .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    agy.insert("systemPrompt".into(), json!({ "append": text }));
+                } else {
+                    fallback = Some(text.to_string());
+                }
+            }
+            if has_kivio_mcp && antigravity_supports_eager_mcp_servers(init_result) {
+                agy.insert(
+                    "eagerMcpServers".into(),
+                    json!([crate::mcp_protocol::SERVER_NAME]),
+                );
+            }
+            let meta = (!agy.is_empty()).then(|| json!({ "antigravity": Value::Object(agy) }));
+            (meta, fallback)
         }
         _ => (None, None),
     }
 }
 
+#[cfg(test)]
 fn build_session_load_params(
     cwd: &Path,
     session_id: &str,
     mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
-    let mut params = build_session_new_params(cwd, mcp_servers, additional_directories);
+    build_session_load_params_with_meta(cwd, session_id, mcp_servers, additional_directories, None)
+}
+
+fn build_session_load_params_with_meta(
+    cwd: &Path,
+    session_id: &str,
+    mcp_servers: &[Value],
+    additional_directories: Option<&[String]>,
+    meta: Option<Value>,
+) -> Value {
+    let mut params =
+        build_session_new_params_with_meta(cwd, mcp_servers, additional_directories, meta);
     params["sessionId"] = json!(session_id);
     params
 }
@@ -267,17 +315,13 @@ async fn write_rpc_line(
 }
 
 fn agent_supports_additional_directories(initialize_result: &Value) -> bool {
-    if initialize_result
-        .pointer("/agentCapabilities/sessionCapabilities/additionalDirectories")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return true;
-    }
-    initialize_result
-        .pointer("/capabilities/session/additionalDirectories")
-        .and_then(Value::as_bool)
-        == Some(true)
+    let supports = |pointer: &str| {
+        initialize_result
+            .pointer(pointer)
+            .is_some_and(|v| v.as_bool() == Some(true) || v.is_object())
+    };
+    supports("/agentCapabilities/sessionCapabilities/additionalDirectories")
+        || supports("/capabilities/session/additionalDirectories")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1629,9 +1673,12 @@ pub async fn detect_acp_commands(
     cwd: &Path,
     timeout_secs: u64,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
+    let mut cmd = crate::spawn::agent_probe_command(def, bin);
+    if def.id == "antigravity" {
+        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    }
     let mut child = crate::spawn::AgentChild::spawn(
-        crate::spawn::agent_probe_command(def, bin)
-            .args(args)
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1765,15 +1812,24 @@ fn choose_permission_outcome(options: Option<&Value>) -> Option<String> {
 /// `prompt_response_usage_trusts_cli_reported_total` 的对账样本。
 ///
 /// 全零时返回 `None`（保留既有行为：没报就是没报，不要造出一个 0 用量覆盖真实值）。
+#[cfg(test)]
 fn format_acp_usage(usage: &Value) -> Option<kivio_agent_sdk::model::types::ModelUsage> {
+    format_acp_usage_for_agent(usage, false)
+}
+
+fn format_acp_usage_for_agent(
+    usage: &Value,
+    output_includes_thought: bool,
+) -> Option<kivio_agent_sdk::model::types::ModelUsage> {
     let field = |key: &str| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
     let reported_total = field("totalTokens");
+    let thought = field("thoughtTokens");
     let parts = CliUsageParts {
         input: field("inputTokens"),
         output: field("outputTokens"),
         cache_read: field("cachedReadTokens"),
         cache_creation: field("cachedWriteTokens"),
-        reasoning: field("thoughtTokens"),
+        reasoning: if output_includes_thought { 0 } else { thought },
         // opencode 实测 `cachedReadTokens` 与 `inputTokens` 不相交；自报 total 优先。
         // 其他 CLI 如 hermes 的 cache 可能是 input 子集，不能一概按分量重算。
         cache_included_in_input: false,
@@ -1785,12 +1841,15 @@ fn format_acp_usage(usage: &Value) -> Option<kivio_agent_sdk::model::types::Mode
         && parts.output == 0
         && parts.cache_read == 0
         && parts.cache_creation == 0
-        && parts.reasoning == 0
+        && thought == 0
         && reported_total == 0
     {
         None
     } else {
         let mut model_usage = usage_from_parts(parts);
+        if output_includes_thought && thought > 0 {
+            model_usage.reasoning_tokens = Some(thought);
+        }
         if reported_total > 0 {
             model_usage.total_tokens = Some(reported_total);
         }
@@ -1801,11 +1860,23 @@ fn format_acp_usage(usage: &Value) -> Option<kivio_agent_sdk::model::types::Mode
 /// OpenCode v2 的 `result.usage` 按 prompt 累计；grok 的 `_meta` 顶层是末次上下文。
 /// https://opencode.ai/v2/docs/cli/acp/#usage
 /// shortcut: OpenCode 1.18.x 只报末次请求，升级 OpenCode v2 才能取得整轮计费。
+#[cfg(test)]
 fn usage_from_prompt_result(
     result: &Value,
     latest_context: Option<u64>,
 ) -> Option<kivio_agent_sdk::model::types::ModelUsage> {
-    if let Some(mut usage) = result.get("usage").and_then(format_acp_usage) {
+    usage_from_prompt_result_for_agent(result, latest_context, false)
+}
+
+fn usage_from_prompt_result_for_agent(
+    result: &Value,
+    latest_context: Option<u64>,
+    antigravity: bool,
+) -> Option<kivio_agent_sdk::model::types::ModelUsage> {
+    if let Some(mut usage) = result
+        .get("usage")
+        .and_then(|u| format_acp_usage_for_agent(u, antigravity))
+    {
         usage.context_tokens = latest_context;
         return Some(usage);
     }
@@ -2844,6 +2915,7 @@ pub struct AcpSession {
     kivio_tools: ManagedAcpTools,
     _opencode_mcp_config: Option<tempfile::NamedTempFile>,
     pub supports_load: bool,
+    supports_close: bool,
     next_id: u64,
     /// Ring-buffered stderr tail (N1): drained for the process lifetime, joined on close / error
     /// so a silent handshake/turn failure surfaces the CLI's stderr.
@@ -2878,6 +2950,7 @@ pub struct AcpSession {
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
     pending_fallback_instructions: Option<String>,
+    antigravity_log_file: Option<tempfile::TempPath>,
 }
 
 /// Sentinel returned by `run_turn` when a config change (reasoning without a config option) can
@@ -2992,6 +3065,36 @@ fn resolve_antigravity_set_model_id(
         }
     }
     None
+}
+
+/// When Antigravity exposes separated base models in `configOptions` (agy >= 1.4), normalize a
+/// saved legacy effort-suffixed ID (e.g. `gemini-3.8-flash-high`) to the longest matching listed
+/// family (`gemini-3.8-flash`) so `session/set_config_option` succeeds.
+fn resolve_antigravity_config_model_id(chosen: &str, catalog: &AcpModelCatalog) -> Option<String> {
+    let trimmed = chosen.trim();
+    if trimmed.is_empty() || catalog.models.is_empty() {
+        return None;
+    }
+    if let Some(exact) = catalog
+        .models
+        .iter()
+        .find(|option| option.id.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact.id.clone());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    catalog
+        .models
+        .iter()
+        .filter(|option| {
+            let family = option.id.to_ascii_lowercase();
+            lower
+                .strip_prefix(&family)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|suffix| matches!(suffix, "low" | "medium" | "high" | "xhigh" | "max"))
+        })
+        .max_by_key(|option| option.id.len())
+        .map(|option| option.id.clone())
 }
 
 /// 会话模式（OpenCode 的 build / plan）。T3 `AcpSessionRuntime.setMode` 同款：优先
@@ -3361,8 +3464,24 @@ impl AcpSession {
                 let tools = credential.tool_names();
                 crate::providers::opencode::configure_kivio_mcp(&mut command, &tools)
             });
+        let mut antigravity_log_file = None;
         if antigravity {
             command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            if args.first().map(String::as_str) == Some("acp")
+                && !args
+                    .iter()
+                    .any(|arg| arg == "--log-file" || arg == "--cli_log_file")
+            {
+                if let Ok(file) = tempfile::Builder::new()
+                    .prefix("kivio-agy-acp-")
+                    .suffix(".log")
+                    .tempfile()
+                {
+                    let temp_path = file.into_temp_path();
+                    command.arg("--cli_log_file").arg(temp_path.as_os_str());
+                    antigravity_log_file = Some(temp_path);
+                }
+            }
         }
         crate::spawn::bypass_loopback_proxy(&mut command);
         let mut child = crate::spawn::AgentChild::spawn(
@@ -3429,12 +3548,17 @@ impl AcpSession {
             let supports_resume = init_result
                 .pointer("/agentCapabilities/sessionCapabilities/resume")
                 .is_some_and(Value::is_object);
+            let supports_close = init_result
+                .pointer("/agentCapabilities/sessionCapabilities/close")
+                .is_some_and(Value::is_object);
             let supports_load = init_result
                 .pointer("/agentCapabilities/loadSession")
                 .and_then(Value::as_bool)
                 == Some(true);
             let mut model_catalog =
                 AcpModelCatalog::from_initialize(agent_id, &init_result, resume_session.is_some());
+            let has_kivio_mcp = !mcp_servers.is_empty();
+            let load_meta = acp_antigravity_eager_mcp_meta(agent_id, &init_result, has_kivio_mcp);
             let mut next_id: u64 = 2;
             let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
@@ -3467,11 +3591,12 @@ impl AcpSession {
                             }
                             checked_listing = true;
                         }
-                        let params = build_session_load_params(
+                        let params = build_session_load_params_with_meta(
                             &cwd_try,
                             sid,
                             &mcp_servers,
                             additional_directories,
+                            load_meta.clone(),
                         );
                         let id = next_id;
                         next_id += 1;
@@ -3531,10 +3656,11 @@ impl AcpSession {
                     (result, sid.to_string(), None)
                 }
                 None => {
-                    let (meta, fallback_instructions) = acp_session_new_instructions_meta(
+                    let (meta, fallback_instructions) = acp_session_new_meta(
                         agent_id,
                         &init_result,
                         session_instructions,
+                        has_kivio_mcp,
                     );
                     write_rpc(
                         &mut stdin,
@@ -3585,6 +3711,7 @@ impl AcpSession {
             let default_model = model_catalog.current_model.clone();
             let chosen_model = normalize_opt(model);
             let chosen_reasoning = normalize_opt(reasoning);
+            let mut effective_chosen_model = None;
             if let Some(chosen) = chosen_model.as_deref() {
                 let empty_antigravity_catalog =
                     antigravity && model_config_id.is_none() && model_catalog.models.is_empty();
@@ -3595,43 +3722,49 @@ impl AcpSession {
                         &model_catalog,
                     )
                     .unwrap_or_else(|| chosen.to_string())
+                } else if antigravity {
+                    resolve_antigravity_config_model_id(chosen, &model_catalog)
+                        .unwrap_or_else(|| chosen.to_string())
                 } else {
                     chosen.to_string()
                 };
-                let (set_method, set_params) =
-                    model_set_rpc(&session_id, model_config_id.as_deref(), &effective_model);
-                write_rpc(&mut stdin, next_id, set_method, set_params)
-                    .await
-                    .map_err(|e| format!("session-new: {e}"))?;
-                let selected = acp_read_until_id(
-                    &mut reader,
-                    &mut stdin,
-                    terminals.as_mut(),
-                    model_catalog.handshake(Some(&session_id), Some(&effective_model)),
-                    next_id,
-                    Duration::from_secs(10),
-                )
-                .await?
-                .into_result()
-                .map_err(|err| {
-                    // Older `agy` / minimal ACP peers omit `models`/`configOptions` and accept
-                    // `session/set_model` directly. Only treat an empty catalog as an upstream
-                    // catalog outage when `agy acp` rejects the chosen model as unknown.
-                    if empty_antigravity_catalog
-                        && err.to_ascii_lowercase().contains("unknown model id")
-                    {
-                        crate::errors::ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE.to_string()
-                    } else {
-                        err
+                if model_catalog.current_model.as_deref() != Some(effective_model.as_str()) {
+                    let (set_method, set_params) =
+                        model_set_rpc(&session_id, model_config_id.as_deref(), &effective_model);
+                    write_rpc(&mut stdin, next_id, set_method, set_params)
+                        .await
+                        .map_err(|e| format!("session-new: {e}"))?;
+                    let selected = acp_read_until_id(
+                        &mut reader,
+                        &mut stdin,
+                        terminals.as_mut(),
+                        model_catalog.handshake(Some(&session_id), Some(&effective_model)),
+                        next_id,
+                        Duration::from_secs(10),
+                    )
+                    .await?
+                    .into_result()
+                    .map_err(|err| {
+                        // Older `agy` / minimal ACP peers omit `models`/`configOptions` and accept
+                        // `session/set_model` directly. Only treat an empty catalog as an upstream
+                        // catalog outage when `agy acp` rejects the chosen model as unknown.
+                        if empty_antigravity_catalog
+                            && err.to_ascii_lowercase().contains("unknown model id")
+                        {
+                            crate::errors::ANTIGRAVITY_MODEL_CATALOG_UNAVAILABLE.to_string()
+                        } else {
+                            err
+                        }
+                    })?;
+                    apply_acp_live_config(&mut mode_state, &mut model_catalog, &selected, None);
+                    current_mode = acp_current_mode(&mode_state).or(current_mode);
+                    if selected.get("models").is_some() {
+                        advertised_model_reasoning =
+                            normalize_opt(extract_acp_current(&selected).1.as_deref());
                     }
-                })?;
-                apply_acp_live_config(&mut mode_state, &mut model_catalog, &selected, None);
-                current_mode = acp_current_mode(&mode_state).or(current_mode);
-                if selected.get("models").is_some() {
-                    advertised_model_reasoning =
-                        normalize_opt(extract_acp_current(&selected).1.as_deref());
+                    next_id += 1;
                 }
-                next_id += 1;
+                effective_chosen_model = Some(effective_model);
             }
             let opencode = agent_id == "opencode";
             let mode = if opencode {
@@ -3686,11 +3819,16 @@ impl AcpSession {
                 agent_id == "hermes" || init_result.pointer("/agentInfo/name").and_then(Value::as_str)
                     .is_some_and(|name| name.eq_ignore_ascii_case("hermes-agent")),
                 supports_load || supports_resume,
+                supports_close,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
                 reasoning_supports_default,
-                chosen_model.or_else(|| default_model.clone()),
+                model_catalog
+                    .current_model
+                    .clone()
+                    .or(effective_chosen_model)
+                    .or_else(|| default_model.clone()),
                 default_model,
                 current_reasoning,
                 advertised_model_reasoning,
@@ -3709,6 +3847,7 @@ impl AcpSession {
                 antigravity_prompt_steer,
                 hermes_wake,
                 supports_load,
+                supports_close,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
@@ -3761,6 +3900,7 @@ impl AcpSession {
                     kivio_tools,
                     _opencode_mcp_config: opencode_mcp_config,
                     supports_load,
+                    supports_close,
                     next_id,
                     stderr_tail: Some(stderr_tail),
                     live_stderr,
@@ -3777,6 +3917,7 @@ impl AcpSession {
                     model_catalog,
                     terminals,
                     pending_fallback_instructions,
+                    antigravity_log_file,
                 })
             }
             Err(msg) => {
@@ -3861,6 +4002,7 @@ impl AcpSession {
             // Apply mid-session config changes before sending the prompt (N3).
             let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
             if desired_model != self.current_model {
+                let mut agent_reported_model = false;
                 if let Some(chosen) = desired_model.as_deref() {
                     let empty_antigravity_catalog = self.agent_id == "antigravity"
                         && self.model_config_id.is_none()
@@ -3873,6 +4015,9 @@ impl AcpSession {
                                 &self.model_catalog,
                             )
                             .unwrap_or_else(|| chosen.to_string())
+                        } else if self.agent_id == "antigravity" {
+                            resolve_antigravity_config_model_id(chosen, &self.model_catalog)
+                                .unwrap_or_else(|| chosen.to_string())
                         } else {
                             chosen.to_string()
                         };
@@ -3906,9 +4051,12 @@ impl AcpSession {
                     })?;
                     if self.sync_live_config(&selected, None) {
                         self.default_reasoning = self.current_reasoning.clone();
+                        agent_reported_model = self.model_catalog.current_model.is_some();
                     }
                 }
-                self.current_model = desired_model;
+                if !agent_reported_model {
+                    self.current_model = desired_model;
+                }
             }
 
             if let Some(desired_mode) = desired_acp_session_mode(&self.agent_id, mode) {
@@ -4078,6 +4226,15 @@ impl AcpSession {
                     self.stderr_tail = Some(drain);
                 }
             }
+            if let Some(log_path) = self.antigravity_log_file.as_ref().map(|p| p.to_path_buf()) {
+                if let Ok(Some(disk_full)) = tokio::task::spawn_blocking(move || {
+                    diagnose_antigravity_disk_full_log(&log_path)
+                })
+                .await
+                {
+                    return Err(fold_stderr(disk_full, &self.live_stderr.lock()));
+                }
+            }
         }
         result.map_err(|err| {
             if matches!(
@@ -4129,6 +4286,31 @@ impl AcpSession {
             host.close_all_and_wait().await;
             let _ = flush_terminal_side_effects(&mut self.stdin, host).await;
         }
+        // Gracefully release sessions on agents that advertise ACP `session/close`
+        // (e.g. Hermes 1.0 Gateway memory commit & lock release, Gemini CLI 0.73+).
+        if self.supports_close && !self.session_id.is_empty() {
+            let close_id = self.next_id;
+            self.next_id += 1;
+            if write_rpc(
+                &mut self.stdin,
+                close_id,
+                "session/close",
+                json!({ "sessionId": self.session_id }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = acp_read_until_id(
+                    &mut self.reader,
+                    &mut self.stdin,
+                    None,
+                    None,
+                    close_id,
+                    Duration::from_millis(500),
+                )
+                .await;
+            }
+        }
         let _ = self.stdin.shutdown().await;
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -4171,7 +4353,10 @@ async fn drain_cancelled_acp_prompt(
     stdin: &mut (impl AsyncWrite + Unpin),
     mut terminals: Option<&mut AcpTerminalHost>,
     prompt_id: u64,
+    retired_prompt_ids: &HashSet<u64>,
 ) -> Result<(), String> {
+    let mut pending_ids: HashSet<u64> = retired_prompt_ids.clone();
+    pending_ids.insert(prompt_id);
     let deadline = tokio::time::Instant::now() + ACP_CANCEL_DRAIN_TIMEOUT;
     loop {
         if let Some(host) = terminals.as_deref_mut() {
@@ -4181,9 +4366,13 @@ async fn drain_cancelled_acp_prompt(
         }
         match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
             Ok(Ok(AcpNext::Frame(AcpFrame::Response { id, .. })))
-                if id.as_u64() == Some(prompt_id) =>
+                if id
+                    .as_u64()
+                    .is_some_and(|resp_id| pending_ids.remove(&resp_id)) =>
             {
-                return Err("cancelled".to_string());
+                if pending_ids.is_empty() {
+                    return Err("cancelled".to_string());
+                }
             }
             Ok(Ok(AcpNext::Frame(AcpFrame::Request { id, method, params }))) => {
                 if method.starts_with("terminal/") {
@@ -4216,6 +4405,40 @@ async fn drain_cancelled_acp_prompt(
     }
 }
 
+/// `agy acp` forwards concurrent child subagent tool calls onto the root session with
+/// `toolCallId = "<childConversationUuid>:<toolCallId>"`. Return the child UUID when distinct
+/// from `session_id` and followed by a non-empty call id suffix.
+fn antigravity_child_tool_session_id<'a>(
+    tool_call_id: &'a str,
+    session_id: &str,
+) -> Option<&'a str> {
+    let (prefix, suffix) = tool_call_id.split_once(':')?;
+    if suffix.trim().is_empty()
+        || !is_safe_antigravity_session_id(prefix)
+        || prefix.eq_ignore_ascii_case(session_id.trim())
+    {
+        return None;
+    }
+    Some(prefix)
+}
+
+fn is_antigravity_forwarded_child_tool_update(
+    update: &serde_json::Map<String, Value>,
+    session_id: &str,
+) -> bool {
+    if !matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some("tool_call" | "tool_call_update" | "tool_call_content_chunk")
+    ) {
+        return false;
+    }
+    acp_tool_call_id(update)
+        .as_deref()
+        .is_some_and(|id| antigravity_child_tool_session_id(id, session_id).is_some())
+}
+
+const ANTIGRAVITY_TASK_TERMINATED_PREFIX: &str = "Command was terminated by signal or canceled.";
+
 #[derive(Default)]
 struct AntigravityWake {
     hermes: bool,
@@ -4223,6 +4446,9 @@ struct AntigravityWake {
     commands: HashMap<String, tokio::time::Instant>,
     settle_at: Option<tokio::time::Instant>,
     pending_subagents: Vec<String>,
+    pending_agent_task_kills: usize,
+    known_agent_kill_calls: HashSet<String>,
+    counted_agent_kill_calls: HashSet<String>,
 }
 
 impl AntigravityWake {
@@ -4324,6 +4550,103 @@ impl AntigravityWake {
             return;
         }
         self.remember_subagent(&id);
+    }
+
+    /// `agy` 1.6 ends a daemon `run_command` killed by the agent via `manage_task(Action: "kill")`
+    /// with the exact same frames as a user cancel (`status: "failed"`, `exit_code: -1`,
+    /// `"Command was terminated by signal or canceled."`). Pair each completed kill in this turn
+    /// with at most one matching termination so it renders as cleanly stopped instead of failed.
+    fn rewrite_agent_killed_command(
+        &mut self,
+        update: &serde_json::Map<String, Value>,
+        buffer: &mut [UnifiedAgentEvent],
+    ) {
+        if !matches!(
+            update.get("sessionUpdate").and_then(Value::as_str),
+            Some("tool_call" | "tool_call_update")
+        ) {
+            return;
+        }
+        let Some(id) = acp_tool_call_id(update) else {
+            return;
+        };
+        let status = acp_update_status(update);
+        let is_kill = Self::is_manage_task_kill(update);
+        if is_kill {
+            self.known_agent_kill_calls.insert(id.clone());
+        }
+        if status.as_deref().is_some_and(acp_is_terminal_failure)
+            && self.known_agent_kill_calls.remove(&id)
+        {
+            return;
+        }
+        if status.as_deref().is_some_and(acp_is_terminal_success)
+            && (is_kill || self.known_agent_kill_calls.remove(&id))
+        {
+            self.known_agent_kill_calls.remove(&id);
+            if self.counted_agent_kill_calls.insert(id) {
+                self.pending_agent_task_kills += 1;
+            }
+            return;
+        }
+        if self.pending_agent_task_kills == 0
+            || status.as_deref() != Some("failed")
+            || acp_raw_exit_code(update) != Some(-1)
+        {
+            return;
+        }
+        let mut matched = false;
+        for event in buffer.iter_mut() {
+            if let UnifiedAgentEvent::ToolResult {
+                tool_use_id,
+                content,
+                structured_content,
+                is_error,
+            } = event
+            {
+                if tool_use_id == &id
+                    && *is_error
+                    && content
+                        .trim_start()
+                        .starts_with(ANTIGRAVITY_TASK_TERMINATED_PREFIX)
+                {
+                    *is_error = false;
+                    *structured_content = Some(json!({
+                        "interrupted": false,
+                        "status": "stopped",
+                    }));
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            self.pending_agent_task_kills = self.pending_agent_task_kills.saturating_sub(1);
+        }
+    }
+
+    fn is_manage_task_kill(update: &serde_json::Map<String, Value>) -> bool {
+        let name = update
+            .get("name")
+            .or_else(|| update.get("toolName"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let title = update.get("title").and_then(Value::as_str).map(str::trim);
+        let is_manage_task = name.is_some_and(|n| n.eq_ignore_ascii_case("manage_task"))
+            || matches!(
+                title,
+                Some(
+                    "manage_task" | "Run manage_task" | "Running manage_task" | "Run manage_task?"
+                )
+            );
+        if !is_manage_task {
+            return false;
+        }
+        update
+            .get("rawInput")
+            .or_else(|| update.get("args"))
+            .and_then(|input| input.get("Action").or_else(|| input.get("action")))
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("kill"))
     }
 
     fn finish_subagents(self, outcome: &Result<(), String>) -> Vec<UnifiedAgentEvent> {
@@ -4584,6 +4907,7 @@ async fn acp_read_prompt_with_steer(
                             stdin,
                             terminals.as_deref_mut(),
                             active_prompt_id,
+                            &retired_prompt_ids,
                         )
                         .await;
                     }
@@ -4651,7 +4975,9 @@ async fn acp_read_prompt_with_steer(
                     let _ = done.send(Err("session busy".to_string()));
                 }
                 Ok(
-                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
+                    SessionCommand::StopTask { .. }
+                    | SessionCommand::StageCodexTurnOptions { .. }
+                    | SessionCommand::StagePiTurnOptions { .. },
                 )
                 | Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -4777,6 +5103,7 @@ async fn acp_read_prompt_with_steer(
                                     stdin,
                                     terminals.as_deref_mut(),
                                     active_prompt_id,
+                                    &retired_prompt_ids,
                                 )
                                 .await;
                             }
@@ -4830,6 +5157,13 @@ async fn acp_read_prompt_with_steer(
                                 {
                                     continue;
                                 }
+                                if antigravity
+                                    && is_antigravity_forwarded_child_tool_update(
+                                        update, session_id,
+                                    )
+                                {
+                                    continue;
+                                }
                                 if let Some(wake) = &mut scheduled_wake {
                                     wake.observe(update);
                                 }
@@ -4850,6 +5184,7 @@ async fn acp_read_prompt_with_steer(
                                             terminals.as_deref(),
                                             &mut buffer,
                                         );
+                                        wake.rewrite_agent_killed_command(update, &mut buffer);
                                     }
                                 }
                                 for mut event in buffer {
@@ -4933,9 +5268,11 @@ async fn acp_read_prompt_with_steer(
                             })
                             .await;
                     }
-                    if let Some(mut usage) =
-                        usage_from_prompt_result(&result, update_state.context_tokens)
-                    {
+                    if let Some(mut usage) = usage_from_prompt_result_for_agent(
+                        &result,
+                        update_state.context_tokens,
+                        antigravity,
+                    ) {
                         // Grok identifies the model that produced this context sample in the prompt receipt.
                         if usage.context_tokens.is_some() {
                             let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
@@ -4983,7 +5320,11 @@ async fn acp_read_prompt_with_steer(
     if let Some(event) = update_state.finish_reply_text() {
         let _ = events.send(event).await;
     }
-    let outcome = if let (Ok(()), Some(watcher)) = (&outcome, outcome_watcher) {
+    let should_diagnose_trajectory = matches!(&outcome, Ok(()))
+        || outcome.as_ref().err().is_some_and(|err| {
+            antigravity && err.starts_with(super::super::errors::ACP_CONTENT_REFUSED_PREFIX)
+        });
+    let outcome = if let (true, Some(watcher)) = (should_diagnose_trajectory, outcome_watcher) {
         let error = tokio::task::spawn_blocking(move || watcher.diagnose_terminal_error())
             .await
             .ok()
@@ -5432,6 +5773,35 @@ fn antigravity_title_kind_allows_mcp(kind: Option<&str>) -> bool {
     }
 }
 
+fn antigravity_managed_tool_match(tool: &Value, tools: &HashSet<String>) -> bool {
+    if !antigravity_title_kind_allows_mcp(tool.get("kind").and_then(Value::as_str)) {
+        return false;
+    }
+    let raw_input = tool.get("rawInput").and_then(Value::as_object);
+    if raw_input.is_some_and(|input| input.get("CommandLine").and_then(Value::as_str).is_some()) {
+        return false;
+    }
+    let Some(title) = tool.get("title").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    let clean_title = title.strip_suffix('?').unwrap_or(title).trim();
+    if let Some(proxied_tool) = clean_title
+        .strip_prefix("MCP Tool ")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return raw_input.is_some_and(|input| {
+            input
+                .get("ServerName")
+                .and_then(Value::as_str)
+                .is_some_and(crate::mcp_protocol::is_server_name)
+                && input.get("ToolName").and_then(Value::as_str) == Some(proxied_tool)
+                && tools.contains(proxied_tool)
+        });
+    }
+    managed_tool_name(clean_title, tools)
+}
+
 fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
     crate::mcp_protocol::kivio_server_tool_name(name).is_some_and(|tool| tools.contains(tool))
 }
@@ -5481,12 +5851,7 @@ fn remember_managed_call(
         } else {
             calls.remove(&id);
         }
-    } else if (kivio_tools.antigravity
-        && antigravity_title_kind_allows_mcp(update.get("kind").and_then(Value::as_str))
-        && update
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(|title| managed_tool_name(title, tools)))
+    } else if (kivio_tools.antigravity && antigravity_managed_tool_match(&identity, tools))
         || managed_gemini_call_id(&id, tools)
     {
         calls.insert(id);
@@ -5524,12 +5889,8 @@ impl ManagedAcpTools {
             }
         }
         if self.antigravity
-            && antigravity_title_kind_allows_mcp(tool.get("kind").and_then(Value::as_str))
             && tool.get("toolName").or_else(|| tool.get("name")).is_none()
-            && tool
-                .get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|title| managed_tool_name(title, &self.names))
+            && antigravity_managed_tool_match(tool, &self.names)
         {
             return true;
         }
@@ -5853,7 +6214,11 @@ async fn handle_cursor_extension(
             Ok(SessionCommand::Steer { accepted, .. }) => {
                 let _ = accepted.send(false);
             }
-            Ok(SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. }) => {}
+            Ok(
+                SessionCommand::StopTask { .. }
+                | SessionCommand::StageCodexTurnOptions { .. }
+                | SessionCommand::StagePiTurnOptions { .. },
+            ) => {}
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 let _ = write_rpc_result(stdin, id, host_request_cancelled_result(method)).await;
@@ -6048,7 +6413,9 @@ pub fn spawn_acp_session_actor(mut session: AcpSession) -> crate::session::live:
                 }
                 SessionCommand::Cancel => {}
                 // ACP 无后台任务协议，忽略。
-                SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. } => {}
+                SessionCommand::StopTask { .. }
+                | SessionCommand::StageCodexTurnOptions { .. }
+                | SessionCommand::StagePiTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -10784,6 +11151,114 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
+    async fn acp_live_session_sends_session_close_when_advertised_and_keeps_declined_model() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("rpc-log.ndjson");
+        let script_path = dir.path().join("mock-acp-close.mjs");
+        let script = r#"
+import fs from 'node:fs'
+import readline from 'node:readline'
+
+const logPath = process.argv[2]
+const currentModel = 'model-a'
+function options() {
+  return [{
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: currentModel,
+    options: [
+      { value: 'model-a', name: 'Model A' },
+      { value: 'model-restricted', name: 'Model Restricted' },
+    ],
+  }]
+}
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  fs.appendFileSync(logPath, JSON.stringify({ method: req.method, params: req.params }) + '\n')
+  if (req.method === 'initialize') {
+    send({
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    })
+  } else if (req.method === 'session/new') {
+    send({ id: req.id, result: { sessionId: 'sess-close-1', configOptions: options() } })
+  } else if (req.method === 'session/set_config_option') {
+    // Decline switch to model-restricted by reporting model-a as currentValue.
+    send({ id: req.id, result: { configOptions: options() } })
+  } else if (req.method === 'session/prompt') {
+    send({ id: req.id, result: { stopReason: 'end_turn' } })
+  } else if (req.method === 'session/close') {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write mock acp close script");
+        let args = vec![
+            script_path.to_string_lossy().into_owned(),
+            log_path.to_string_lossy().into_owned(),
+        ];
+        let mut session = AcpSession::connect(
+            "hermes",
+            &node,
+            &args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock ACP");
+        assert!(session.supports_close);
+        assert_eq!(session.current_model.as_deref(), Some("model-a"));
+
+        let (_tx, mut control) = mpsc::channel(1);
+        let mut approvals = None;
+        let (etx, _erx) = mpsc::channel(8);
+        session
+            .run_turn(
+                "hi",
+                Some("model-restricted"),
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("turn succeeds");
+        assert_eq!(
+            session.current_model.as_deref(),
+            Some("model-a"),
+            "agent-kept model must not be overwritten by declined desired_model"
+        );
+
+        session.close().await;
+        let log = std::fs::read_to_string(&log_path).expect("read rpc log");
+        assert!(
+            log.contains("\"method\":\"session/close\"")
+                && log.contains("\"sessionId\":\"sess-close-1\""),
+            "expected session/close on close(), got: {log}"
+        );
+    }
+
+    #[tokio::test]
     async fn antigravity_cancel_drains_prompt_response_for_reuse_or_marks_lost_on_eof() {
         let kivio_tools = ManagedAcpTools::default();
 
@@ -11637,6 +12112,8 @@ pub async fn probe_acp_sessions(
 
     let cwd_text = cli_protocol_cwd(bin, cwd).to_string_lossy().into_owned();
     let mut sessions = Vec::new();
+    let mut seen_sessions = HashSet::new();
+    let mut seen_cursors = HashSet::new();
     let mut cursor: Option<String> = None;
     let mut next_id: u64 = 2;
     // 翻页上限：防止 agent 返回一个永不为空的游标把我们困在这里。
@@ -11656,6 +12133,9 @@ pub async fn probe_acp_sessions(
             if session_id.is_empty() {
                 return None;
             }
+            if !seen_sessions.insert(session_id.to_string()) {
+                continue;
+            }
             sessions.push(AcpSessionSummary {
                 session_id: session_id.to_string(),
                 cwd: item.get("cwd").and_then(Value::as_str).map(str::to_owned),
@@ -11674,7 +12154,14 @@ pub async fn probe_acp_sessions(
         }
         cursor = match result.get("nextCursor") {
             None | Some(Value::Null) => None,
-            Some(cursor) => Some(cursor.as_str()?.to_owned()),
+            Some(cursor) => {
+                let next = cursor.as_str()?.trim();
+                if next.is_empty() || !seen_cursors.insert(next.to_owned()) {
+                    None
+                } else {
+                    Some(next.to_owned())
+                }
+            }
         };
         if cursor.is_none() {
             break;

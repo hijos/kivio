@@ -2189,6 +2189,8 @@ where
             chat_credential
                 .as_ref()
                 .map(|credential| (credential.url.as_str(), credential.authorization.as_str())),
+            conversation.agent_runtime.external_sandbox.as_deref(),
+            conversation.agent_runtime.external_service_tier.as_deref(),
         )
         .await?;
         let forked = match session.fork_for_regenerate(&regenerate.visible_users).await {
@@ -2572,6 +2574,19 @@ where
                             )
                             .map(str::to_string),
                         mentions,
+                    },
+                )
+                .await;
+        }
+        if matches!(protocol, StreamFormat::PiRpc) {
+            let _ = control
+                .send(
+                    crate::external_agents::session::live::SessionCommand::StagePiTurnOptions {
+                        service_tier:
+                            crate::external_agents::providers::pi::normalize_pi_service_tier(
+                                conversation.agent_runtime.external_service_tier.as_deref(),
+                            )
+                            .map(str::to_string),
                     },
                 )
                 .await;
@@ -3041,6 +3056,7 @@ fn launch_config_for_turn(
     }
     if matches!(protocol, StreamFormat::PiRpc) {
         return LaunchConfig {
+            flags: crate::external_agents::providers::pi::normalize_pi_sandbox(sandbox).to_string(),
             instructions: instructions_hash.map(str::to_string),
             ..LaunchConfig::default()
         };
@@ -5061,6 +5077,8 @@ async fn connect_persistent_session(
                         resume_native.as_deref(),
                         imported_source.as_deref(),
                         mcp,
+                        sandbox,
+                        None,
                     )
                     .await?;
                     let native_id = session.session_id().to_string();
@@ -5489,8 +5507,13 @@ fn apply_unified_event(
                     )
                 })
             {
-                record.arguments = input.to_string();
+                let next_arguments = input.to_string();
+                let changed = record.arguments != next_arguments;
+                record.arguments = next_arguments;
                 record.structured_content = Some(input);
+                if changed {
+                    emit_chat_tool_record(app, run_id, record);
+                }
             }
         }
         UnifiedAgentEvent::ToolPartialOutput {

@@ -527,6 +527,27 @@ pub fn background_task_event(value: &Value) -> Option<UnifiedAgentEvent> {
             summary: task_progress_line(obj),
             tool_use_id: nonempty_str(obj, "tool_use_id"),
         }),
+        // 后台任务状态补丁（`SDKTaskUpdatedMessage`）：命令被后台化、描述更新或终止。
+        Some("task_updated") => {
+            let task_id = nonempty_str(obj, "task_id")?;
+            let patch = obj.get("patch").and_then(Value::as_object)?;
+            let status = nonempty_str(patch, "status");
+            let description = nonempty_str(patch, "description");
+            let summary = nonempty_str(patch, "summary").or_else(|| nonempty_str(patch, "error"));
+            let backgrounded = patch.get("is_backgrounded").and_then(Value::as_bool) == Some(true);
+            if status.is_none() && description.is_none() && summary.is_none() && !backgrounded {
+                return None;
+            }
+            Some(UnifiedAgentEvent::BackgroundTask {
+                task_id,
+                status: status.unwrap_or_else(|| "running".to_string()),
+                kind: None,
+                description,
+                summary,
+                tool_use_id: nonempty_str(patch, "tool_use_id")
+                    .or_else(|| nonempty_str(obj, "tool_use_id")),
+            })
+        }
         _ => None,
     }
 }
@@ -627,6 +648,52 @@ fn permission_denied_note(obj: &serde_json::Map<String, Value>) -> Option<String
     })
 }
 
+/// Extract a model fallback or organization model-restriction switch from a main-lane `system` frame.
+/// Returns `(from_model, effective_model, session_wide)`.
+pub(crate) fn extract_model_switch(value: &Value) -> Option<(String, String, bool)> {
+    let obj = value.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("system") || frame_lane(obj).is_some() {
+        return None;
+    }
+    match obj.get("subtype").and_then(Value::as_str) {
+        Some("informational") => {
+            let restriction = obj.get("model_restriction")?.as_object()?;
+            let from = nonempty_str(restriction, "requested_model")?;
+            let to = nonempty_str(restriction, "effective_model")?;
+            Some((from, to, true))
+        }
+        Some("model_refusal_fallback") => {
+            let from = nonempty_str(obj, "original_model")?;
+            let to = nonempty_str(obj, "fallback_model")?;
+            let session_wide = obj.get("scope").and_then(Value::as_str) != Some("local");
+            Some((from, to, session_wide))
+        }
+        Some("model_fallback") => {
+            let from = nonempty_str(obj, "original_model")?;
+            let to = nonempty_str(obj, "fallback_model")?;
+            Some((from, to, false))
+        }
+        _ => None,
+    }
+}
+
+/// Extract `{type:"fallback", from:{model}, to:{model}}` from an assistant content block.
+fn assistant_fallback_models(block: &Value) -> Option<(String, String)> {
+    if block.get("type").and_then(Value::as_str) != Some("fallback") {
+        return None;
+    }
+    let model_of = |key: &str| {
+        block
+            .get(key)
+            .and_then(|entry| entry.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some((model_of("from")?, model_of("to")?))
+}
+
 /// `model_fallback` / `model_refusal_fallback` / `model_refusal_no_fallback` → 状态行短句。
 /// 优先用 `original_model → fallback_model`（短、稳定），拒答无回退时用 CLI 的 `content`。
 fn model_fallback_note(obj: &serde_json::Map<String, Value>) -> Option<String> {
@@ -669,7 +736,8 @@ fn rate_limit_rejected_note(obj: &serde_json::Map<String, Value>) -> Option<Stri
     }
     let window = match info.get("rateLimitType").and_then(|v| v.as_str()) {
         Some("five_hour") => "5-hour limit",
-        Some("seven_day") | Some("seven_day_overage_included") => "weekly limit",
+        Some("seven_day") => "weekly limit",
+        Some("seven_day_overage_included") => "weekly Fable limit",
         Some("seven_day_opus") => "weekly Opus limit",
         Some("seven_day_sonnet") => "weekly Sonnet limit",
         Some("overage") => "extra usage limit",
@@ -1057,7 +1125,16 @@ fn claude_structured_patch(result: &Value, input_path: Option<&str>) -> Option<V
     if diff.is_empty() {
         return None;
     }
+    let is_new_file = result.get("type").and_then(Value::as_str) == Some("create");
     Some(match path {
+        Some(path) if is_new_file => {
+            json!({
+                "diff": format!(
+                    "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n{diff}"
+                ),
+                "filePath": path
+            })
+        }
         Some(path) => {
             json!({ "diff": format!("--- {path}\n+++ {path}\n{diff}"), "filePath": path })
         }
@@ -1101,12 +1178,134 @@ fn claude_result_block_error(block: &Value) -> bool {
         })
 }
 
+const STREAMED_TOOL_JSON_SCAN_LIMIT: usize = 2048;
+const STREAMED_TOOL_PREVIEW_KEYS: &[&str] = &[
+    "file_path",
+    "notebook_path",
+    "path",
+    "filename",
+    "fileName",
+    "command",
+    "cmd",
+    "script",
+    "pattern",
+    "glob",
+    "query",
+    "url",
+];
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract the first completed top-level display field from a streaming tool JSON buffer.
+/// Scans only depth-1 object keys up to `STREAMED_TOOL_JSON_SCAN_LIMIT` bytes.
+fn extract_streamed_tool_field(partial_json: &str) -> Option<(&'static str, String)> {
+    let bytes = partial_json.as_bytes();
+    let limit = bytes.len().min(STREAMED_TOOL_JSON_SCAN_LIMIT);
+    let mut i = 0;
+    while i < limit && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= limit || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    while i < limit {
+        while i < limit && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= limit {
+            return None;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let key_end = skip_json_string(bytes, i)?;
+            let raw_key = &partial_json[i + 1..key_end - 1];
+            let matched_key = STREAMED_TOOL_PREVIEW_KEYS
+                .iter()
+                .copied()
+                .find(|key| *key == raw_key);
+            i = key_end;
+            while i < limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= limit || bytes[i] != b':' {
+                return None;
+            }
+            i += 1;
+            while i < limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= limit {
+                return None;
+            }
+            if bytes[i] == b'"' {
+                let val_end = skip_json_string(bytes, i)?;
+                if let Some(key) = matched_key {
+                    if let Ok(value) = serde_json::from_str::<String>(&partial_json[i..val_end]) {
+                        if !value.trim().is_empty() {
+                            return Some((key, value));
+                        }
+                    }
+                }
+                i = val_end;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' => {
+                i = skip_json_string(bytes, i)?;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn can_preview_streamed_tool(name: &str) -> bool {
+    !is_claude_spawn_tool(name) && !crate::claude_todo::is_claude_todo_tool(name)
+}
+
 struct PendingContentBlock {
     block_type: String,
     id: Option<String>,
     name: Option<String>,
     input_json: String,
     input_value: Option<Value>,
+    early_emitted: bool,
+    early_input: Option<Value>,
+}
+
+struct StreamAttempt {
+    message_id: Option<String>,
+    text_chars: u32,
+    reasoning_chars: u32,
+    committed: bool,
+    abandoned: bool,
+    had_prior_text: bool,
 }
 
 /// 一条帧属于哪条**消息流**（"车道"）：主线，或某个 `Task` 子会话（sidechain）。
@@ -1225,6 +1424,9 @@ pub struct ClaudeStreamState {
     sidechain_progress: HashMap<String, SidechainProgress>,
     /// 已经报过的 `mcp_server_errors` 文案。init 每轮都发，同样的跳过只提示一次。
     last_mcp_errors_note: Option<String>,
+    /// 主线当前流式尝试；用于 `api_retry` 或静默重流时撤回上一轮未提交的残缺回答。
+    stream_attempt: Option<StreamAttempt>,
+    pending_attempt_start: bool,
 }
 
 impl ClaudeStreamState {
@@ -1307,15 +1509,120 @@ impl ClaudeStreamState {
         self.record_request_usage(None, parts, true, sink);
     }
 
+    fn begin_main_attempt(
+        &mut self,
+        message_id: Option<String>,
+        sink: &mut dyn FnMut(UnifiedAgentEvent),
+    ) {
+        let keep_abandoned = self.stream_attempt.as_ref().is_some_and(|attempt| {
+            attempt.abandoned
+                && (attempt.text_chars > 0 || attempt.reasoning_chars > 0)
+                && (attempt.message_id.is_none() || attempt.message_id != message_id)
+        });
+        if keep_abandoned {
+            self.pending_attempt_start = true;
+            return;
+        }
+        self.pending_attempt_start = false;
+        self.stream_attempt = Some(StreamAttempt {
+            message_id,
+            text_chars: 0,
+            reasoning_chars: 0,
+            committed: false,
+            abandoned: false,
+            had_prior_text: self.any_text_emitted,
+        });
+        sink(UnifiedAgentEvent::StreamAttemptStarted);
+    }
+
+    fn discard_active_attempt(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        let Some(attempt) = self.stream_attempt.take() else {
+            return;
+        };
+        self.pending_attempt_start = false;
+        if !attempt.committed && (attempt.text_chars > 0 || attempt.reasoning_chars > 0) {
+            self.any_text_emitted = attempt.had_prior_text;
+            sink(UnifiedAgentEvent::StreamAttemptDiscarded {
+                text_chars: attempt.text_chars,
+                reasoning_chars: attempt.reasoning_chars,
+            });
+        }
+    }
+
+    fn prepare_main_output(
+        &mut self,
+        current_message_id: Option<String>,
+        sink: &mut dyn FnMut(UnifiedAgentEvent),
+    ) {
+        let replace_abandoned = self.stream_attempt.as_ref().is_some_and(|attempt| {
+            attempt.abandoned
+                && !attempt.committed
+                && (attempt.text_chars > 0 || attempt.reasoning_chars > 0)
+                && (attempt.message_id.is_none() || attempt.message_id != current_message_id)
+        });
+        if replace_abandoned {
+            self.discard_active_attempt(sink);
+            self.begin_main_attempt(current_message_id, sink);
+        } else if self.pending_attempt_start {
+            self.begin_main_attempt(current_message_id, sink);
+        }
+    }
+
+    fn mark_attempt_committed(&mut self, message_id: Option<&str>) {
+        if let Some(attempt) = self.stream_attempt.as_mut() {
+            let matches = message_id.is_none()
+                || attempt.message_id.is_none()
+                || attempt.message_id.as_deref() == message_id;
+            if matches {
+                attempt.committed = true;
+                attempt.abandoned = false;
+            }
+        }
+    }
+
+    fn mark_attempt_abandoned(&mut self) {
+        if let Some(attempt) = self.stream_attempt.as_mut() {
+            if !attempt.committed && (attempt.text_chars > 0 || attempt.reasoning_chars > 0) {
+                attempt.abandoned = true;
+            }
+        }
+    }
+
     /// 发一段**正文**（模型回答 / 本地命令输出），并置位 per-turn 的 `any_text_emitted`。
     /// 系统提示类的 blockquote 不要走这里——它们不该抑制 A4 的 `result.result` 兜底。
     fn emit_text(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent), delta: String) {
         if delta.is_empty() {
             return;
         }
+        let message_id = self.lane(None).current_message_id.clone();
+        self.prepare_main_output(message_id, sink);
+        if let Some(attempt) = self.stream_attempt.as_mut() {
+            if !attempt.committed && !attempt.abandoned {
+                attempt.text_chars = attempt
+                    .text_chars
+                    .saturating_add(delta.chars().count() as u32);
+            }
+        }
         self.any_text_emitted = true;
         self.retry_status_seen = false;
         sink(UnifiedAgentEvent::TextDelta { delta });
+    }
+
+    fn emit_thinking(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent), delta: String) {
+        if delta.is_empty() {
+            return;
+        }
+        let message_id = self.lane(None).current_message_id.clone();
+        self.prepare_main_output(message_id, sink);
+        if let Some(attempt) = self.stream_attempt.as_mut() {
+            if !attempt.committed && !attempt.abandoned {
+                attempt.reasoning_chars = attempt
+                    .reasoning_chars
+                    .saturating_add(delta.chars().count() as u32);
+            }
+        }
+        self.retry_status_seen = false;
+        sink(UnifiedAgentEvent::ThinkingDelta { delta });
     }
 
     fn resolve_sidechain_root(&self, parent: &str) -> String {
@@ -1437,6 +1744,12 @@ impl ClaudeStreamState {
         input: Value,
         sink: &mut dyn FnMut(UnifiedAgentEvent),
     ) {
+        if self.pending_attempt_start {
+            self.stream_attempt = None;
+            self.pending_attempt_start = false;
+        } else {
+            self.mark_attempt_committed(None);
+        }
         if self.streamed_tool_use_ids.insert(id.clone()) {
             let path = input
                 .get("file_path")
@@ -1446,6 +1759,32 @@ impl ClaudeStreamState {
             self.tools.insert(id.clone(), (name.clone(), path));
             sink(UnifiedAgentEvent::ToolUse { id, name, input });
         }
+    }
+
+    fn update_streamed_tool_input(
+        &mut self,
+        id: String,
+        name: &str,
+        input: Value,
+        sink: &mut dyn FnMut(UnifiedAgentEvent),
+    ) {
+        let path = input
+            .get("file_path")
+            .or_else(|| input.get("notebook_path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.tools
+            .entry(id.clone())
+            .and_modify(|(_, existing_path)| {
+                if path.is_some() {
+                    *existing_path = path.clone();
+                }
+            })
+            .or_insert_with(|| (name.to_string(), path));
+        sink(UnifiedAgentEvent::ToolInputUpdated {
+            tool_use_id: id,
+            input,
+        });
     }
 
     fn emit_tool_result(
@@ -1466,6 +1805,12 @@ impl ClaudeStreamState {
         let result = result.unwrap_or(&Value::Null);
         let mut content = if is_claude_subagent_call(&name) {
             subagent_result_text(raw, Some(result))
+        } else if name == "WebFetch" {
+            result
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| claude_tool_text(raw.or(Some(block))))
         } else {
             claude_tool_text(raw.or(Some(block)))
         };
@@ -1483,11 +1828,9 @@ impl ClaudeStreamState {
             }
             "Bash" | "powershell" => {
                 let reported_exit = content.lines().next().and_then(|line| {
-                    line.trim()
-                        .strip_prefix("Exit code ")?
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
+                    let trimmed = line.trim();
+                    let rest = trimmed.strip_prefix("Error: ").unwrap_or(trimmed);
+                    rest.strip_prefix("Exit code ")?.trim().parse::<i64>().ok()
                 });
                 let streams = ["stdout", "stderr"]
                     .iter()
@@ -1636,16 +1979,23 @@ impl ClaudeStreamState {
                             sink(UnifiedAgentEvent::StatusNote { text });
                         }
                     }
-                    Some("informational")
-                        if obj
+                    Some("informational") => {
+                        if let Some((from, to, _)) = extract_model_switch(value) {
+                            self.resolved_model = Some(to.clone());
+                            let text = nonempty_str(obj, "message")
+                                .or_else(|| nonempty_str(obj, "content"))
+                                .unwrap_or_else(|| format!("model fallback · {from} → {to}"));
+                            sink(UnifiedAgentEvent::StatusNote { text });
+                        } else if obj
                             .get("level")
                             .and_then(Value::as_str)
-                            .is_some_and(|level| level != "info") =>
-                    {
-                        if let Some(text) =
-                            nonempty_str(obj, "message").or_else(|| nonempty_str(obj, "content"))
+                            .is_some_and(|level| level != "info")
                         {
-                            sink(UnifiedAgentEvent::StatusNote { text });
+                            if let Some(text) = nonempty_str(obj, "message")
+                                .or_else(|| nonempty_str(obj, "content"))
+                            {
+                                sink(UnifiedAgentEvent::StatusNote { text });
+                            }
                         }
                     }
                     // 客户端执行的斜杠命令（`/cost` `/usage` `/context` `/status` `/doctor`）的
@@ -1673,14 +2023,17 @@ impl ClaudeStreamState {
                     // **不注入气泡文案**：这类帧常在正文流式中途到达，TextDelta 会把正在
                     // 生成的句子拦腰截断（实测），失败与否面板已有展示，claude 的唤醒轮
                     // 也会口头汇报。
-                    Some("task_started") | Some("task_progress") | Some("task_notification") => {
+                    Some("task_started")
+                    | Some("task_progress")
+                    | Some("task_updated")
+                    | Some("task_notification") => {
                         if let Some(event) = background_task_event(value) {
                             sink(event);
                         }
                     }
-                    // 上游重试（429 / overloaded）→ 流状态行的瞬态短句，不进正文
-                    // （逐条 blockquote 插正文会把正在生成的回答打得支离破碎，实测被用户点名）。
+                    // 上游重试（429 / overloaded）→ 撤回未提交的残缺流式回答并挂流状态行。
                     Some("api_retry") => {
+                        self.discard_active_attempt(sink);
                         if let Some(retry) = api_retry_status(obj) {
                             self.retry_status_seen = true;
                             sink(UnifiedAgentEvent::RetryStatus { retry });
@@ -1688,10 +2041,13 @@ impl ClaudeStreamState {
                     }
                     // 本轮被切到了别的模型（2.1.287：主模型下线 / 无权限 / 529 / 拒答后重试）。
                     // CLI 自己带了一句 `content` 说明；不接的话用户看到的回答出自另一个模型却
-                    // 毫无察觉。走状态行，不进正文。
+                    // 毫无察觉。走状态行，不进正文，同时更新 `resolved_model` 供窗口分母匹配。
                     Some("model_fallback")
                     | Some("model_refusal_fallback")
                     | Some("model_refusal_no_fallback") => {
+                        if let Some((_, to, _)) = extract_model_switch(value) {
+                            self.resolved_model = Some(to);
+                        }
                         if let Some(text) = model_fallback_note(obj) {
                             sink(UnifiedAgentEvent::StatusNote { text });
                         }
@@ -1792,13 +2148,13 @@ impl ClaudeStreamState {
                             message: claude_permission_error(Some(detail)),
                         });
                     }
-                } else if let Some(kind) = error_kind {
+                } else if let Some(kind) = error_kind.as_deref() {
                     if kind == "authentication_failed" && api_status.is_none() {
                         self.pending_auth_error = true;
                     } else {
                         // 同一次失败常在多条 assistant 帧上重复出现，且 result 往往还会再报一次。
-                        if self.reported_assistant_errors.insert(kind.clone()) {
-                            if is_retryable_assistant_error(&kind) {
+                        if self.reported_assistant_errors.insert(kind.to_owned()) {
+                            if is_retryable_assistant_error(kind) {
                                 // CLI 还在 `api_retry`：挂状态行，不要钉 `stream_error`。
                                 // Do not replace an api_retry deadline with a duplicate error notice.
                                 if !self.retry_status_seen {
@@ -1806,7 +2162,7 @@ impl ClaudeStreamState {
                                         text: format!("retry · {kind}"),
                                     });
                                 }
-                            } else if let Some((fatal, message)) = assistant_error_report(&kind) {
+                            } else if let Some((fatal, message)) = assistant_error_report(kind) {
                                 if fatal {
                                     sink(UnifiedAgentEvent::Error { message });
                                 } else {
@@ -1817,11 +2173,19 @@ impl ClaudeStreamState {
                         }
                     }
                 }
+                let retryable_assistant_error = error_kind
+                    .as_deref()
+                    .is_some_and(is_retryable_assistant_error);
+                if !sidechain && retryable_assistant_error {
+                    self.mark_attempt_abandoned();
+                }
                 if let Some(message) = obj.get("message").and_then(|v| v.as_object()) {
+                    let message_id = message.get("id").and_then(Value::as_str);
+                    if !sidechain && !retryable_assistant_error {
+                        self.mark_attempt_committed(message_id);
+                    }
                     let streamed = self.lane(lane);
-                    let same_message = message
-                        .get("id")
-                        .and_then(Value::as_str)
+                    let same_message = message_id
                         .is_none_or(|id| Some(id) == streamed.current_message_id.as_deref());
                     let thinking_streamed = same_message && streamed.thinking_streamed;
                     let text_streamed = same_message && streamed.text_streamed;
@@ -1859,8 +2223,14 @@ impl ClaudeStreamState {
                                     if let Some(text) =
                                         block["thinking"].as_str().filter(|text| !text.is_empty())
                                     {
-                                        sink(UnifiedAgentEvent::ThinkingDelta {
-                                            delta: text.to_owned(),
+                                        self.emit_thinking(sink, text.to_owned());
+                                    }
+                                }
+                                Some("fallback") if !sidechain => {
+                                    if let Some((from, to)) = assistant_fallback_models(block) {
+                                        self.resolved_model = Some(to.clone());
+                                        sink(UnifiedAgentEvent::StatusNote {
+                                            text: format!("model fallback · {from} → {to}"),
                                         });
                                     }
                                 }
@@ -2071,6 +2441,8 @@ impl ClaudeStreamState {
                 self.emitted_tool_results.clear();
                 self.streamed_tool_use_ids.clear();
                 self.retry_status_seen = false;
+                self.stream_attempt = None;
+                self.pending_attempt_start = false;
                 // 车道是 per-turn 的：sidechain 随它的 `Task` 一起结束，主线的消息状态也会由
                 // 下一轮的 `message_start` 重建。不清的话常驻会话里每派一次子任务就多一条
                 // 永不回收的车道。
@@ -2140,6 +2512,9 @@ impl ClaudeStreamState {
                     .and_then(|v| v.get("id"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                if !sidechain {
+                    self.begin_main_attempt(message_id.clone(), sink);
+                }
                 let state = self.lane(lane);
                 state.text_streamed = false;
                 state.thinking_streamed = false;
@@ -2166,6 +2541,11 @@ impl ClaudeStreamState {
                     sink(UnifiedAgentEvent::Usage {
                         usage: usage_from_parts(self.turn_usage.clone()),
                     });
+                }
+            }
+            "message_stop" => {
+                if !sidechain {
+                    self.mark_attempt_abandoned();
                 }
             }
             // 输出是同一请求的更新快照，不是增量；子代理计费但不改变主线占用。
@@ -2213,22 +2593,46 @@ impl ClaudeStreamState {
                             .filter(|text| !text.is_empty())
                         {
                             self.lane(lane).thinking_streamed = true;
-                            sink(UnifiedAgentEvent::ThinkingDelta {
-                                delta: text.to_owned(),
-                            });
+                            self.emit_thinking(sink, text.to_owned());
                         }
                     }
                     _ => {}
                 }
+                let id = block.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let name = block
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let input_value = block.get("input").cloned();
+                let mut early_emitted = false;
+                let mut early_input = None;
+                if !sidechain && is_claude_tool_use(&block_type) {
+                    if let (Some(tool_id), Some(tool_name), Some(initial)) =
+                        (id.as_ref(), name.as_ref(), input_value.as_ref())
+                    {
+                        if !tool_id.is_empty()
+                            && can_preview_streamed_tool(tool_name)
+                            && initial.as_object().is_some_and(|map| !map.is_empty())
+                        {
+                            self.emit_tool_use(
+                                tool_id.clone(),
+                                tool_name.clone(),
+                                initial.clone(),
+                                sink,
+                            );
+                            early_emitted = true;
+                            early_input = Some(initial.clone());
+                        }
+                    }
+                }
                 let pending = PendingContentBlock {
                     block_type,
-                    id: block.get("id").and_then(|v| v.as_str()).map(str::to_string),
-                    name: block
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
+                    id,
+                    name,
                     input_json: String::new(),
-                    input_value: block.get("input").cloned(),
+                    input_value,
+                    early_emitted,
+                    early_input,
                 };
                 // sidechain 的块也照常记账（而不是丢弃）：不然它后续的 `input_json_delta`
                 // 会找不到宿主，一旦哪天要把子 agent 的动作渲染出来还得重来一遍。
@@ -2256,24 +2660,58 @@ impl ClaudeStreamState {
                             }
                             if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
                                 if !text.is_empty() {
-                                    self.retry_status_seen = false;
                                     self.lane(lane).thinking_streamed = true;
+                                    self.emit_thinking(sink, text.to_string());
                                 }
-                                sink(UnifiedAgentEvent::ThinkingDelta {
-                                    delta: text.to_string(),
-                                });
                             }
                         }
                         Some("input_json_delta") => {
                             let index = event.get("index").unwrap_or(&Value::Null).clone();
-                            let state = self.lane(lane);
-                            let key = state.block_key(&index);
-                            if let Some(block) = state.blocks.get_mut(&key) {
-                                if let Some(partial) =
-                                    delta.get("partial_json").and_then(|v| v.as_str())
-                                {
-                                    block.input_json.push_str(partial);
+                            let preview = {
+                                let state = self.lane(lane);
+                                let key = state.block_key(&index);
+                                if let Some(block) = state.blocks.get_mut(&key) {
+                                    if let Some(partial) =
+                                        delta.get("partial_json").and_then(|v| v.as_str())
+                                    {
+                                        block.input_json.push_str(partial);
+                                        if !sidechain
+                                            && !block.early_emitted
+                                            && is_claude_tool_use(&block.block_type)
+                                            && partial.contains('"')
+                                            && block.input_json.len().saturating_sub(partial.len())
+                                                < STREAMED_TOOL_JSON_SCAN_LIMIT
+                                        {
+                                            if let (Some(id), Some(name)) =
+                                                (block.id.as_ref(), block.name.as_ref())
+                                            {
+                                                if !id.is_empty() && can_preview_streamed_tool(name)
+                                                {
+                                                    extract_streamed_tool_field(&block.input_json)
+                                                        .map(|(field, value)| {
+                                                            let input = json!({ field: value });
+                                                            block.early_emitted = true;
+                                                            block.early_input = Some(input.clone());
+                                                            (id.clone(), name.clone(), input)
+                                                        })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
                                 }
+                            };
+                            if let Some((id, name, input)) = preview {
+                                self.emit_tool_use(id, name, input, sink);
                             }
                         }
                         _ => {}
@@ -2306,6 +2744,12 @@ impl ClaudeStreamState {
                     if let Some(parent) = lane {
                         let parent = parent.to_string();
                         self.push_sidechain_step(&parent, Some(&id), &name, &input, sink);
+                    }
+                    return;
+                }
+                if state.early_emitted {
+                    if state.early_input.as_ref() != Some(&input) {
+                        self.update_streamed_tool_input(id, &name, input, sink);
                     }
                     return;
                 }
@@ -2379,6 +2823,247 @@ mod tests {
             })
         );
         assert_eq!(result("list").1.unwrap()["tasks"][0]["subject"], "Test");
+    }
+
+    #[test]
+    fn failed_bash_result_extracts_exit_code_with_or_without_error_prefix() {
+        let events = run(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"false"}},{"type":"tool_use","id":"b2","name":"Bash","input":{"command":"exit 2"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":"Error: Exit code 1\nboom","is_error":true}],"tool_use_result":{"stdout":"","stderr":"boom"}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b2","content":"Exit code 2\nfail","is_error":true}],"tool_use_result":{"stdout":"","stderr":"fail"}}}"#,
+        ]);
+        let exit_of = |id: &str| {
+            events.iter().find_map(|event| match event {
+                UnifiedAgentEvent::ToolResult {
+                    tool_use_id,
+                    structured_content,
+                    is_error,
+                    ..
+                } if tool_use_id == id => Some((
+                    structured_content
+                        .as_ref()
+                        .and_then(|v| v.get("exitCode"))
+                        .and_then(Value::as_i64),
+                    *is_error,
+                )),
+                _ => None,
+            })
+        };
+        assert_eq!(exit_of("b1"), Some((Some(1), true)));
+        assert_eq!(exit_of("b2"), Some((Some(2), true)));
+    }
+
+    #[test]
+    fn webfetch_result_prefers_fetched_summary_and_new_file_write_marks_new_file_diff() {
+        let events = run(&[
+            r#"{"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"wf","name":"WebFetch","input":{"url":"https://example.com"}},
+                {"type":"tool_use","id":"wr","name":"Write","input":{"file_path":"src/new.rs"}}
+            ]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"wf","content":"{\"code\":200,\"bytes\":120,\"result\":\"Summary text\"}"}],"tool_use_result":{"code":200,"bytes":120,"url":"https://example.com","result":"Fetched summary text"}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"wr","content":"Created"}],"tool_use_result":{"type":"create","filePath":"src/new.rs","structuredPatch":[{"oldStart":0,"oldLines":0,"newStart":1,"newLines":1,"lines":["+fn main() {}"]}]}}}"#,
+        ]);
+        let wf = events
+            .iter()
+            .find_map(|event| match event {
+                UnifiedAgentEvent::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "wf" => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("WebFetch result");
+        assert_eq!(wf, "Fetched summary text");
+
+        let wr_diff = events
+            .iter()
+            .find_map(|event| match event {
+                UnifiedAgentEvent::ToolResult {
+                    tool_use_id,
+                    structured_content,
+                    ..
+                } if tool_use_id == "wr" => structured_content
+                    .as_ref()
+                    .and_then(|v| v.get("diff"))
+                    .and_then(Value::as_str),
+                _ => None,
+            })
+            .expect("Write diff");
+        assert!(wr_diff.starts_with("diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n"));
+    }
+
+    #[test]
+    fn streamed_tool_calls_emit_early_preview_then_update_with_full_input() {
+        let events = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-write","name":"Write","input":{}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"meta\":{\"path\":\"ignored\"},\"file_path\":\"src/lib.rs\""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":",\"content\":\"pub fn ok() {}\"}"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+            // Subagent and Todo tools stay deferred until content_block_stop so run_in_background/todos are intact.
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t-agent","name":"Agent","input":{}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"prompt\":\"hi\",\"run_in_background\":true}"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#,
+        ]);
+        let write_use = events.iter().find_map(|event| match event {
+            UnifiedAgentEvent::ToolUse { id, name, input } if id == "t-write" => {
+                Some((name.as_str(), input.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            write_use,
+            Some(("Write", json!({ "file_path": "src/lib.rs" })))
+        );
+
+        let write_updated = events.iter().find_map(|event| match event {
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "t-write" =>
+            {
+                Some(input.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            write_updated,
+            Some(json!({
+                "meta": { "path": "ignored" },
+                "file_path": "src/lib.rs",
+                "content": "pub fn ok() {}"
+            }))
+        );
+
+        let agent_use = events.iter().find_map(|event| match event {
+            UnifiedAgentEvent::ToolUse { id, input, .. } if id == "t-agent" => Some(input.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            agent_use,
+            Some(json!({ "prompt": "hi", "run_in_background": true }))
+        );
+    }
+
+    #[test]
+    fn in_turn_api_retry_and_silent_stream_retry_discard_abandoned_partial_reply() {
+        // 1) Explicit api_retry clears partial thinking + text immediately.
+        let retry_events = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"half "}}}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":5,"retry_delay_ms":1000,"error":"overloaded"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"complete"}}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"complete"}]}}"#,
+        ]);
+        assert!(retry_events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::StreamAttemptDiscarded {
+                text_chars: 5,
+                reasoning_chars: 3
+            }
+        )));
+
+        // 2) Silent retry (message_stop without assistant snapshot) withdraws stale text only when replacement text arrives.
+        let silent_retry = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"s1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"stale"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"s2"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fresh"}}}"#,
+            r#"{"type":"assistant","message":{"id":"s2","content":[{"type":"text","text":"fresh"}]}}"#,
+        ]);
+        let discard_pos = silent_retry
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    UnifiedAgentEvent::StreamAttemptDiscarded {
+                        text_chars: 5,
+                        reasoning_chars: 0
+                    }
+                )
+            })
+            .expect("abandoned attempt must be discarded");
+        let fresh_pos = silent_retry
+            .iter()
+            .position(
+                |event| matches!(event, UnifiedAgentEvent::TextDelta { delta } if delta == "fresh"),
+            )
+            .expect("fresh text");
+        assert!(discard_pos < fresh_pos);
+
+        // 3) Cut-off turn without replacement keeps the streamed partial text.
+        let cutoff = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"c1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming"}"#,
+        ]);
+        assert!(!cutoff
+            .iter()
+            .any(|event| matches!(event, UnifiedAgentEvent::StreamAttemptDiscarded { .. })));
+
+        // 4) Committed assistant message after message_stop is never discarded by the next message.
+        let committed = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"k1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"kept"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            r#"{"type":"assistant","message":{"id":"k1","content":[{"type":"text","text":"kept"}]}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"k2"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" next"}}}"#,
+        ]);
+        assert!(!committed
+            .iter()
+            .any(|event| matches!(event, UnifiedAgentEvent::StreamAttemptDiscarded { .. })));
+    }
+
+    #[test]
+    fn org_model_restriction_and_fallback_update_resolved_model_and_task_updated_emits_event() {
+        let events = run(&[
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5-6"}"#,
+            r#"{"type":"system","subtype":"informational","level":"warning","message":"Org restricts Opus","model_restriction":{"requested_model":"claude-opus-5-6","effective_model":"claude-sonnet-5-6"}}"#,
+            r#"{"type":"system","subtype":"task_updated","task_id":"bg-1","patch":{"status":"stopped","description":"dev server","is_backgrounded":true}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_overage_included","resetsAt":1}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"modelUsage":{"claude-opus-5-6":{"contextWindow":1000000},"claude-sonnet-5-6":{"contextWindow":200000}}}"#,
+        ]);
+        assert!(notes(&events).iter().any(|n| n == "Org restricts Opus"));
+        assert!(notes(&events)
+            .iter()
+            .any(|n| n == "weekly Fable limit reached"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::BackgroundTask {
+                task_id,
+                status,
+                description,
+                ..
+            } if task_id == "bg-1" && status == "stopped" && description.as_deref() == Some("dev server")
+        )));
+        let window = usages(&events)
+            .into_iter()
+            .find_map(|u| u.context_window_tokens);
+        assert_eq!(
+            window,
+            Some(200_000),
+            "modelUsage lookup must follow effective_model after restriction"
+        );
+    }
+
+    #[test]
+    fn assistant_fallback_block_updates_resolved_model_and_emits_status_note() {
+        let events = run(&[
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5-6"}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-sonnet-5-6"}},{"type":"text","text":"ok"}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"modelUsage":{"claude-opus-5-6":{"contextWindow":1000000},"claude-sonnet-5-6":{"contextWindow":200000}}}"#,
+        ]);
+        assert!(notes(&events)
+            .iter()
+            .any(|n| n == "model fallback · claude-opus-5-6 → claude-sonnet-5-6"));
+        let window = usages(&events)
+            .into_iter()
+            .find_map(|u| u.context_window_tokens);
+        assert_eq!(window, Some(200_000));
     }
 
     #[test]

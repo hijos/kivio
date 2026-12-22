@@ -88,6 +88,7 @@ async fn offline_replay_claude_recorded_approval_fails_closed_and_disconnect_kee
             handler: create_stream_handler(StreamFormat::ClaudeStreamJson),
             session_id: String::new(),
             active_model: None,
+            restricted_model_redirects: std::collections::HashMap::new(),
             active_permission_mode: crate::providers::claude::DEFAULT_PERMISSION_MODE.to_string(),
             active_effort: String::new(),
             stale_frames_left: 0,
@@ -111,6 +112,29 @@ async fn offline_replay_claude_recorded_approval_fails_closed_and_disconnect_kee
             assert!(matches!(session.classify_idle_stream_frame(&final_frame),
                 IdlePump::Side(IdleSideEffect::WakeMessage { text, model: Some(model), .. })
                     if text == "Background finished." && model == "claude-opus"));
+            // Monitor / ScheduleWakeup wakes arrive with a bare main-lane result (no origin)
+            // and must survive an interleaved sidechain system/init without dropping the reply.
+            for frame in [
+                json!({"type":"system","subtype":"init","model":"claude-sonnet-5-6"}),
+                json!({"type":"system","subtype":"init","parent_tool_use_id":"sub-1","model":"claude-haiku-5-5"}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"Monitor woke."}]}}),
+            ] {
+                assert!(matches!(
+                    session.classify_idle_stream_frame(&frame),
+                    IdlePump::Quiet
+                ));
+            }
+            let bare_wake = json!({"type":"result","subtype":"success","is_error":false});
+            assert!(matches!(
+                session.classify_idle_stream_frame(&bare_wake),
+                IdlePump::Side(IdleSideEffect::WakeMessage { text, model: Some(model), .. })
+                    if text == "Monitor woke." && model == "claude-sonnet-5-6"
+            ));
+            // A stray bare result outside any idle wake window stays dropped.
+            assert!(matches!(
+                session.classify_idle_stream_frame(&bare_wake),
+                IdlePump::Quiet
+            ));
         }
         let (events, mut output) = mpsc::channel(64);
         let (_commands, mut control) = mpsc::channel(8);

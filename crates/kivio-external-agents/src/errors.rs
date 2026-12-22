@@ -31,6 +31,7 @@ pub enum ExternalAgentErrorKind {
     InvalidHistory,
     Overloaded,
     DatabaseLocked,
+    DiskFull,
     RootPermissionMode,
     /// Handshake or turn timed out — usually slow network or an unresponsive CLI.
     Timeout,
@@ -145,12 +146,23 @@ fn has_quota_error(hay: &str) -> bool {
                 "budget_exhausted",
                 "subscription_sharing_usage_limit_exceeded",
                 "subscription_sharing_workplace_individual_usage_limit_exceeded",
+                "has reached their subscription sharing usage limit",
+                "apikeyspendlimitexceeded",
+                "projectspendlimitexceeded",
+                "organizationspendlimitexceeded",
+                "gatewayspendlimitexceeded",
                 "quota exhausted",
                 "quota_exhausted",
                 "quota exceeded",
                 "quota is exhausted",
                 "resource_exhausted",
                 "individual quota",
+                "third-party quota reached",
+                "weekly quota reached",
+                "usage limit reached",
+                "quota limit reached",
+                "you have exhausted your",
+                "prepaid balance is insufficient",
                 "ai credits balance is too low",
             ],
         )
@@ -188,6 +200,12 @@ fn detect_kind(
     {
         return ExternalAgentErrorKind::SessionInUse;
     }
+    if has_any(
+        &hay,
+        &["cyberpolicy", "biopolicy", "misalignmentpolicyviolation"],
+    ) {
+        return ExternalAgentErrorKind::ContentRefused;
+    }
     if hay.contains("validation_required") {
         ExternalAgentErrorKind::Auth
     } else if has_any(
@@ -203,6 +221,7 @@ fn detect_kind(
         &[
             "subscription_sharing_usage_limit_exceeded",
             "subscription_sharing_workplace_individual_usage_limit_exceeded",
+            "has reached their subscription sharing usage limit",
         ],
     ) {
         ExternalAgentErrorKind::Quota
@@ -212,6 +231,7 @@ fn detect_kind(
             "permission_error",
             "forbidden",
             "oauth_org_not_allowed",
+            "inferencehookdenied",
             "chatpass_v2_scope_not_authorized",
             "chatpass_v2_invalid_authorization_context",
             "subscription_sharing_unsupported_capability",
@@ -230,6 +250,12 @@ fn detect_kind(
             "invalid_encrypted_content",
             "invalid `signature` in `thinking` block",
             "thinking.signature: field required",
+            "corrupted thought signature",
+            "reason:invalid_media",
+            "unable to process input: the file or media data is empty, corrupted, or malformed",
+            "mediaresolve: request inline media budget exceeded",
+            "the audio input is too long",
+            ".audio_url': string too long",
         ],
     ) {
         ExternalAgentErrorKind::InvalidHistory
@@ -243,27 +269,57 @@ fn detect_kind(
         ],
     ) {
         ExternalAgentErrorKind::ContextOverflow
+    } else if has_any(
+        &hay,
+        &["no space left on device", "database or disk is full"],
+    ) {
+        ExternalAgentErrorKind::DiskFull
     } else if has_any(&hay, &["sqlite_busy", "database is locked"]) {
         ExternalAgentErrorKind::DatabaseLocked
-    } else if has_http_status(&hay, "529") || hay.contains("overloaded") {
+    } else if has_http_status(&hay, "529")
+        || has_any(
+            &hay,
+            &[
+                "overloaded",
+                "policycapacityunavailable",
+                "selected model is at capacity",
+            ],
+        )
+    {
         ExternalAgentErrorKind::Overloaded
     } else if has_rate_limit_error(&hay) || has_quota_error(&hay) {
         ExternalAgentErrorKind::Quota
     } else if has_api_key_error(&hay)
-        || hay.contains("authentication required")
-        || hay.contains("authentication expired")
-        || hay.contains("authentication failed")
-        || hay.contains("unauthorized")
-        || hay.contains("not logged in")
-        || hay.contains("please log in")
-        || hay.contains("please login")
-        || hay.contains("login required")
-        // claude 在 assistant 帧的 `error` 字段上用的是这两个机器码（不是自然语言），
-        // 见 `stream/claude.rs::assistant_error_report`。不认它们的话这类失败会落进
-        // Protocol，用户拿不到 `claude /login` 这条可操作提示。
-        || hay.contains("authentication_failed")
-        || hay.contains("missing credential")
-        || hay.contains("missing_credential")
+        || has_any(
+            &hay,
+            &[
+                "authentication required",
+                "authentication expired",
+                "authentication failed",
+                "unauthorized",
+                "not logged in",
+                "please log in",
+                "please login",
+                "login required",
+                "please reauthenticate",
+                "sign in with chatgpt",
+                "chatgpt authentication required",
+                "token_revoked",
+                "token_expired",
+                "token_invalidated",
+                "refresh token has expired",
+                "refresh token was already used",
+                "refresh token was revoked",
+                "access token could not be refreshed",
+                "authentication session could not be refreshed",
+                // claude 在 assistant 帧的 `error` 字段上用的是这两个机器码（不是自然语言），
+                // 见 `stream/claude.rs::assistant_error_report`。不认它们的话这类失败会落进
+                // Protocol，用户拿不到 `claude /login` 这条可操作提示。
+                "authentication_failed",
+                "missing credential",
+                "missing_credential",
+            ],
+        )
         || has_http_status(&hay, "401")
     {
         ExternalAgentErrorKind::Auth
@@ -307,7 +363,17 @@ fn has_any(hay: &str, needles: &[&str]) -> bool {
 }
 
 fn has_api_key_error(hay: &str) -> bool {
-    has_any(hay, &["no api key", "invalid_api_key", "invalid api key"])
+    has_any(
+        hay,
+        &[
+            "no api key",
+            "invalid_api_key",
+            "invalid api key",
+            "api_key_invalid",
+            "api_key_expired",
+            "api key not valid",
+        ],
+    )
 }
 
 pub fn validation_url_in_text(raw: &str) -> Option<&str> {
@@ -330,14 +396,18 @@ fn extract_validation_url(raw: &str) -> Option<String> {
 
 fn extract_quota_reset_hint(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
-    if let Some(pos) = lower.find("resets in ") {
-        let tail = &raw[pos + "Resets in ".len()..];
-        let end = tail
-            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == 'µ' || ch == 'μ'))
-            .unwrap_or(tail.len());
-        let duration = tail[..end].trim().trim_end_matches('.');
-        if !duration.is_empty() {
-            return Some(format!("{duration} 后"));
+    for prefix in ["resets in ", "retry after ", "reset after "] {
+        if let Some(pos) = lower.find(prefix) {
+            let tail = &raw[pos + prefix.len()..];
+            let end = tail
+                .find(|ch: char| {
+                    !(ch.is_ascii_alphanumeric() || ch == '.' || ch == 'µ' || ch == 'μ')
+                })
+                .unwrap_or(tail.len());
+            let duration = tail[..end].trim().trim_end_matches('.');
+            if !duration.is_empty() {
+                return Some(format!("{duration} 后"));
+            }
         }
     }
     if let Some(pos) = lower.find("resets at ") {
@@ -479,14 +549,42 @@ pub fn classify_with_delivery(
             "{name} 的上下文窗口已满。请使用 /compact 压缩对话，或开启新对话。"
         ),
         ExternalAgentErrorKind::InvalidHistory => {
-            if has_any(&format!("{raw}\n{stderr_tail}").to_ascii_lowercase(), &["invalid `signature`", "thinking.signature"]) {
+            let diagnostic = format!("{raw}\n{stderr_tail}").to_ascii_lowercase();
+            if has_any(
+                &diagnostic,
+                &[
+                    "invalid `signature`",
+                    "thinking.signature",
+                    "corrupted thought signature",
+                ],
+            ) {
                 format!("{name} 的历史思考块签名已失效。请开启新对话继续。")
+            } else if has_any(
+                &diagnostic,
+                &[
+                    "mediaresolve: request inline media budget exceeded",
+                    "the audio input is too long",
+                    ".audio_url': string too long",
+                ],
+            ) {
+                format!("{name} 当前对话历史中的媒体内容超出了单次请求上限，后续消息无法继续。请开启新对话继续。")
+            } else if has_any(
+                &diagnostic,
+                &[
+                    "reason:invalid_media",
+                    "unable to process input: the file or media data is empty, corrupted, or malformed",
+                ],
+            ) {
+                format!("{name} 当前对话历史中包含损坏或无效的媒体附件，后续消息无法继续。请开启新对话继续。")
             } else {
                 format!("{name} 无法读取原会话的加密历史。请开启新对话继续。")
             }
         }
         ExternalAgentErrorKind::Overloaded => format!("{name} 的上游服务暂时过载，请稍后重试。"),
         ExternalAgentErrorKind::DatabaseLocked => format!("{name} 的数据库暂时被锁定，请稍后重试。"),
+        ExternalAgentErrorKind::DiskFull => {
+            format!("{name} 所在磁盘空间不足，无法继续运行。请清理磁盘空间后重试。")
+        }
         ExternalAgentErrorKind::RootPermissionMode => format!(
             "{name} 不允许以 root 或 sudo 使用 `--dangerously-skip-permissions`。请以普通用户启动 CLI 后重试。"
         ),
@@ -637,6 +735,7 @@ pub fn is_non_retryable_error(raw: &str, agent_id: &str) -> bool {
                 | ExternalAgentErrorKind::PermissionDenied
                 | ExternalAgentErrorKind::ContextOverflow
                 | ExternalAgentErrorKind::InvalidHistory
+                | ExternalAgentErrorKind::DiskFull
                 | ExternalAgentErrorKind::RootPermissionMode
                 | ExternalAgentErrorKind::ContentRefused
         )
@@ -1231,5 +1330,100 @@ mod tests {
         assert_eq!(unknown.kind, ExternalAgentErrorKind::Protocol);
         assert!(unknown.user_message.contains("无法识别所选模型"));
         assert!(!unknown.user_message.contains("登录"));
+    }
+
+    #[test]
+    fn consolidated_cli_error_additions_classify_and_format_hints() {
+        use ExternalAgentErrorKind::*;
+
+        // CLIProxyAPI retry/reset after cooldown hints on 429.
+        let retry_after = classify("HTTP 429: retry after 45s.", None, "", "claude");
+        assert_eq!(retry_after.kind, Quota);
+        assert!(retry_after.user_message.contains("45s 后"));
+        let reset_after = classify("HTTP 429: reset after 2m30s", None, "", "claude");
+        assert_eq!(reset_after.kind, Quota);
+        assert!(reset_after.user_message.contains("2m30s 后"));
+
+        // Codex spend limits, capacity, policy refusals, rejected audio, and OAuth refresh failures.
+        for (raw, expected_kind, non_retryable) in [
+            ("apiKeySpendLimitExceeded: monthly cap", Quota, true),
+            ("organizationSpendLimitExceeded", Quota, true),
+            (
+                "User has reached their Subscription Sharing usage limit",
+                Quota,
+                true,
+            ),
+            ("policyCapacityUnavailable", Overloaded, false),
+            (
+                "Selected model is at capacity. Please try a different model.",
+                Overloaded,
+                false,
+            ),
+            ("misalignmentPolicyViolation: blocked", ContentRefused, true),
+            ("cyberPolicy: refused", ContentRefused, true),
+            (
+                "inferenceHookDenied: blocked by hook",
+                PermissionDenied,
+                true,
+            ),
+            (
+                "badRequest: The audio input is too long",
+                InvalidHistory,
+                true,
+            ),
+            (
+                "other: input[0].audio_url': string too long",
+                InvalidHistory,
+                true,
+            ),
+            ("refresh token has expired", Auth, true),
+            ("token_revoked: please reauthenticate", Auth, true),
+            ("ChatGPT authentication required", Auth, true),
+        ] {
+            let classified = classify(raw, None, "", "codex");
+            assert_eq!(classified.kind, expected_kind, "{raw}");
+            assert_eq!(is_non_retryable_error(raw, "codex"), non_retryable, "{raw}");
+        }
+
+        // Antigravity corrupted thought signature, quotas, API key invalid/expired, and disk full.
+        let sig = classify(
+            "Corrupted thought signature in history",
+            None,
+            "",
+            "antigravity",
+        );
+        assert_eq!(sig.kind, InvalidHistory);
+        assert!(sig.user_message.contains("思考块签名"));
+        assert!(is_non_retryable_error(
+            "Corrupted thought signature in history",
+            "antigravity"
+        ));
+
+        for quota_msg in [
+            "Third-party quota reached",
+            "Weekly quota reached",
+            "You have exhausted your daily allowance",
+            "Prepaid balance is insufficient",
+        ] {
+            let c = classify(quota_msg, None, "", "antigravity");
+            assert_eq!(c.kind, Quota, "{quota_msg}");
+            assert!(is_non_retryable_error(quota_msg, "antigravity"));
+        }
+
+        for key_msg in ["API_KEY_INVALID", "API_KEY_EXPIRED", "API key not valid"] {
+            let c = classify(key_msg, None, "", "antigravity");
+            assert_eq!(c.kind, Auth, "{key_msg}");
+            assert!(c.user_message.contains("API 密钥"), "{key_msg}");
+        }
+
+        for disk_msg in [
+            "write sqlite: no space left on device",
+            "sqlite error: database or disk is full",
+        ] {
+            let c = classify(disk_msg, Some(2), "", "antigravity");
+            assert_eq!(c.kind, DiskFull, "{disk_msg}");
+            assert!(c.user_message.contains("磁盘空间不足"), "{disk_msg}");
+            assert!(is_non_retryable_error(disk_msg, "antigravity"));
+        }
     }
 }

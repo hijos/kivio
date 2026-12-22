@@ -26,6 +26,8 @@ async fn offline_replay_recorded_pi_turn_emits_text_usage_and_delivery() {
                 resumed: false,
                 selection: PiSelection::default(),
                 default_selection: PiSelection::default(),
+                applied_service_tier: None,
+                staged_service_tier: None,
                 stderr_tail: Arc::new(Mutex::new(String::new())),
                 _stderr_task: tokio::spawn(async move {
                     let _ = stderr.await;

@@ -103,6 +103,16 @@ pub const CLAUDE: DelegationPolicy = DelegationPolicy {
     target_mode: Some("default"),
 };
 
+pub const PI: DelegationPolicy = DelegationPolicy {
+    default: Unrestricted,
+    selected: &[
+        ("approval-required", Prompted),
+        ("auto-accept-edits", Prompted),
+        ("full-access", Unrestricted),
+    ],
+    target_mode: Some("approval-required"),
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct DelegatedAgent<'a> {
     pub def: &'static RuntimeAgentDef,

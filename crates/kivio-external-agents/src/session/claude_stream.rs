@@ -689,6 +689,19 @@ fn control_error_response_line(request_id: &str, subtype: &str) -> String {
     )
 }
 
+/// Claude Code starts the next call of an assistant batch as soon as an earlier call moves to
+/// the background, so a foreground call with later unresolved calls in the same batch must stay
+/// in the foreground.
+fn has_later_call_in_batch(unresolved: &[(String, String)], tool_use_id: &str) -> bool {
+    let Some(pos) = unresolved.iter().position(|(id, _)| id == tool_use_id) else {
+        return false;
+    };
+    let batch = &unresolved[pos].1;
+    unresolved[pos + 1..]
+        .iter()
+        .any(|(_, other)| other == batch)
+}
+
 /// 这一帧是不是**新一轮的开始**（`system/init`）。
 ///
 /// 用来关闭取消之后的残帧抑制窗口。判据可自证：claude 的 `system/init` **每轮都发**，
@@ -741,9 +754,11 @@ pub struct ClaudeStreamJsonSession {
     /// claude 原生 session id：启动参数里的 `--session-id` / `--resume` 值，第一轮被
     /// `system/init` / `result` 实报的 `session_id` 覆盖（实测两者一致，覆盖只是求稳）。
     session_id: String,
-    /// 这个进程当前跑的模型（启动时来自 argv 的 `--model`，之后由 `set_model` 更新）。
-    /// `None` = 启动时没指定（CLI 用它自己的默认）。用来判断「本轮要不要发 `set_model`」。
+    /// 这个进程当前跑的模型（启动时来自 argv 的 `--model`，之后由 `set_model` 或组织模型限制/
+    /// 会话级回退更新）。`None` = 启动时没指定（CLI 用它自己的默认）。用来判断「本轮要不要发 `set_model`」。
     active_model: Option<String>,
+    /// 组织模型限制或会话级回退把请求模型映射到 CLI 实际运行的模型，避免后续轮次反复 `set_model` 失败重连。
+    restricted_model_redirects: std::collections::HashMap<String, String>,
     /// 当前会话实际生效的权限档位（启动来自 `--permission-mode`，后续随 `set_permission_mode`
     /// 与 `EnterPlanMode` 批准同步），用于会话内切档而无需重启 `claude` 进程。
     active_permission_mode: String,
@@ -835,6 +850,7 @@ impl ClaudeStreamJsonSession {
                 session_id: crate::providers::claude::claude_session_id_from_args(args)
                     .unwrap_or_default(),
                 active_model: crate::providers::claude::claude_model_from_args(args),
+                restricted_model_redirects: std::collections::HashMap::new(),
                 active_permission_mode: crate::providers::claude::claude_permission_mode_from_args(
                     args,
                 ),
@@ -916,11 +932,19 @@ impl ClaudeStreamJsonSession {
         control: &mut mpsc::Receiver<SessionCommand>,
         events: &mpsc::Sender<UnifiedAgentEvent>,
     ) -> Result<(), String> {
+        let effective = model
+            .map(str::trim)
+            .and_then(|selected| {
+                self.restricted_model_redirects
+                    .get(selected)
+                    .map(String::as_str)
+            })
+            .or(model);
         // Catalog id (claude-sonnet-5) → runtime id (settings/env mapped). active_model is
         // always runtime-space (seeded from launch argv which already went through resolve).
         let Some(runtime) = crate::session::claude_init::needs_set_model(
             self.active_model.as_deref(),
-            model.unwrap_or(""),
+            effective.unwrap_or(""),
         ) else {
             // Auto/empty, or already on the mapped runtime — no control request.
             return Ok(());
@@ -1011,7 +1035,10 @@ impl ClaudeStreamJsonSession {
                     let _ = done.send(Err("session busy".into()));
                 }
                 Ok(SessionCommand::StopTask { task_id }) => self.send_stop_task(&task_id).await,
-                Ok(SessionCommand::StageCodexTurnOptions { .. })
+                Ok(
+                    SessionCommand::StageCodexTurnOptions { .. }
+                    | SessionCommand::StagePiTurnOptions { .. },
+                )
                 | Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".into());
@@ -1098,6 +1125,8 @@ impl ClaudeStreamJsonSession {
 
         let mut pending_steer: Option<PendingClaudeSteer> = None;
         let mut foreground_agents = std::collections::HashSet::<String>::new();
+        let mut unresolved_tool_batches: Vec<(String, String)> = Vec::new();
+        let mut active_main_message_id: Option<String> = None;
         let mut superseded_inputs = std::collections::HashSet::<String>::new();
         let mut pending_segment_aborts = 0u32;
         let mut cancelled = false;
@@ -1127,6 +1156,9 @@ impl ClaudeStreamJsonSession {
             {
                 let mut wrote_request = false;
                 for tool_use_id in &foreground_agents {
+                    if has_later_call_in_batch(&unresolved_tool_batches, tool_use_id) {
+                        continue;
+                    }
                     if steer
                         .background
                         .values()
@@ -1242,7 +1274,10 @@ impl ClaudeStreamJsonSession {
                     let _ = self.stdin.write_all(line.as_bytes()).await;
                     let _ = self.stdin.flush().await;
                 }
-                Ok(SessionCommand::StageCodexTurnOptions { .. }) => {}
+                Ok(
+                    SessionCommand::StageCodexTurnOptions { .. }
+                    | SessionCommand::StagePiTurnOptions { .. },
+                ) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.reject_pending(&mut pending, APPROVAL_ABORTED_MESSAGE)
@@ -1343,11 +1378,22 @@ impl ClaudeStreamJsonSession {
                 }
             };
             if value["type"] == "system"
-                && value["subtype"] == "task_started"
-                && value["is_backgrounded"] == true
+                && ((value["subtype"] == "task_started" && value["is_backgrounded"] == true)
+                    || (value["subtype"] == "task_updated"
+                        && value["patch"]["is_backgrounded"] == true))
             {
-                if let Some(tool_id) = value.get("tool_use_id").and_then(Value::as_str) {
+                if let Some(tool_id) = value
+                    .pointer("/patch/tool_use_id")
+                    .or_else(|| value.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                {
                     foreground_agents.remove(tool_id);
+                }
+            }
+            if let Some((from, to, true)) = crate::stream::claude::extract_model_switch(&value) {
+                if from != to {
+                    self.active_model = Some(to.clone());
+                    self.restricted_model_redirects.insert(from, to);
                 }
             }
             if value["type"] == "control_response" {
@@ -1523,6 +1569,16 @@ impl ClaudeStreamJsonSession {
 
             // 轮次边界靠解析器的 `result` 计数判定：喂一行前后各取一次。这样既复用了唯一
             // 那份解析逻辑（spec 第 2 条），又不用为了找边界把同一行 JSON 再解析一遍。
+            if value.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                if let Some(message_id) = value
+                    .pointer("/event/message/id")
+                    .or_else(|| value.pointer("/message/id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    active_main_message_id = Some(message_id.to_string());
+                }
+            }
             let before = self.handler.completed_result_turns();
             let mut buf: Vec<UnifiedAgentEvent> = Vec::new();
             self.handler
@@ -1530,15 +1586,25 @@ impl ClaudeStreamJsonSession {
             for event in buf {
                 if value.get("parent_tool_use_id").is_none_or(Value::is_null) {
                     match &event {
-                        UnifiedAgentEvent::ToolUse { id, name, input }
+                        UnifiedAgentEvent::ToolUse { id, name, input } => {
+                            if let Some(batch) = active_main_message_id.as_ref() {
+                                if !unresolved_tool_batches
+                                    .iter()
+                                    .any(|(existing, _)| existing == id)
+                                {
+                                    unresolved_tool_batches.push((id.clone(), batch.clone()));
+                                }
+                            }
                             if matches!(name.as_str(), "Agent" | "Task")
                                 && input.get("run_in_background").and_then(Value::as_bool)
-                                    != Some(true) =>
-                        {
-                            foreground_agents.insert(id.clone());
+                                    != Some(true)
+                            {
+                                foreground_agents.insert(id.clone());
+                            }
                         }
                         UnifiedAgentEvent::ToolResult { tool_use_id, .. } => {
                             foreground_agents.remove(tool_use_id);
+                            unresolved_tool_batches.retain(|(id, _)| id != tool_use_id);
                         }
                         _ => {}
                     }
@@ -1687,9 +1753,21 @@ impl ClaudeStreamJsonSession {
     /// `read_idle_frame` 的 Stream 分支（纯同步）。
     fn classify_idle_stream_frame(&mut self, value: &Value) -> IdlePump {
         use crate::stream::claude as claude_stream;
-        // 唤醒轮收尾：把窗口里攒下的正文整段交出去，附上模型与真实用量（出处证明）。
-        if claude_stream::is_task_notification_result(value) {
-            if value["num_turns"] == 0 && value["result"].as_str().is_none_or(str::is_empty) {
+        let is_sidechain = value
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let is_main_result =
+            !is_sidechain && value.get("type").and_then(Value::as_str) == Some("result");
+        // 唤醒轮收尾：task-notification 唤醒轮，或已开场（`idle_handler.is_some()`）的
+        // Monitor / ScheduleWakeup / Cron 唤醒轮，把窗口里攒下的正文整段交出去。
+        if claude_stream::is_task_notification_result(value)
+            || (is_main_result && self.idle_handler.is_some())
+        {
+            if claude_stream::is_task_notification_result(value)
+                && value["num_turns"] == 0
+                && value["result"].as_str().is_none_or(str::is_empty)
+            {
                 // Task bookkeeping can arrive during another wake's reply.
                 if self.idle_wake_text.trim().is_empty() {
                     self.reset_idle_collector();
@@ -1706,7 +1784,17 @@ impl ClaudeStreamJsonSession {
                 .idle_wake_usage
                 .take()
                 .or_else(|| claude_stream::result_usage(value));
-            let text = text.trim().to_string();
+            let mut text = text.trim().to_string();
+            if text.is_empty() && value.get("is_error").and_then(Value::as_bool) != Some(true) {
+                if let Some(fallback) = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    text = fallback.to_string();
+                }
+            }
             if text.is_empty() {
                 return IdlePump::Quiet;
             }
@@ -1717,17 +1805,8 @@ impl ClaudeStreamJsonSession {
         if let Some(event) = claude_stream::background_task_event(value) {
             return IdlePump::Side(IdleSideEffect::Task(event));
         }
-        let obj = value.as_object();
-        let kind = obj
-            .and_then(|o| o.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let subtype = obj
-            .and_then(|o| o.get("subtype"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        // 唤醒轮开场：打开收集窗口。init 每轮都发且先于任何正文（实测，见模块头）。
-        if kind == "system" && subtype == "init" {
+        // 唤醒轮开场：打开收集窗口。只认主线 init（sidechain init 不得冲掉正在收集的唤醒正文）。
+        if frame_starts_a_turn(value) {
             let mut handler = create_stream_handler(StreamFormat::ClaudeStreamJson);
             handler.handle_value(value, &mut |_| {});
             self.idle_handler = Some(handler);
@@ -1947,7 +2026,8 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                 SessionCommand::StopTask { task_id } => {
                     session.send_stop_task(&task_id).await;
                 }
-                SessionCommand::StageCodexTurnOptions { .. } => {}
+                SessionCommand::StageCodexTurnOptions { .. }
+                | SessionCommand::StagePiTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -3233,6 +3313,56 @@ mod tests {
         assert!(!is_missing_session_error(
             "No message found with message.uuid of: abc"
         ));
+    }
+
+    #[test]
+    fn steering_does_not_background_calls_with_later_unresolved_siblings_in_same_batch() {
+        let unresolved = vec![
+            ("call-1".to_string(), "msg-a".to_string()),
+            ("call-2".to_string(), "msg-a".to_string()),
+            ("call-3".to_string(), "msg-b".to_string()),
+        ];
+        assert!(has_later_call_in_batch(&unresolved, "call-1"));
+        assert!(!has_later_call_in_batch(&unresolved, "call-2"));
+        assert!(!has_later_call_in_batch(&unresolved, "call-3"));
+        assert!(!has_later_call_in_batch(&unresolved, "unknown"));
+    }
+
+    #[test]
+    fn extract_model_switch_distinguishes_session_wide_restrictions_from_local_fallbacks() {
+        let restriction = frame(
+            r#"{"type":"system","subtype":"informational","model_restriction":{"requested_model":"claude-opus-5-6","effective_model":"claude-sonnet-5-6"}}"#,
+        );
+        assert_eq!(
+            crate::stream::claude::extract_model_switch(&restriction),
+            Some((
+                "claude-opus-5-6".to_string(),
+                "claude-sonnet-5-6".to_string(),
+                true
+            ))
+        );
+        let local_refusal = frame(
+            r#"{"type":"system","subtype":"model_refusal_fallback","scope":"local","original_model":"claude-opus-5-6","fallback_model":"claude-sonnet-5-6"}"#,
+        );
+        assert_eq!(
+            crate::stream::claude::extract_model_switch(&local_refusal),
+            Some((
+                "claude-opus-5-6".to_string(),
+                "claude-sonnet-5-6".to_string(),
+                false
+            ))
+        );
+        let session_refusal = frame(
+            r#"{"type":"system","subtype":"model_refusal_fallback","original_model":"claude-opus-5-6","fallback_model":"claude-sonnet-5-6"}"#,
+        );
+        assert_eq!(
+            crate::stream::claude::extract_model_switch(&session_refusal),
+            Some((
+                "claude-opus-5-6".to_string(),
+                "claude-sonnet-5-6".to_string(),
+                true
+            ))
+        );
     }
 }
 

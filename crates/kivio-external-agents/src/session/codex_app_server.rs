@@ -86,11 +86,15 @@ async fn write_rpc_error(
 fn codex_initialize_params() -> Value {
     json!({
         "clientInfo": { "name": "kivio", "title": "kivio", "version": "0" },
-        // `runtimeWorkspaceRoots` / command `additionalPermissions` are experimental.
-        // Without this flag app-server strips them, so agreeing to a permission card
-        // never materializes `:workspace_roots` and the model reports the workspace
-        // as still locked.
-        "capabilities": { "experimentalApi": true },
+        // `runtimeWorkspaceRoots` / command `additionalPermissions` / `humanCommand` are experimental.
+        // Without `experimentalApi` app-server strips them, so agreeing to a permission card
+        // never materializes `:workspace_roots` and the model reports the workspace as still locked.
+        // Suppress `turn/diff/updated` because Kivio renders diffs from `fileChange` items.
+        "capabilities": {
+            "experimentalApi": true,
+            "requiredHumanApproval": true,
+            "optOutNotificationMethods": ["turn/diff/updated"],
+        },
     })
 }
 
@@ -191,8 +195,11 @@ fn build_codex_thread_params_with_instructions(
 /// surfaces to the model as "user rejected MCP tool call". The timeout covers the server's
 /// own 620 s tool limit instead of Codex's 60 s default.
 fn codex_thread_config(mcp: Option<(&str, &str)>) -> Value {
-    let mut config =
-        json!({ "tools.update_plan.enabled": true, "mcp_optional_startup_grace_ms": 10_000 });
+    let mut config = json!({
+        "tools.update_plan.enabled": true,
+        "mcp_optional_startup_grace_ms": 10_000,
+        "features.concurrent_reasoning_summaries": true,
+    });
     if let Some((url, authorization)) = mcp {
         config[format!("mcp_servers.{}", crate::mcp_protocol::SERVER_NAME)] = json!({
             "enabled": true,
@@ -287,7 +294,11 @@ fn is_codex_tool_approval(method: &str) -> bool {
 /// and the grant have `network.enabled = true`; a boolean `true` does not count.
 /// Empty object grants nothing.
 fn granted_codex_permissions(params: &Value) -> Value {
-    let mut permissions = params.get("permissions").cloned().unwrap_or(json!({}));
+    let mut permissions = params
+        .get("permissions")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let network_enabled = matches!(permissions.get("network"), Some(Value::Bool(true)))
         || permissions.pointer("/network/enabled") == Some(&Value::Bool(true))
         || matches!(
@@ -332,6 +343,10 @@ fn approval_response(method: &str, params: &Value, for_session: bool) -> Option<
 /// (`kind: writeStdin`) only offer `accept` / `cancel`. Falls back to the other accept form
 /// only when the preferred one is not offered, otherwise the turn would stall.
 fn approve_decision(params: &Value, for_session: bool) -> &'static str {
+    // Managed `humanCommand` checkpoints only accept one-time decisions (`accept`/`decline`/`cancel`).
+    if json_str(params, "kind") == Some("humanCommand") {
+        return "accept";
+    }
     let offered = params
         .get("availableDecisions")
         .and_then(|v| v.as_array())
@@ -423,17 +438,28 @@ fn approval_ask_from_params(method: &str, id: &Value, params: &Value) -> Approva
                 "changes": params.get("changes").or_else(|| params.get("fileChanges")),
             }),
         ),
-        "item/permissions/requestApproval" => (
-            // Not Bash: a prior 「总是允许」Bash must not swallow workspace grants,
-            // and the card copy has to say this is a workspace / environment grant.
-            "request_permissions",
-            json!({
-                "reason": json_str(params, "reason").unwrap_or("请求工作区 / 执行环境权限"),
-                "cwd": params.get("cwd").cloned().unwrap_or(Value::Null),
-                "environmentId": params.get("environmentId").cloned().unwrap_or(Value::Null),
-                "permissions": params.get("permissions").cloned().unwrap_or(json!({})),
-            }),
-        ),
+        "item/permissions/requestApproval" => {
+            let permissions = params
+                .get("permissions")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let reason = json_str(params, "reason")
+                .map(str::to_owned)
+                .or_else(|| codex_permissions_summary(&permissions))
+                .unwrap_or_else(|| "请求工作区 / 执行环境权限".to_string());
+            (
+                // Not Bash: a prior 「总是允许」Bash must not swallow workspace grants,
+                // and the card copy has to say this is a workspace / environment grant.
+                "request_permissions",
+                json!({
+                    "reason": reason,
+                    "cwd": params.get("cwd").cloned().unwrap_or(Value::Null),
+                    "environmentId": params.get("environmentId").cloned().unwrap_or(Value::Null),
+                    "permissions": permissions,
+                }),
+            )
+        }
         _ => ("Bash", params.clone()),
     };
     ApprovalAsk {
@@ -445,6 +471,77 @@ fn approval_ask_from_params(method: &str, id: &Value, params: &Value) -> Approva
         requires_manual_approval: false,
         permission_suggestions: None,
     }
+}
+
+fn codex_filesystem_path_label(path: &Value) -> Option<String> {
+    match json_str(path, "type") {
+        Some("path") => json_str(path, "path").map(str::to_owned),
+        Some("glob_pattern") => json_str(path, "pattern").map(str::to_owned),
+        Some("special") => {
+            let special = path.get("value")?;
+            Some(match json_str(special, "kind")? {
+                "root" => "/ (entire filesystem)".to_string(),
+                "slash_tmp" => "/tmp".to_string(),
+                "tmpdir" => "temporary directory".to_string(),
+                "minimal" => "minimal system paths".to_string(),
+                "project_roots" => match json_str(special, "subpath") {
+                    Some(subpath) => format!("project roots/{subpath}"),
+                    None => "project roots".to_string(),
+                },
+                "unknown" => match (json_str(special, "path"), json_str(special, "subpath")) {
+                    (Some(base), Some(sub)) => format!("{base}/{sub}"),
+                    (Some(base), None) => base.to_string(),
+                    (None, Some(sub)) => sub.to_string(),
+                    (None, None) => "unknown path".to_string(),
+                },
+                other => other.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn codex_permissions_summary(permissions: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut push_unique = |line: String| {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    if let Some(fs) = permissions.get("fileSystem") {
+        for access in ["read", "write"] {
+            for path in fs
+                .get(access)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                push_unique(format!("{access} {path}"));
+            }
+        }
+        for entry in fs
+            .get("entries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(access), Some(label)) = (
+                json_str(entry, "access"),
+                entry.get("path").and_then(codex_filesystem_path_label),
+            ) {
+                push_unique(format!("{access} {label}"));
+            }
+        }
+    }
+    if matches!(permissions.get("network"), Some(Value::Bool(true)))
+        || permissions.pointer("/network/enabled") == Some(&Value::Bool(true))
+    {
+        push_unique("network".to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Outcome of mapping one app-server notification. Failed turns must bubble as `Err` so
@@ -654,8 +751,26 @@ fn map_codex_notification(
                     turn_state.compaction_item = item_id(item);
                     turn_state.recount = None;
                 } else {
-                    emit_thread_item(item, emitted_tools, turn_state, sink, false);
+                    emit_thread_item(
+                        item,
+                        json_str(params, "threadId"),
+                        emitted_tools,
+                        turn_state,
+                        sink,
+                        false,
+                    );
                 }
+            }
+        }
+        "item/mcpToolCall/progress" => {
+            if let (Some(id), Some(message)) =
+                (json_str(params, "itemId"), json_str(params, "message"))
+            {
+                turn_state.retry_started = None;
+                sink(UnifiedAgentEvent::ToolPartialOutput {
+                    tool_use_id: id.to_string(),
+                    output: message.to_string(),
+                });
             }
         }
         "item/completed" => {
@@ -719,6 +834,7 @@ fn map_codex_notification(
                     };
                     emit_thread_item(
                         completed_item.as_ref().unwrap_or(item),
+                        json_str(params, "threadId"),
                         emitted_tools,
                         turn_state,
                         sink,
@@ -734,11 +850,19 @@ fn map_codex_notification(
                 Some("denied" | "timedOut" | "aborted")
             ) {
                 let text = json_str(review, "rationale")
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or("Codex approval review did not authorize the action.");
-                sink(UnifiedAgentEvent::StatusNote {
-                    text: text.to_owned(),
-                });
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        params
+                            .get("action")
+                            .and_then(codex_auto_review_action_summary)
+                            .map(|action| {
+                                format!("Codex approval review did not authorize {action}.")
+                            })
+                    })
+                    .unwrap_or_else(|| {
+                        "Codex approval review did not authorize the action.".to_owned()
+                    });
+                sink(UnifiedAgentEvent::StatusNote { text });
             }
         }
         "hook/completed" => {
@@ -801,10 +925,15 @@ fn map_codex_notification(
             }
         }
         "model/rerouted" => {
-            if let Some(to) = params.get("toModel").and_then(Value::as_str) {
-                sink(UnifiedAgentEvent::StatusNote {
-                    text: format!("已改道到 {to}"),
-                });
+            if let Some(to) = json_str(params, "toModel") {
+                let from = json_str(params, "fromModel");
+                if from != Some(to) {
+                    let text = match from {
+                        Some(from) => format!("已改道：{from} → {to}"),
+                        None => format!("已改道到 {to}"),
+                    };
+                    sink(UnifiedAgentEvent::StatusNote { text });
+                }
             }
         }
         "thread/name/updated" => {
@@ -912,6 +1041,53 @@ fn map_codex_notification(
                 };
                 sink(UnifiedAgentEvent::StatusNote {
                     text: text.chars().take(200).collect(),
+                });
+            }
+        }
+        "warning"
+        | "guardianWarning"
+        | "modelProvider/authRecoveryStarted"
+        | "modelProvider/authRecoveryCompleted" => {
+            if let Some(message) = json_str(params, "message") {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: head_chars(message, 200),
+                });
+            }
+        }
+        "windows/worldWritableWarning" => {
+            let failed = params.get("failedScan").and_then(Value::as_bool) == Some(true);
+            let samples: Vec<&str> = params
+                .get("samplePaths")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .take(3)
+                .collect();
+            if !samples.is_empty() || failed {
+                let extra = params
+                    .get("extraCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let text = if !samples.is_empty() {
+                    if extra > 0 {
+                        format!(
+                            "Windows sandbox world-writable paths: {} (+{extra} more)",
+                            samples.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Windows sandbox world-writable paths: {}",
+                            samples.join(", ")
+                        )
+                    }
+                } else {
+                    "Windows sandbox world-writable path scan failed.".to_string()
+                };
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: head_chars(&text, 200),
                 });
             }
         }
@@ -1155,43 +1331,113 @@ fn mid_turn_error_status_note(raw: &str) -> String {
     }
 }
 
+fn codex_auto_review_action_summary(action: &Value) -> Option<String> {
+    match json_str(action, "type")? {
+        "command" => json_str(action, "command").map(str::to_owned),
+        "execve" => {
+            let argv: Vec<&str> = action
+                .get("argv")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !argv.is_empty() {
+                Some(argv.join(" "))
+            } else {
+                json_str(action, "program").map(str::to_owned)
+            }
+        }
+        "writeStdin" => Some(match json_str(action, "processId") {
+            Some(pid) => format!("send input to terminal {pid}"),
+            None => "send input to terminal".to_string(),
+        }),
+        "applyPatch" => {
+            let files: Vec<&str> = action
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            Some(match files.as_slice() {
+                [only] => format!("apply_patch touching {only}"),
+                _ => format!("apply_patch touching {} files", files.len()),
+            })
+        }
+        "networkAccess" => {
+            json_str(action, "target").map(|target| format!("network access to {target}"))
+        }
+        "mcpToolCall" => {
+            let tool = json_str(action, "toolName").unwrap_or("tool");
+            let server = json_str(action, "connectorName")
+                .or_else(|| json_str(action, "server"))
+                .unwrap_or("MCP");
+            Some(format!("MCP {tool} on {server}"))
+        }
+        "requestPermissions" => Some(match json_str(action, "reason") {
+            Some(reason) => format!("permission request: {reason}"),
+            None => "permission request".to_string(),
+        }),
+        _ => None,
+    }
+}
+
 /// `account/rateLimits/updated` (sparse snapshot): only speaks up once a limit is actually
-/// reached (`rateLimitReachedType` set), naming the window that is full and when it resets —
+/// reached (`rateLimitReachedType` set or `spendControlReached`), naming when it resets —
 /// the turn error alone says "usage limit" without telling the user how long to wait.
 fn codex_rate_limit_reached_note(params: &Value) -> Option<String> {
     let limits = params.get("rateLimits")?;
-    let reached = limits.get("rateLimitReachedType")?.as_str()?;
-    if reached.contains("credits_depleted") {
+    let reached = limits
+        .get("rateLimitReachedType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spend_control_reached =
+        limits.get("spendControlReached").and_then(Value::as_bool) == Some(true);
+    if reached.is_none() && !spend_control_reached {
+        return None;
+    }
+    if reached.is_some_and(|r| r.contains("credits_depleted")) {
         return Some("credits depleted".to_string());
     }
-    let full = ["primary", "secondary"]
+    let mut reset_at = ["primary", "secondary"]
         .iter()
         .filter_map(|key| limits.get(*key))
         .filter(|w| w.get("usedPercent").and_then(Value::as_i64).unwrap_or(0) >= 100)
-        .max_by_key(|w| w.get("resetsAt").and_then(Value::as_i64).unwrap_or(0));
+        .filter_map(|w| w.get("resetsAt").and_then(Value::as_i64))
+        .max();
+    if let Some(individual) = limits.get("individualLimit").filter(|v| v.is_object()) {
+        let exhausted = individual
+            .get("remainingPercent")
+            .and_then(Value::as_f64)
+            .is_some_and(|pct| pct <= 0.0);
+        if exhausted {
+            if let Some(at) = individual.get("resetsAt").and_then(Value::as_i64) {
+                reset_at = Some(reset_at.map_or(at, |prev| prev.max(at)));
+            }
+        }
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let reset = full
-        .and_then(|w| w.get("resetsAt").and_then(Value::as_i64))
-        .filter(|at| *at > now)
-        .map(|at| {
-            let mins = (at - now + 59) / 60;
-            match (mins / 1440, (mins % 1440) / 60, mins % 60) {
-                (0, 0, m) => format!("{m}m"),
-                (0, h, m) => format!("{h}h {m}m"),
-                (d, h, _) => format!("{d}d {h}h"),
-            }
-        });
+    let reset = reset_at.filter(|at| *at > now).map(|at| {
+        let mins = (at - now + 59) / 60;
+        match (mins / 1440, (mins % 1440) / 60, mins % 60) {
+            (0, 0, m) => format!("{m}m"),
+            (0, h, m) => format!("{h}h {m}m"),
+            (d, h, _) => format!("{d}d {h}h"),
+        }
+    });
     Some(match reset {
         Some(wait) => format!("usage limit reached · resets in {wait}"),
         None => "usage limit reached".to_string(),
     })
 }
 
-/// Fold `codexErrorInfo` (string variant or tagged object) into the message so retry
-/// classification can see `UsageLimitExceeded` even when `message` is generic.
+/// Fold `codexErrorInfo` (string variant or tagged object) and misalignment details into the
+/// message so retry classification can see `UsageLimitExceeded` even when `message` is generic.
 fn codex_error_message(error: &Value) -> String {
     let err = error.get("error").unwrap_or(error);
     let message = json_str(err, "message").map(str::trim).unwrap_or("");
@@ -1202,6 +1448,16 @@ fn codex_error_message(error: &Value) -> String {
         ("", Some(details)) => details.to_owned(),
         (message, Some(details)) => format!("{message} ({details})"),
         (message, None) => message.to_owned(),
+    };
+    let misalignment_detail = err
+        .pointer("/misalignment/detailedExplanation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty() && !message.contains(*detail));
+    let message = match (message, misalignment_detail) {
+        (msg, None) => msg,
+        (msg, Some(detail)) if msg.is_empty() => detail.to_owned(),
+        (msg, Some(detail)) => format!("{msg} ({detail})"),
     };
     let info = match err.get("codexErrorInfo") {
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -1239,6 +1495,7 @@ pub fn codex_message_phase(
 
 fn emit_thread_item(
     item: &serde_json::Map<String, Value>,
+    own_thread_id: Option<&str>,
     emitted_tools: &mut HashSet<String>,
     turn_state: &mut CodexTurnState,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
@@ -1522,7 +1779,9 @@ fn emit_thread_item(
         Some("collabToolCall") | Some("collabAgentToolCall") => {
             emit_collab_tool_call(item, emitted_tools, sink, include_result);
         }
-        Some("subAgentActivity") => emit_subagent_activity(item, emitted_tools, sink),
+        Some("subAgentActivity") => {
+            emit_subagent_activity(item, own_thread_id, emitted_tools, sink)
+        }
         // `/review` 进出审查模式（0.160 `enteredReviewMode` / `exitedReviewMode {review}`）。
         // 退出那一项带的是审查结论本身，丢掉的话 `/review` 跑完界面上什么都没有。
         Some("exitedReviewMode") if include_result => {
@@ -1677,28 +1936,57 @@ fn file_change_input(item: &serde_json::Map<String, Value>) -> Value {
     })
 }
 
+fn quote_git_patch_path(path: &str) -> String {
+    let needs_quote = path.is_empty()
+        || path
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\\'));
+    if needs_quote {
+        json!(path).to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 fn file_change_diff(old_path: &str, new_path: &str, operation: &str, diff: &str) -> String {
-    let diff = match diff.rsplit_once("\n\nMoved to: ") {
-        Some((patch, destination)) if old_path != new_path && destination == new_path => patch,
-        _ => diff,
+    // Only an update carries Codex's `Moved to:` marker; raw add/delete contents may end in it.
+    let diff = if operation == "edit" {
+        match diff.rsplit_once("\n\nMoved to: ") {
+            Some((patch, destination)) if old_path != new_path && destination == new_path => patch,
+            _ => diff,
+        }
+    } else {
+        diff
     };
     if operation == "edit" && diff.starts_with("diff --git ") {
         return diff.to_string();
     }
     let old = json!(format!("a/{old_path}"));
     let new = json!(format!("b/{new_path}"));
-    let header = format!("diff --git {old} {new}\n");
+    // Without Git's rename headers, diff viewers show a move as an edit of the new path.
+    let rename = if operation == "edit" && old_path != new_path {
+        let has_hunk = diff.lines().any(|line| line.starts_with("@@"));
+        let similarity = if has_hunk { 0 } else { 100 };
+        format!(
+            "similarity index {similarity}%\nrename from {}\nrename to {}\n",
+            quote_git_patch_path(old_path),
+            quote_git_patch_path(new_path),
+        )
+    } else {
+        String::new()
+    };
+    let header = format!("diff --git {old} {new}\n{rename}");
     if operation == "edit" && diff.starts_with("--- ") {
         return format!("{header}{diff}");
     }
     let missing = "/dev/null";
     let (old, new) = (old.to_string(), new.to_string());
-    let (before, after) = match operation {
-        "create" => (missing, new.as_str()),
-        "delete" => (old.as_str(), missing),
-        _ => (old.as_str(), new.as_str()),
+    let (before, after, mode) = match operation {
+        "create" => (missing, new.as_str(), "new file mode 100644\n"),
+        "delete" => (old.as_str(), missing, "deleted file mode 100644\n"),
+        _ => (old.as_str(), new.as_str(), ""),
     };
-    let mut patch = format!("{header}--- {before}\n+++ {after}\n");
+    let mut patch = format!("{header}{mode}--- {before}\n+++ {after}\n");
     if operation == "edit" || diff.is_empty() {
         patch.push_str(diff);
         return patch;
@@ -2070,7 +2358,10 @@ fn emit_collab_tool_call(
                 sink,
             );
         }
-    } else if matches!(kind.as_str(), "sendinput" | "resumeagent") {
+    } else if matches!(
+        kind.as_str(),
+        "sendinput" | "resumeagent" | "sendmessage" | "followuptask"
+    ) {
         let prompt = map_str(item, "prompt")
             .or_else(|| map_str(item, "message"))
             .unwrap_or("");
@@ -2127,6 +2418,7 @@ fn emit_collab_tool_call(
 
 fn emit_subagent_activity(
     item: &serde_json::Map<String, Value>,
+    own_thread_id: Option<&str>,
     emitted_tools: &mut HashSet<String>,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) {
@@ -2138,17 +2430,26 @@ fn emit_subagent_activity(
             let Some(id) = item_id(item) else {
                 return;
             };
+            let agent_path = map_str(item, "agentPath");
+            // A child messaging its root is never a subagent of the root thread.
+            let is_root_self = own_thread_id == Some(thread_id)
+                || agent_path.is_some_and(|path| path.trim_end_matches('/') == "/root");
+            if is_root_self {
+                return;
+            }
             let known = codex_subagent_known(emitted_tools, thread_id);
             let done_key = format!("{CODEX_SUBAGENT_DONE}{thread_id}");
+            // A resumed session sees an already-spawned child only as `interacted`.
             let register = match kind {
-                "interacted" => known && emitted_tools.remove(&done_key),
+                "interacted" => !known || emitted_tools.remove(&done_key),
                 _ => !known,
             };
             if !register {
                 return;
             }
-            let title = codex_subagent_title(map_str(item, "agentPath"), "");
-            register_codex_subagent(&id, thread_id, &title, "", None, emitted_tools, sink);
+            let title = codex_subagent_title(agent_path, "");
+            let model = map_str(item, "model");
+            register_codex_subagent(&id, thread_id, &title, "", model, emitted_tools, sink);
         }
         Some(kind @ ("completed" | "interrupted")) => {
             update_codex_subagent(thread_id, kind, None, emitted_tools, sink);
@@ -2193,10 +2494,21 @@ fn codex_child_tool_step(item: &Value) -> Option<String> {
                 None => "Edit".to_string(),
             }
         }
-        "webSearch" => match json_str(item, "query") {
-            Some(query) => format!("Search {query}"),
-            None => "Search".to_string(),
+        "webSearch" => {
+            let target = json_str(item, "query").or_else(|| {
+                item.as_object()
+                    .and_then(|obj| web_search_patterns(obj).into_iter().next())
+            });
+            match target {
+                Some(query) => format!("Search {query}"),
+                None => "Search".to_string(),
+            }
+        }
+        "imageView" => match json_str(item, "path") {
+            Some(path) => format!("View {path}"),
+            None => "View image".to_string(),
         },
+        "imageGeneration" => "Generate image".to_string(),
         _ => return None,
     };
     let trimmed = label.trim();
@@ -2402,7 +2714,7 @@ pub fn normalize_codex_effort(raw: Option<&str>) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     match lower.as_str() {
         "default" | "none" | "minimal" | "off" | "auto" | "unset" => None,
-        "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(lower),
+        "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" => Some(lower),
         _ => None,
     }
 }
@@ -2922,7 +3234,8 @@ impl CodexAppServerSession {
                     Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
                     Some(
                         SessionCommand::StopTask { .. }
-                        | SessionCommand::StageCodexTurnOptions { .. },
+                        | SessionCommand::StageCodexTurnOptions { .. }
+                        | SessionCommand::StagePiTurnOptions { .. },
                     ) => {}
                 }
             }
@@ -3248,7 +3561,8 @@ impl CodexAppServerSession {
                         Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
                         Some(
                             SessionCommand::StopTask { .. }
-                            | SessionCommand::StageCodexTurnOptions { .. },
+                            | SessionCommand::StageCodexTurnOptions { .. }
+                            | SessionCommand::StagePiTurnOptions { .. },
                         ) => {}
                     }
                 }
@@ -3416,6 +3730,7 @@ impl CodexAppServerSession {
                     self.pending_service_tier = Some(service_tier);
                     self.pending_mentions = mentions;
                 }
+                Ok(SessionCommand::StagePiTurnOptions { .. }) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string())
@@ -3692,11 +4007,13 @@ impl CodexAppServerSession {
                 // Child threads share this connection. Their text/usage/terminal events
                 // must not enter the root answer or complete its pending run_turn.
                 // Only a child's finished agentMessage is kept, as that subagent's reply.
-                let connection_notice = params.get("threadId").is_none()
+                let connection_notice = params.get("threadId").is_none_or(Value::is_null)
                     && matches!(
                         method,
                         "configWarning"
                             | "deprecationNotice"
+                            | "warning"
+                            | "windows/worldWritableWarning"
                             | "account/rateLimits/updated"
                             | "mcpServer/startupStatus/updated"
                     );
@@ -4571,6 +4888,15 @@ pub struct CodexModelsProbe {
 
 fn curated_efforts(id: &str) -> Vec<crate::types::RuntimeModelOption> {
     effort_options(match id {
+        "gpt-6.3-astra" => &[
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ],
         "gpt-5.5" => &["low", "medium", "high", "xhigh"],
         "gpt-6-luna" | "gpt-5.6-luna" => &["low", "medium", "high", "xhigh", "max"],
         _ => &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -5541,7 +5867,7 @@ pub fn spawn_codex_session_actor(
                 }
                 SessionCommand::Cancel => {} // no active turn between turns
                 // codex 无后台任务协议，忽略。
-                SessionCommand::StopTask { .. } => {}
+                SessionCommand::StopTask { .. } | SessionCommand::StagePiTurnOptions { .. } => {}
                 SessionCommand::StageCodexTurnOptions {
                     developer_instructions,
                     service_tier,
@@ -6898,7 +7224,7 @@ mod tests {
         let fallback = codex_static_fallback_probe();
         assert_eq!(fallback.models[0].id, "default");
         let ids: Vec<_> = fallback.models[1..].iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids.first(), Some(&"gpt-6.2-astra"));
+        assert_eq!(ids.first(), Some(&"gpt-6.3-astra"));
         assert!(ids.contains(&"gpt-6-luna"));
     }
 
@@ -6922,6 +7248,10 @@ mod tests {
         assert_eq!(
             normalize_codex_effort(Some("ultra")).as_deref(),
             Some("ultra")
+        );
+        assert_eq!(
+            normalize_codex_effort(Some("Persistent")).as_deref(),
+            Some("persistent")
         );
     }
 
@@ -9680,6 +10010,339 @@ mod tests {
             );
         }
         session.close().await;
+    }
+
+    #[test]
+    fn initialize_capabilities_and_thread_config_include_modern_codex_defaults() {
+        let init = codex_initialize_params();
+        assert_eq!(init["capabilities"]["experimentalApi"], json!(true));
+        assert_eq!(init["capabilities"]["requiredHumanApproval"], json!(true));
+        assert_eq!(
+            init["capabilities"]["optOutNotificationMethods"],
+            json!(["turn/diff/updated"])
+        );
+
+        let cfg = codex_thread_config(None);
+        assert_eq!(cfg["features.concurrent_reasoning_summaries"], json!(true));
+    }
+
+    #[test]
+    fn human_command_always_accepts_once_and_permissions_summary_covers_entries() {
+        let human = json!({ "kind": "humanCommand", "command": "rm -rf /tmp/demo" });
+        assert_eq!(
+            approval_response("item/commandExecution/requestApproval", &human, true),
+            Some(json!({ "decision": "accept" }))
+        );
+        assert_eq!(
+            granted_codex_permissions(&json!({ "permissions": null })),
+            json!({})
+        );
+        let ask = approval_ask_from_params(
+            "item/permissions/requestApproval",
+            &json!(99),
+            &json!({
+                "itemId": "perm-1",
+                "permissions": {
+                    "fileSystem": {
+                        "entries": [
+                            { "access": "write", "path": { "type": "special", "value": { "kind": "project_roots", "subpath": "src" } } },
+                            { "access": "read", "path": { "type": "glob_pattern", "pattern": "*.rs" } }
+                        ]
+                    },
+                    "network": { "enabled": true }
+                }
+            }),
+        );
+        assert_eq!(ask.tool_name, "request_permissions");
+        assert_eq!(
+            ask.input["reason"],
+            json!("write project roots/src\nread *.rs\nnetwork")
+        );
+    }
+
+    #[test]
+    fn codex_0179_notifications_and_misalignment_error_are_surfaced() {
+        let mut events = Vec::new();
+        let mut tools = HashSet::new();
+        let mut state = CodexTurnState::default();
+        let mut push = |e| events.push(e);
+
+        map_codex_notification(
+            "warning",
+            &json!({ "message": "Sandbox fallback enabled" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "guardianWarning",
+            &json!({ "threadId": "thr_1", "message": "Guardian paused risky shell call" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "modelProvider/authRecoveryStarted",
+            &json!({ "provider": "openai", "message": "Refreshing session credentials…" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "windows/worldWritableWarning",
+            &json!({ "samplePaths": ["C:\\tmp\\open"], "extraCount": 2, "failedScan": false }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "item/mcpToolCall/progress",
+            &json!({ "itemId": "mcp-1", "message": "Uploading artifact (50%)" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "model/rerouted",
+            &json!({ "fromModel": "gpt-6.3-astra", "toModel": "gpt-6.3-astra" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "model/rerouted",
+            &json!({ "fromModel": "gpt-6.3-astra", "toModel": "gpt-6.2-astra" }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+        map_codex_notification(
+            "item/autoApprovalReview/completed",
+            &json!({
+                "review": { "status": "denied", "rationale": "" },
+                "action": { "type": "command", "command": "curl https://example.com" }
+            }),
+            &mut tools,
+            &mut state,
+            &mut push,
+        );
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text == "Sandbox fallback enabled"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text == "Guardian paused risky shell call"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text == "Refreshing session credentials…"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text == "Windows sandbox world-writable paths: C:\\tmp\\open (+2 more)"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::ToolPartialOutput { tool_use_id, output }
+                if tool_use_id == "mcp-1" && output == "Uploading artifact (50%)"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text == "已改道：gpt-6.3-astra → gpt-6.2-astra"
+        )));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text } if text.contains("gpt-6.3-astra → gpt-6.3-astra")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::StatusNote { text }
+                if text == "Codex approval review did not authorize curl https://example.com."
+        )));
+
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7200;
+        let spend_note = codex_rate_limit_reached_note(&json!({
+            "rateLimits": {
+                "spendControlReached": true,
+                "individualLimit": { "remainingPercent": 0, "resetsAt": future }
+            }
+        }));
+        assert!(spend_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("usage limit reached · resets in 2h")));
+
+        let misalignment = codex_error_message(&json!({
+            "message": "Blocked by policy",
+            "codexErrorInfo": "misalignmentPolicyViolation",
+            "misalignment": { "detailedExplanation": "Refused unsafe credential extraction." }
+        }));
+        assert_eq!(
+            misalignment,
+            "misalignmentPolicyViolation: Blocked by policy (Refused unsafe credential extraction.)"
+        );
+    }
+
+    #[test]
+    fn file_change_diff_includes_git_rename_and_file_mode_headers() {
+        let pure_move = file_change_diff(
+            "src/old name.rs",
+            "src/new name.rs",
+            "edit",
+            "\n\nMoved to: src/new name.rs",
+        );
+        assert!(pure_move.contains("similarity index 100%\n"));
+        assert!(pure_move.contains("rename from \"src/old name.rs\"\n"));
+        assert!(pure_move.contains("rename to \"src/new name.rs\"\n"));
+
+        let edited_move = file_change_diff(
+            "src/a.rs",
+            "src/b.rs",
+            "edit",
+            "@@ -1 +1 @@\n-old\n+new\n\n\nMoved to: src/b.rs",
+        );
+        assert!(
+            edited_move.contains("similarity index 0%\nrename from src/a.rs\nrename to src/b.rs\n")
+        );
+
+        let added = file_change_diff(
+            "src/note.txt",
+            "src/note.txt",
+            "create",
+            "line 1\n\nMoved to: src/note.txt",
+        );
+        assert!(added.contains("new file mode 100644\n--- /dev/null\n"));
+        assert!(added.contains("+Moved to: src/note.txt"));
+
+        let deleted = file_change_diff("src/old.txt", "src/old.txt", "delete", "");
+        assert!(
+            deleted.contains("deleted file mode 100644\n--- \"a/src/old.txt\"\n+++ /dev/null\n")
+        );
+    }
+
+    #[test]
+    fn collab_v2_followup_task_and_resumed_subagent_activity_register_children() {
+        let events = map_codex_frames(&[
+            // Resumed session sees an already-running child only via `interacted`.
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thr_root",
+                    "item": {
+                        "type": "subAgentActivity",
+                        "id": "act-1",
+                        "kind": "interacted",
+                        "agentThreadId": "thr_resumed",
+                        "agentPath": "/root/reviewer",
+                        "model": "gpt-6.3-astra"
+                    }
+                }),
+            ),
+            // A child messaging its own root thread must not register as a subagent.
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thr_root",
+                    "item": {
+                        "type": "subAgentActivity",
+                        "id": "act-self",
+                        "kind": "interacted",
+                        "agentThreadId": "thr_root",
+                        "agentPath": "/root/not_a_child"
+                    }
+                }),
+            ),
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thr_root",
+                    "item": {
+                        "type": "subAgentActivity",
+                        "id": "act-done",
+                        "kind": "completed",
+                        "agentThreadId": "thr_resumed",
+                        "agentPath": "/root/reviewer"
+                    }
+                }),
+            ),
+            // Codex 0.179 multi-agent v2 `followupTask` wakes the completed child.
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thr_root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "id": "call_follow",
+                        "tool": "followupTask",
+                        "status": "completed",
+                        "receiverThreadIds": ["thr_resumed"],
+                        "prompt": "Verify edge cases",
+                        "agentsStates": {
+                            "thr_resumed": { "status": "completed", "message": "stale" }
+                        }
+                    }
+                }),
+            ),
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thr_root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "id": "call_wait",
+                        "tool": "wait",
+                        "status": "completed",
+                        "receiverThreadIds": ["thr_resumed"],
+                        "agentsStates": {
+                            "thr_resumed": { "status": "completed", "message": "all edge cases pass" }
+                        }
+                    }
+                }),
+            ),
+        ]);
+        let cards = subagent_cards(&events);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["description"], "reviewer");
+        assert_eq!(cards[0]["model"], "gpt-6.3-astra");
+        assert_eq!(cards[1]["prompt"], "Verify edge cases");
+        assert_eq!(
+            finished_subagents(&events),
+            vec![
+                ("thr_resumed", "completed", None),
+                ("thr_resumed", "completed", Some("all edge cases pass")),
+            ]
+        );
+        assert_eq!(
+            codex_child_tool_step(&json!({ "type": "imageView", "path": "docs/arch.png" })),
+            Some("View docs/arch.png".to_string())
+        );
+        assert_eq!(
+            codex_child_tool_step(&json!({ "type": "imageGeneration" })),
+            Some("Generate image".to_string())
+        );
+        assert_eq!(
+            codex_child_tool_step(&json!({
+                "type": "webSearch",
+                "action": { "type": "openPage", "url": "https://example.com" }
+            })),
+            Some("Search https://example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn curated_fallback_exposes_persistent_effort_for_gpt_63_astra() {
+        let fallback = codex_static_fallback_probe();
+        let astra = fallback
+            .reasoning_by_model
+            .get("gpt-6.3-astra")
+            .expect("gpt-6.3-astra fallback efforts");
+        let ids: Vec<&str> = astra.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"persistent"), "{ids:?}");
     }
 }
 

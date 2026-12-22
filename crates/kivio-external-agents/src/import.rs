@@ -18,7 +18,7 @@ use crate::types::{
 
 mod antigravity;
 mod dsh;
-mod pi;
+pub(crate) mod pi;
 pub use pi::configured_session_dir as pi_configured_session_dir;
 
 /// 一条可导入的原生会话。

@@ -911,7 +911,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @mariozechner/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })
@@ -1192,7 +1192,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @earendil-works/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })
@@ -1229,7 +1229,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @earendil-works/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })

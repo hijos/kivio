@@ -124,9 +124,10 @@ pub fn configure_kivio_mcp(
 
 const OPENCODE_MODELS: &[(&str, &str)] = &[
     ("default", "Default"),
-    ("anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
-    ("openai/gpt-5", "openai/gpt-5"),
-    ("google/gemini-2.5-pro", "google/gemini-2.5-pro"),
+    ("anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6"),
+    ("anthropic/claude-sonnet-5-6", "anthropic/claude-sonnet-5-6"),
+    ("openai/gpt-6.3-astra", "openai/gpt-6.3-astra"),
+    ("google/gemini-3-pro-preview", "google/gemini-3-pro-preview"),
 ];
 
 const OPENCODE_INSTALL: AgentInstallSpec = AgentInstallSpec {

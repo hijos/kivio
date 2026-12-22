@@ -43,4 +43,23 @@ describe('codexMarkdownDirectives', () => {
     expect(output).toContain(':codex-followup[Inside fence]{prompt="stay"}')
     expect(decodeCodexFollowupPrompt('https://kivio.local/__kivio-followup?prompt=Fix%20foo(%7B%20a%3A%201%20%7D)')).toBe('Fix foo({ a: 1 })')
   })
+
+  it('handles Windows/percent-encoded sandbox URIs, single-slash file URIs, non-positive lines, nested links, and Codex artifact-template display_name/artifact_kind', () => {
+    expect(normalizeCodexFilePath('sandbox:C:/Users/me/My%20File.ts')).toBe('C:/Users/me/My File.ts')
+    expect(normalizeCodexFilePath('sandbox:C:%5CUsers%5Cme%5Capp.ts')).toBe('C:\\Users\\me\\app.ts')
+    expect(normalizeCodexFilePath('file:/Users/me/My%20Doc.md')).toBe('/Users/me/My Doc.md')
+
+    const input = [
+      ':codex-file-citation{path="sandbox:/repo/My%20File%231.ts?raw=1" line_range_start=0}',
+      '[See :codex-file-citation{path="/repo/inner.ts"}](https://example.com)',
+      '::codex-file-citation{path="/repo/literal.ts"}',
+      '::artifact-template{artifact_kind="presentation" display_name="Q3 Deck" skill_directory="/skills/deck" skill_name="artifact-template-q3"}',
+    ].join('\n')
+
+    const output = normalizeCodexDirectivesForMarkdown(input)
+    expect(output).toContain('[My File#1.ts](https://kivio.local/__kivio-file?target=%2Frepo%2FMy%20File%231.ts)')
+    expect(output).toContain('[See :codex-file-citation{path="/repo/inner.ts"}](https://example.com)')
+    expect(output).toContain('::codex-file-citation{path="/repo/literal.ts"}')
+    expect(output).toContain('**Q3 Deck** (Presentation template)')
+  })
 })

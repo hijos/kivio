@@ -170,10 +170,14 @@ pub async fn detect_claude_models(
     Some(build_claude_model_catalog())
 }
 
+fn parse_json_bytes_strip_bom(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
+}
+
 fn build_claude_model_catalog() -> (Vec<RuntimeModelOption>, Option<String>) {
-    let read = |path: PathBuf| -> Option<Value> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-    };
+    let read =
+        |path: PathBuf| -> Option<Value> { parse_json_bytes_strip_bom(&std::fs::read(path).ok()?) };
     let live = claude_config_dir().and_then(|dir| read(dir.join("settings.json")));
     let overlay = crate::provider_profile::claude_settings_override("claude").and_then(read);
     claude_catalog_from_settings(overlay.as_ref(), live.as_ref())
@@ -321,7 +325,8 @@ pub fn claude_config_effort() -> Option<String> {
 
     let text = claude_config_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())?;
-    let value = serde_json::from_str::<Value>(&text).ok()?;
+    let value =
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
     if value.get("ultracode").and_then(|v| v.as_bool()) == Some(true) {
         return Some("ultracode".to_string());
     }
@@ -690,6 +695,29 @@ mod tests {
             None => std::env::remove_var("CLAUDE_CODE_EFFORT_LEVEL"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_json_with_utf8_bom_is_parsed_for_catalog_and_effort() {
+        let _guard = env_lock();
+        let (dir, prev) = isolate_claude_config();
+        let prev_effort = std::env::var("CLAUDE_CODE_EFFORT_LEVEL").ok();
+        std::env::remove_var("CLAUDE_CODE_EFFORT_LEVEL");
+        std::fs::write(
+            dir.join("settings.json"),
+            "\u{feff}{\"model\":\"claude-sonnet-5-6\",\"effortLevel\":\"xhigh\"}",
+        )
+        .unwrap();
+
+        let (_, current) = build_claude_model_catalog();
+        assert_eq!(current.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(claude_config_effort().as_deref(), Some("xhigh"));
+
+        match prev_effort {
+            Some(v) => std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", v),
+            None => std::env::remove_var("CLAUDE_CODE_EFFORT_LEVEL"),
+        }
+        restore_claude_config(dir, prev);
     }
 }
 

@@ -354,6 +354,14 @@ mod tests {
                     ("plan", "计划 (只读)"),
                 ],
             ),
+            (
+                "pi",
+                &[
+                    ("approval-required", "每次确认"),
+                    ("auto-accept-edits", "接受编辑"),
+                    ("full-access", "完全 (默认)"),
+                ],
+            ),
         ];
 
         for (id, expected) in cases {
@@ -361,7 +369,7 @@ mod tests {
             assert_eq!(def.sandbox_options, *expected, "sandbox options for {id}");
         }
 
-        for id in ["gemini", "kimi", "pi", "hermes"] {
+        for id in ["gemini", "kimi", "hermes"] {
             let def = get_agent_def(id).expect("agent must be registered");
             assert!(
                 def.sandbox_options.is_empty(),

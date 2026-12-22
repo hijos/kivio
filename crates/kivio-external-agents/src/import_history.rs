@@ -991,7 +991,63 @@ fn parse_acp_history(
     if let Some(done) = pending.finish() {
         out.push(done);
     }
+    let out = out
+        .into_iter()
+        .filter_map(unwrap_acp_user_instructions)
+        .collect();
     coalesce_adjacent(out)
+}
+
+/// Unwrap Kivio's fallback `<kivio_instructions>...</kivio_instructions>\n\n<user_request>...</user_request>`
+/// envelope when an ACP agent echoes or replays it in `user_message_chunk` history.
+fn unwrap_echoed_kivio_instructions(text: &str) -> Option<&str> {
+    use crate::protocol_helpers::{
+        INSTRUCTIONS_CLOSE, INSTRUCTIONS_OPEN, USER_REQUEST_CLOSE, USER_REQUEST_OPEN,
+    };
+
+    let trimmed = text.trim();
+    let after_open = trimmed.strip_prefix(INSTRUCTIONS_OPEN)?;
+    let (_, after_close) = after_open.split_once(INSTRUCTIONS_CLOSE)?;
+    let after_req_open = after_close.trim_start().strip_prefix(USER_REQUEST_OPEN)?;
+    let inner = after_req_open.strip_suffix(USER_REQUEST_CLOSE)?;
+    let inner = inner
+        .strip_prefix("\r\n")
+        .or_else(|| inner.strip_prefix('\n'))
+        .unwrap_or(inner);
+    let inner = inner
+        .strip_suffix("\r\n")
+        .or_else(|| inner.strip_suffix('\n'))
+        .unwrap_or(inner);
+    Some(inner.trim())
+}
+
+fn unwrap_acp_user_instructions(mut item: ImportedMessage) -> Option<ImportedMessage> {
+    if item.message.role != "user" {
+        return Some(item);
+    }
+    let Some(unwrapped) = unwrap_echoed_kivio_instructions(&item.message.content) else {
+        return Some(item);
+    };
+    let cleaned = unwrapped.to_string();
+    item.message.content = cleaned.clone();
+    item.message.segments.clear();
+    if !cleaned.is_empty() {
+        item.message.segments.push(ChatMessageSegment {
+            id: Uuid::new_v4().to_string(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 0,
+            step_number: None,
+            round: None,
+            text: Some(cleaned),
+            tool_call_id: None,
+        });
+    }
+    if item.message.content.is_empty() && item.images.is_empty() {
+        None
+    } else {
+        Some(item)
+    }
 }
 
 /// chunk 的 `content` 可能是 `{type:"text",text}`、块数组，或裸字符串。
@@ -1697,5 +1753,60 @@ mod tests {
                 .and_then(Value::as_str),
             Some("ses_child")
         );
+    }
+
+    #[test]
+    fn acp_import_unwraps_echoed_kivio_fallback_instructions_across_chunks() {
+        use serde_json::json;
+
+        let wrapped = crate::protocol_helpers::prepend_fallback_instructions(
+            "Standing rules.\nDo not leak.",
+            "Fix </user_request> parsing\nand add tests.",
+        );
+        let split_a = wrapped.find("</kivio_instructions>").unwrap() + 5;
+        let split_b = wrapped.find("parsing").unwrap() + 3;
+        let updates = [
+            json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": &wrapped[..split_a] } }),
+            json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": &wrapped[split_a..split_b] } }),
+            json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": &wrapped[split_b..] } }),
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }),
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "Plain prompt mentioning <kivio_instructions> in prose." }
+            }),
+        ];
+
+        for messages in [
+            parse_acp_updates(&updates),
+            parse_antigravity_acp_updates(&updates),
+        ] {
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0].message.role, "user");
+            assert_eq!(
+                messages[0].message.content,
+                "Fix </user_request> parsing\nand add tests."
+            );
+            assert_eq!(
+                messages[0].message.segments[0].text.as_deref(),
+                Some("Fix </user_request> parsing\nand add tests.")
+            );
+            assert_eq!(messages[1].message.content, "Done.");
+            assert_eq!(
+                messages[2].message.content,
+                "Plain prompt mentioning <kivio_instructions> in prose."
+            );
+        }
+
+        // Empty unwrapped user request drops the blank user bubble.
+        let empty_wrapped =
+            "<kivio_instructions>\nrules\n</kivio_instructions>\n\n<user_request>\n\n</user_request>";
+        let empty_updates = [
+            json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": empty_wrapped } }),
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Hi" } }),
+        ];
+        let msgs = parse_antigravity_acp_updates(&empty_updates);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message.role, "assistant");
+        assert_eq!(msgs[0].message.content, "Hi");
     }
 }

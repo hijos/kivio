@@ -24,27 +24,43 @@ function parseDirectiveAttributes(raw: string): Record<string, string> {
   return attrs
 }
 
+function decodeUriComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 export function normalizeCodexFilePath(rawPath: string): string {
   let path = rawPath.trim()
   if (/^sandbox:\/\//i.test(path)) {
-    path = `/${path.slice('sandbox://'.length).replace(/^\/+/, '')}`
-  } else if (/^sandbox:\//i.test(path)) {
-    path = path.slice('sandbox:'.length)
+    path = decodeUriComponentSafe(`/${path.slice('sandbox://'.length).replace(/^\/+/, '')}`)
+  } else if (/^sandbox:(?:\/|[a-z]:(?:[\\/]|%(?:5c|2f)))/i.test(path)) {
+    path = decodeUriComponentSafe(path.slice('sandbox:'.length))
   } else if (/^file:\/\//i.test(path)) {
     try {
       const url = new URL(path)
       if (!url.hostname || url.hostname === 'localhost') {
-        path = decodeURIComponent(url.pathname)
+        path = decodeUriComponentSafe(url.pathname)
       }
     } catch {
-      path = path.replace(/^file:\/\//i, '')
+      path = decodeUriComponentSafe(path.replace(/^file:\/\//i, ''))
     }
+  } else if (/^file:\//i.test(path)) {
+    path = decodeUriComponentSafe(path.slice('file:'.length))
   }
   return path.replace(/^\/(?=[a-z]:[\\/])/i, '')
 }
 
 function stripPathQueryAndHash(path: string): string {
   return path.replace(/[?#].*$/, '')
+}
+
+function parsePositiveLineNumber(value: string | undefined): number | undefined {
+  if (!value || !/^\d+$/.test(value)) return undefined
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
 function fileBasename(path: string): string {
@@ -54,20 +70,18 @@ function fileBasename(path: string): string {
 }
 
 function escapeMarkdownLinkLabel(text: string): string {
-  return text.replace(/([\\[\]])/g, '\\$1')
+  return text.replace(/[\r\n]+/g, ' ').replace(/([\\[\]])/g, '\\$1')
 }
 
 function formatFileCitationLink(labelOverride: string | undefined, rawAttrs: string): string | null {
   const attrs = parseDirectiveAttributes(rawAttrs)
   const rawPath = attrs.path || attrs.file || attrs.file_path
   if (!rawPath) return null
-  const normalizedPath = stripPathQueryAndHash(normalizeCodexFilePath(rawPath))
+  const normalizedPath = normalizeCodexFilePath(stripPathQueryAndHash(rawPath))
   if (!normalizedPath) return null
 
-  const start = attrs.line_range_start || attrs.line || attrs.start_line
-  const end = attrs.line_range_end || attrs.end_line
-  const startNum = start && /^\d+$/.test(start) ? Number(start) : undefined
-  const endNum = end && /^\d+$/.test(end) ? Number(end) : undefined
+  const startNum = parsePositiveLineNumber(attrs.line_range_start || attrs.line || attrs.start_line)
+  const endNum = parsePositiveLineNumber(attrs.line_range_end || attrs.end_line)
 
   const lineSuffix = startNum !== undefined
     ? (endNum !== undefined && endNum > startNum ? `:${startNum}-${endNum}` : `:${startNum}`)
@@ -127,6 +141,25 @@ function findClosingBrace(source: string, openIndex: number): number {
   return -1
 }
 
+function isInsideMarkdownLinkLabel(segment: string, targetIndex: number): boolean {
+  let i = 0
+  while (i < targetIndex) {
+    const ch = segment[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === '[') {
+      const closeBracket = findClosingBracket(segment, i)
+      if (closeBracket !== -1 && segment[closeBracket + 1] === '(') {
+        if (targetIndex > i && targetIndex < closeBracket) return true
+      }
+    }
+    i += 1
+  }
+  return false
+}
+
 function rewriteInlineCodexDirectives(segment: string): string {
   if (!segment.includes(':codex-')) return segment
   let out = ''
@@ -136,6 +169,11 @@ function rewriteInlineCodexDirectives(segment: string): string {
     if (nextIdx === -1) {
       out += segment.slice(cursor)
       break
+    }
+    if (nextIdx > 0 && segment[nextIdx - 1] === ':') {
+      out += segment.slice(cursor, nextIdx + 1)
+      cursor = nextIdx + 1
+      continue
     }
     const kind = segment.startsWith(':codex-file-citation', nextIdx)
       ? 'codex-file-citation'
@@ -172,7 +210,7 @@ function rewriteInlineCodexDirectives(segment: string): string {
     }
     const rawAttrs = segment.slice(pos + 1, closeBrace)
     const replacement = kind === 'codex-file-citation'
-      ? formatFileCitationLink(label, rawAttrs)
+      ? (isInsideMarkdownLinkLabel(segment, nextIdx) ? null : formatFileCitationLink(label, rawAttrs))
       : formatFollowupLink(label, rawAttrs)
     out += segment.slice(cursor, nextIdx)
     out += replacement ?? segment.slice(nextIdx, closeBrace + 1)
@@ -208,6 +246,19 @@ function rewriteLineOutsideInlineCode(line: string): string {
   return result
 }
 
+const ARTIFACT_TEMPLATE_KIND_LABELS: Readonly<Record<string, string>> = {
+  document: 'Document template',
+  presentation: 'Presentation template',
+  spreadsheet: 'Spreadsheet template',
+  site: 'Site template',
+  'google-docs': 'Google Doc template',
+  'google-slides': 'Google Slides template',
+  'google-sheets': 'Google Sheet template',
+  image: 'Image template',
+  email: 'Email template',
+  slack: 'Slack template',
+}
+
 function parseArtifactTemplateLine(line: string): { isContainer: boolean; heading: string } | null {
   const match = /^[ \t]{0,3}(:{2,3})artifact-template/.exec(line)
   if (!match) return null
@@ -228,8 +279,12 @@ function parseArtifactTemplateLine(line: string): { isContainer: boolean; headin
     pos = closeBrace + 1
   }
   if (!/^[ \t]*$/.test(line.slice(pos))) return null
-  const title = (label?.trim() || attrs.title?.trim() || attrs.name?.trim() || '').trim()
-  return { isContainer, heading: title ? `**${title}**` : '' }
+  const title = (label?.trim() || attrs.display_name?.trim() || attrs.title?.trim() || attrs.name?.trim() || '').trim()
+  const kindLabel = attrs.artifact_kind ? ARTIFACT_TEMPLATE_KIND_LABELS[attrs.artifact_kind.trim()] : undefined
+  const heading = title
+    ? (kindLabel ? `**${title}** (${kindLabel})` : `**${title}**`)
+    : (kindLabel ? `**${kindLabel}**` : '')
+  return { isContainer, heading }
 }
 
 export function normalizeCodexDirectivesForMarkdown(markdown: string): string {

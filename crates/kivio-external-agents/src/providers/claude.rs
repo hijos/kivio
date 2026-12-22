@@ -6,8 +6,8 @@ use super::super::types::{
 
 /// First entry is the default chat tier. Auto is added by the catalog adapter.
 pub const CLAUDE_BUILTIN_TIERS: &[(&str, &str)] = &[
-    ("claude-opus-5-5", "Opus 5.5"),
-    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-opus-5-6", "Opus 5.6"),
+    ("claude-sonnet-5-6", "Sonnet 5.6"),
     ("claude-fable-5-2", "Fable 5.2"),
     ("claude-haiku-5-5", "Haiku 5.5"),
 ];

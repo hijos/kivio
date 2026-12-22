@@ -155,26 +155,45 @@ pub enum LocalCommand<'a> {
     Terminal,
 }
 
+fn is_terminal_command(name: &str) -> bool {
+    TERMINAL_COMMANDS
+        .iter()
+        .any(|cmd| cmd.eq_ignore_ascii_case(name))
+}
+
+fn is_report_command(name: &str) -> bool {
+    REPORTS
+        .iter()
+        .any(|(report, _)| report.eq_ignore_ascii_case(name))
+}
+
 /// Native task commands keep their prompt and attachments in the ACP conversation.
 pub fn local_command<'a>(
     prompt: &'a str,
     commands: &[ExternalCliSlashCommand],
 ) -> Option<LocalCommand<'a>> {
     let name = command_name(prompt)?;
+    let lower = name.to_ascii_lowercase();
     let mut args = prompt.split_whitespace().skip(1);
     let first = args.next();
     let only_arg = args.next().is_none();
-    if TERMINAL_COMMANDS.contains(&name)
-        || (name == "swarm" && first == Some("board") && only_arg)
-        || (name == "compact" && !commands.iter().any(|command| command.name == "compact"))
+    if is_terminal_command(&lower)
+        || (lower == "swarm"
+            && first.is_some_and(|arg| arg.eq_ignore_ascii_case("board"))
+            && only_arg)
+        || (lower == "compact"
+            && !commands
+                .iter()
+                .any(|command| command.name.eq_ignore_ascii_case("compact")))
     {
         return Some(LocalCommand::Terminal);
     }
-    if !REPORTS.iter().any(|(report, _)| *report == name) {
+    if !is_report_command(&lower) {
         return None;
     }
-    Some(match (name, first) {
-        ("plugin" | "plugins", None | Some("list")) if only_arg => {
+    Some(match (lower.as_str(), first) {
+        ("plugin" | "plugins", None) if only_arg => LocalCommand::Report("/plugin list"),
+        ("plugin" | "plugins", Some(arg)) if only_arg && arg.eq_ignore_ascii_case("list") => {
             LocalCommand::Report("/plugin list")
         }
         (_, Some(_)) => LocalCommand::Terminal,
@@ -247,7 +266,7 @@ pub fn command_catalog(native: Vec<ExternalCliSlashCommand>) -> Vec<ExternalCliS
     let mut commands = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (name, description) in REPORTS {
-        seen.insert((*name).to_owned());
+        seen.insert((*name).to_ascii_lowercase());
         commands.push(ExternalCliSlashCommand {
             name: (*name).into(),
             slash: format!("/{name}"),
@@ -257,8 +276,8 @@ pub fn command_catalog(native: Vec<ExternalCliSlashCommand>) -> Vec<ExternalCliS
         });
     }
     for command in native {
-        if !TERMINAL_COMMANDS.contains(&command.name.as_str()) && seen.insert(command.name.clone())
-        {
+        let lower = command.name.to_ascii_lowercase();
+        if !is_terminal_command(&lower) && seen.insert(lower) {
             commands.push(command);
         }
     }
@@ -345,6 +364,32 @@ mod tests {
         assert!(help_text(&commands).contains("/custom-skill"));
         assert_eq!(command_name("  /usage  "), Some("usage"));
         assert_eq!(command_name("hello /usage"), None);
+    }
+
+    #[test]
+    fn antigravity_withheld_and_report_commands_match_case_insensitively() {
+        let native = super::super::slash::parse_slash_commands_from_init(
+            &serde_json::json!({"slash_commands": ["Logout", "CLEAR", "Usage", "custom-skill"]}),
+        );
+        let commands = command_catalog(native);
+        assert!(commands
+            .iter()
+            .all(|c| c.name != "Logout" && c.name != "CLEAR"));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case("usage"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            local_command("/Logout", &commands),
+            Some(LocalCommand::Terminal)
+        ));
+        assert!(matches!(
+            local_command("/Plugins LIST", &commands),
+            Some(LocalCommand::Report("/plugin list"))
+        ));
     }
 
     #[tokio::test]

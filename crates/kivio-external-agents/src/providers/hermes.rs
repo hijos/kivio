@@ -14,7 +14,8 @@ fn build_hermes_args(
 
 const HERMES_MODELS: &[(&str, &str)] = &[
     ("default", "Default"),
-    ("grok-4.3", "grok-4.3 (xAI · default)"),
+    ("grok-4.7", "grok-4.7 (xAI · default)"),
+    ("grok-4.3", "grok-4.3 (xAI)"),
     ("grok-4.20-reasoning", "grok-4.20-reasoning (xAI · deep)"),
     (
         "grok-4.20-0309-non-reasoning",
@@ -23,6 +24,10 @@ const HERMES_MODELS: &[(&str, &str)] = &[
     (
         "grok-4.20-multi-agent-0309",
         "grok-4.20-multi-agent (xAI · orchestration)",
+    ),
+    (
+        "openai-codex:gpt-6.3-astra",
+        "gpt-6.3-astra (openai-codex:gpt-6.3-astra)",
     ),
     ("openai-codex:gpt-5.5", "gpt-5.5 (openai-codex:gpt-5.5)"),
     ("openai-codex:gpt-5.4", "gpt-5.4 (openai-codex:gpt-5.4)"),

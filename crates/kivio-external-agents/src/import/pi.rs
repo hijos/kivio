@@ -51,7 +51,7 @@ pub fn configured_session_dir(settings_path: &Path) -> Option<String> {
     settings.get("sessionDir")?.as_str().map(str::to_owned)
 }
 
-fn session_directories(
+pub(crate) fn session_directories(
     project_root: &Path,
     home: &Path,
     env: impl Fn(&str) -> Option<String>,
@@ -86,7 +86,7 @@ fn session_directories(
     dirs
 }
 
-fn configured_directories(project_root: &str) -> Vec<PathBuf> {
+pub(crate) fn configured_directories(project_root: &str) -> Vec<PathBuf> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };

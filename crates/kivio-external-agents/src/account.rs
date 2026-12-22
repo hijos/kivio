@@ -735,23 +735,54 @@ fn normalize(
             }
         }
     } else {
-        let mut collect = |name: &str, limits: &Value| {
+        let mut collect = |name: &str, limits: &Value, overwrite_credits: bool| {
             for kind in ["primary", "secondary"] {
                 add_window(format!("{name} {kind}"), &limits[kind], false);
             }
-            if let Some(value) = limits.get("credits").filter(|value| value.is_object()) {
-                credits = json!({"label":"Credits","unlimited":value["unlimited"].as_bool(),"balance":value["balance"].as_str()});
+            if let Some(individual) = limits
+                .get("individualLimit")
+                .filter(|value| value.is_object())
+            {
+                if let Some(remaining) = individual
+                    .get("remainingPercent")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite())
+                {
+                    add_window(
+                        format!("{name} monthly credit limit"),
+                        &json!({
+                            "usedPercent": (100.0 - remaining).clamp(0.0, 100.0),
+                            "resetsAt": individual.get("resetsAt").cloned().unwrap_or(Value::Null),
+                        }),
+                        false,
+                    );
+                }
+            }
+            if overwrite_credits || credits.is_null() {
+                if let Some(value) = limits.get("credits").filter(|value| value.is_object()) {
+                    credits = json!({"label":"Credits","unlimited":value["unlimited"].as_bool(),"balance":value["balance"].as_str()});
+                }
             }
         };
         if let Some(limits) = usage["rateLimitsByLimitId"]
             .as_object()
             .filter(|limits| !limits.is_empty())
         {
+            if let Some(primary) = limits.get("codex") {
+                collect(
+                    primary["limitName"].as_str().unwrap_or("codex"),
+                    primary,
+                    true,
+                );
+            }
             for (id, limits) in limits {
-                collect(limits["limitName"].as_str().unwrap_or(id), limits);
+                if id == "codex" {
+                    continue;
+                }
+                collect(limits["limitName"].as_str().unwrap_or(id), limits, false);
             }
         } else {
-            collect("Codex", &usage["rateLimits"]);
+            collect("Codex", &usage["rateLimits"], true);
         }
         reset_credits = json!(codex_reset_credits(account, usage));
     }
@@ -1002,6 +1033,39 @@ mod tests {
             None,
         );
         assert_eq!(snapshot["account"]["plan"], "Pro 100");
+    }
+
+    #[test]
+    fn codex_prefers_codex_limit_id_first_and_surfaces_individual_limit() {
+        let snapshot = normalize(
+            "codex",
+            AccountProtocol::CodexAppServer,
+            &json!({"type":"chatgpt","email":"a@example.test"}),
+            &json!({
+                "rateLimitsByLimitId": {
+                    "alpha_model": {
+                        "limitName": "Alpha",
+                        "primary": {"usedPercent": 80, "resetsAt": 111},
+                        "credits": {"balance": "999", "unlimited": false}
+                    },
+                    "codex": {
+                        "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": 222},
+                        "individualLimit": {"remainingPercent": 35.0, "resetsAt": 333},
+                        "credits": {"balance": "42", "unlimited": false}
+                    }
+                }
+            }),
+            None,
+        );
+        let windows = snapshot["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0]["name"], "codex primary");
+        assert_eq!(windows[0]["usedPercent"], 20.0);
+        assert_eq!(windows[1]["name"], "codex monthly credit limit");
+        assert_eq!(windows[1]["usedPercent"], 65.0);
+        assert_eq!(windows[1]["resetsAt"], 333);
+        assert_eq!(windows[2]["name"], "Alpha primary");
+        assert_eq!(snapshot["credits"]["balance"], "42");
     }
 
     #[test]

@@ -153,3 +153,62 @@ fn retry_replay_replaces_the_abandoned_preview_and_preserves_a_specific_failure(
     assert!(matches!(outcome, CodexMapResult::TurnFailed(message)
         if message.contains("responseTooManyFailedAttempts") && message.contains("\"httpStatusCode\":429")));
 }
+
+#[test]
+fn modern_codex_replay_surfaces_progress_warnings_renames_and_misalignment() {
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut state = CodexTurnState::default();
+    let frames = [
+        (
+            "warning",
+            json!({"threadId": null, "message": "Using degraded sandbox"}),
+        ),
+        (
+            "item/started",
+            json!({"threadId":"thr_root","item":{"type":"mcpToolCall","id":"mcp_1","server":"Kivio-server","tool":"delegate_task","arguments":{"task":"audit"}}}),
+        ),
+        (
+            "item/mcpToolCall/progress",
+            json!({"threadId":"thr_root","itemId":"mcp_1","message":"Running sub-check"}),
+        ),
+        (
+            "item/completed",
+            json!({"threadId":"thr_root","item":{"type":"fileChange","id":"fc_move","status":"completed","changes":[{"path":"src/before.rs","kind":{"type":"update","move_path":"src/after.rs"},"diff":"@@ -1 +1 @@\n-a\n+b\n\n\nMoved to: src/after.rs"}]}}),
+        ),
+        (
+            "turn/completed",
+            json!({"threadId":"thr_root","turn":{"id":"turn_1","status":"failed","error":{"message":"Blocked","codexErrorInfo":"misalignmentPolicyViolation","misalignment":{"detailedExplanation":"Action rejected by safety policy."}}}}),
+        ),
+    ];
+    let mut outcome = CodexMapResult::Continue;
+    for (method, params) in frames {
+        outcome = map_codex_notification(method, &params, &mut seen, &mut state, &mut |event| {
+            events.push(event)
+        });
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        UnifiedAgentEvent::StatusNote { text } if text == "Using degraded sandbox"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        UnifiedAgentEvent::ToolPartialOutput { tool_use_id, output }
+            if tool_use_id == "mcp_1" && output == "Running sub-check"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        UnifiedAgentEvent::ToolResult {
+            tool_use_id,
+            structured_content: Some(content),
+            ..
+        } if tool_use_id == "fc_move"
+            && content["diff"].as_str().is_some_and(|d| d.contains("rename from src/before.rs\nrename to src/after.rs\n"))
+    )));
+    assert!(matches!(
+        outcome,
+        CodexMapResult::TurnFailed(message)
+            if message.contains("misalignmentPolicyViolation")
+                && message.contains("Action rejected by safety policy.")
+    ));
+}

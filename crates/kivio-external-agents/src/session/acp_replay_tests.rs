@@ -468,6 +468,7 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         kivio_tools: ManagedAcpTools::default(),
         _opencode_mcp_config: None,
         supports_load: true,
+        supports_close: false,
         next_id: 7,
         model_config_id: None,
         reasoning_config_id: None,
@@ -482,6 +483,7 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         model_catalog: AcpModelCatalog::default(),
         terminals: None,
         pending_fallback_instructions: None,
+        antigravity_log_file: None,
     };
     let (late, mut late_output) = mpsc::unbounded_channel();
     session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
@@ -940,4 +942,487 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"max_tokens"}}'
         if text.contains("输出长度上限"))
     );
     session.close().await;
+}
+
+#[test]
+fn antigravity_161_capabilities_meta_and_mcp_approval() {
+    let agy_161 = json!({
+        "protocolVersion": 1,
+        "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.1" },
+        "agentCapabilities": {
+            "sessionCapabilities": { "additionalDirectories": {}, "close": {}, "resume": {} },
+            "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+        }
+    });
+    assert!(agent_supports_additional_directories(&agy_161));
+
+    let (meta, fallback) = acp_session_new_meta("antigravity", &agy_161, Some("rules"), true);
+    assert_eq!(fallback, None);
+    assert_eq!(
+        meta,
+        Some(json!({
+            "antigravity": {
+                "systemPrompt": { "append": "rules" },
+                "eagerMcpServers": [crate::mcp_protocol::SERVER_NAME],
+            }
+        }))
+    );
+    assert_eq!(
+        acp_antigravity_eager_mcp_meta("antigravity", &agy_161, true),
+        Some(json!({
+            "antigravity": { "eagerMcpServers": [crate::mcp_protocol::SERVER_NAME] }
+        }))
+    );
+    let agy_1525 = json!({ "agentInfo": { "version": "1.5.25" } });
+    assert_eq!(
+        acp_antigravity_eager_mcp_meta("antigravity", &agy_1525, true),
+        None
+    );
+    assert_eq!(
+        acp_antigravity_eager_mcp_meta("antigravity", &agy_161, false),
+        None
+    );
+
+    let managed = ManagedAcpTools {
+        names: HashSet::from(["tool_search".to_string(), "delegate_task".to_string()]),
+        grok: false,
+        antigravity: true,
+    };
+    let calls = HashSet::new();
+    assert!(managed.allows(
+        &json!({ "title": "Run mcp_Kivio-server_tool_search?", "kind": "other" }),
+        &calls
+    ));
+    assert!(managed.allows(
+        &json!({
+            "title": "MCP Tool delegate_task?",
+            "kind": "other",
+            "rawInput": { "ServerName": "Kivio-server", "ToolName": "delegate_task" }
+        }),
+        &calls
+    ));
+    assert!(!managed.allows(
+        &json!({
+            "title": "MCP Tool delegate_task?",
+            "kind": "other",
+            "rawInput": { "ServerName": "other-server", "ToolName": "delegate_task" }
+        }),
+        &calls
+    ));
+    assert!(!managed.allows(
+        &json!({
+            "title": "Run mcp_Kivio-server_tool_search?",
+            "kind": "other",
+            "rawInput": { "CommandLine": "rm -rf /" }
+        }),
+        &calls
+    ));
+}
+
+#[tokio::test]
+async fn antigravity_forwarded_child_tools_do_not_split_parent_reply_or_leak() {
+    let root_sid = "11111111-1111-1111-1111-111111111111";
+    let child_sid = "22222222-2222-2222-2222-222222222222";
+    assert_eq!(
+        antigravity_child_tool_session_id(&format!("{child_sid}:call-1"), root_sid),
+        Some(child_sid)
+    );
+    assert_eq!(
+        antigravity_child_tool_session_id(&format!("{root_sid}:call-1"), root_sid),
+        None
+    );
+    assert_eq!(
+        antigravity_child_tool_session_id("plain-call-1", root_sid),
+        None
+    );
+
+    let (host, mut peer) = tokio::io::duplex(16384);
+    let (host_read, mut host_write) = tokio::io::split(host);
+    let mut reader = BufReader::new(host_read).lines();
+    let (events, mut output) = mpsc::channel(64);
+    let (_commands, mut control) = mpsc::channel(1);
+    let mut catalog = AcpModelCatalog::default();
+    let tools = ManagedAcpTools::default();
+    let live = acp_read_prompt(
+        &mut reader,
+        &mut host_write,
+        None,
+        7,
+        root_sid,
+        AcpPromptTail::AntigravityWake,
+        None,
+        &tools,
+        &mut catalog,
+        None,
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        for frame in [
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Part A " }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("{child_sid}:bg-cmd"),
+                "kind": "execute",
+                "title": "cargo test",
+                "status": "in_progress"
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("{child_sid}:bg-cmd"),
+                "status": "completed",
+                "rawOutput": { "exit_code": 0, "output": "ok" }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Part A Part B" }
+            }),
+        ] {
+            write_rpc_line(
+                &mut peer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": root_sid, "update": frame }
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        write_rpc_result(&mut peer, &json!(7), json!({ "stopReason": "end_turn" }))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    result.unwrap();
+
+    let observed: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    assert!(
+        !observed.iter().any(|e| matches!(
+            e,
+            UnifiedAgentEvent::ToolUse { .. } | UnifiedAgentEvent::ToolResult { .. }
+        )),
+        "forwarded child tool calls must not leak into parent tool stream: {observed:?}"
+    );
+    let text: String = observed
+        .iter()
+        .filter_map(|e| match e {
+            UnifiedAgentEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Because the forwarded child tool did not reset text cursor, cumulative chunk deduplicates cleanly.
+    assert_eq!(text, "Part A Part B");
+}
+
+#[tokio::test]
+async fn antigravity_agent_killed_daemon_shows_as_stopped_not_failed() {
+    let (host, mut peer) = tokio::io::duplex(16384);
+    let (host_read, mut host_write) = tokio::io::split(host);
+    let mut reader = BufReader::new(host_read).lines();
+    let (events, mut output) = mpsc::channel(64);
+    let (_commands, mut control) = mpsc::channel(1);
+    let mut catalog = AcpModelCatalog::default();
+    let tools = ManagedAcpTools::default();
+    let live = acp_read_prompt(
+        &mut reader,
+        &mut host_write,
+        None,
+        7,
+        "ours",
+        AcpPromptTail::AntigravityWake,
+        None,
+        &tools,
+        &mut catalog,
+        None,
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        for frame in [
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "daemon-1",
+                "kind": "execute",
+                "title": "npm run dev",
+                "status": "in_progress",
+                "rawInput": { "CommandLine": "npm run dev", "IsDaemon": true }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "kill-1",
+                "kind": "other",
+                "title": "Run manage_task",
+                "status": "in_progress",
+                "rawInput": { "Action": "kill", "TaskId": "task-1" }
+            }),
+            // Completed update without repeating title/rawInput (split ACP frames).
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "kill-1",
+                "status": "completed",
+                "rawOutput": { "output": "Killed" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "daemon-1",
+                "status": "failed",
+                "rawOutput": {
+                    "exit_code": -1,
+                    "output": "Command was terminated by signal or canceled."
+                }
+            }),
+            // A second unmatched termination without another kill call must remain failed.
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "daemon-2",
+                "status": "failed",
+                "rawOutput": {
+                    "exit_code": -1,
+                    "output": "Command was terminated by signal or canceled."
+                }
+            }),
+        ] {
+            write_rpc_line(
+                &mut peer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "ours", "update": frame }
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        write_rpc_result(&mut peer, &json!(7), json!({ "stopReason": "end_turn" }))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    result.unwrap();
+
+    let observed: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    let daemon1 = observed.iter().find_map(|e| match e {
+        UnifiedAgentEvent::ToolResult {
+            tool_use_id,
+            is_error,
+            structured_content,
+            ..
+        } if tool_use_id == "daemon-1" => Some((*is_error, structured_content.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        daemon1,
+        Some((
+            false,
+            Some(json!({ "interrupted": false, "status": "stopped" }))
+        ))
+    );
+    let daemon2 = observed.iter().find_map(|e| match e {
+        UnifiedAgentEvent::ToolResult {
+            tool_use_id,
+            is_error,
+            ..
+        } if tool_use_id == "daemon-2" => Some(*is_error),
+        _ => None,
+    });
+    assert_eq!(daemon2, Some(true));
+}
+
+#[tokio::test]
+async fn antigravity_refusal_consults_outcome_watcher_for_quota_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let conv_dir = dir.path().join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    let sid = "agy-refusal-quota";
+    let db_path = conv_dir.join(format!("{sid}.db"));
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+        [],
+    )
+    .unwrap();
+    let watcher = AntigravityOutcomeWatcher::start_in(dir.path().to_path_buf(), sid);
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 17, 3, ?1)",
+        [b"Error 429, Message: Quota exhausted. Resets in 3m10s., Status: RESOURCE_EXHAUSTED reason:QUOTA_EXHAUSTED".as_slice()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (host, mut peer) = tokio::io::duplex(4096);
+    let (host_read, mut host_write) = tokio::io::split(host);
+    let mut reader = BufReader::new(host_read).lines();
+    let (events, _output) = mpsc::channel(16);
+    let (_commands, mut control) = mpsc::channel(1);
+    let mut catalog = AcpModelCatalog::default();
+    let tools = ManagedAcpTools::default();
+    let mut next_id = 8u64;
+    let live = acp_read_prompt_with_steer(
+        &mut reader,
+        &mut host_write,
+        None,
+        7,
+        &mut next_id,
+        sid,
+        AcpPromptTail::AntigravityWake,
+        None,
+        &tools,
+        &mut catalog,
+        None,
+        Some(watcher),
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        write_rpc_result(&mut peer, &json!(7), json!({ "stopReason": "refusal" }))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    let err = result.expect_err("quota refusal must fail with trajectory diagnosis");
+    assert!(err.contains("QUOTA_EXHAUSTED"), "got: {err}");
+    assert_eq!(
+        crate::errors::classify(&err, None, "", "antigravity").kind,
+        crate::errors::ExternalAgentErrorKind::Quota
+    );
+}
+
+#[tokio::test]
+async fn antigravity_cancel_after_steer_drains_both_retired_and_active_prompts() {
+    let (host, mut peer) = tokio::io::duplex(16384);
+    let (host_read, mut host_write) = tokio::io::split(host);
+    let mut reader = BufReader::new(host_read).lines();
+    let (events, _output) = mpsc::channel(32);
+    let (cmd_tx, mut control) = mpsc::channel(8);
+    let mut catalog = AcpModelCatalog::default();
+    let tools = ManagedAcpTools::default();
+    let mut next_id = 10u64;
+    let live = acp_read_prompt_with_steer(
+        &mut reader,
+        &mut host_write,
+        None,
+        7,
+        &mut next_id,
+        "ours",
+        AcpPromptTail::AntigravityWakeSteer,
+        None,
+        &tools,
+        &mut catalog,
+        None,
+        None,
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        let (peer_read, mut peer_write) = tokio::io::split(&mut peer);
+        let mut peer_lines = BufReader::new(peer_read).lines();
+
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Steer {
+                id: "steer-1".into(),
+                text: "pivot".into(),
+                images: vec![],
+                kind: crate::session::live::MessageInjectionKind::Steer,
+                accepted: acc_tx,
+            })
+            .await
+            .unwrap();
+        let steer_line = peer_lines.next_line().await.unwrap().unwrap();
+        let steer_rpc: Value = serde_json::from_str(&steer_line).unwrap();
+        assert_eq!(steer_rpc["id"], 10);
+        assert!(acc_rx.await.unwrap());
+
+        cmd_tx.send(SessionCommand::Cancel).await.unwrap();
+        let cancel_line = peer_lines.next_line().await.unwrap().unwrap();
+        let cancel_rpc: Value = serde_json::from_str(&cancel_line).unwrap();
+        assert_eq!(cancel_rpc["method"], "session/cancel");
+
+        // Reply to the active steer prompt FIRST, then to the retired prompt.
+        // Both must be drained before cancel succeeds so the wire stays aligned.
+        write_rpc_result(
+            &mut peer_write,
+            &json!(10),
+            json!({ "stopReason": "cancelled" }),
+        )
+        .await
+        .unwrap();
+        write_rpc_result(
+            &mut peer_write,
+            &json!(7),
+            json!({ "stopReason": "cancelled" }),
+        )
+        .await
+        .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err(), "cancelled");
+}
+
+#[test]
+fn antigravity_usage_and_legacy_model_family_resolution() {
+    let usage = usage_from_prompt_result_for_agent(
+        &json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 1000,
+                "outputTokens": 300,
+                "thoughtTokens": 200,
+                "cachedReadTokens": 500
+            }
+        }),
+        Some(1500),
+        true,
+    )
+    .expect("antigravity prompt usage");
+    // On Antigravity, outputTokens already includes thoughtTokens (do not double-count in total).
+    assert_eq!(usage.total_tokens, Some(1800));
+    assert_eq!(usage.output_tokens, Some(300));
+    assert_eq!(usage.reasoning_tokens, Some(200));
+    assert_eq!(usage.cached_input_tokens, Some(500));
+
+    let mut catalog = AcpModelCatalog::default();
+    catalog.merge(
+        json!({
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-3.8-flash",
+                "options": [
+                    { "value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash" },
+                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                ]
+            }]
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert_eq!(
+        resolve_antigravity_config_model_id("gemini-3.8-flash-high", &catalog).as_deref(),
+        Some("gemini-3.8-flash")
+    );
+    assert_eq!(
+        resolve_antigravity_config_model_id("gemini-4-neon", &catalog).as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        resolve_antigravity_config_model_id("unknown-model-high", &catalog),
+        None
+    );
 }

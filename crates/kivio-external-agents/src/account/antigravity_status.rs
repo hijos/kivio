@@ -71,6 +71,7 @@ pub(super) async fn identity(mut command: Command) -> Option<Value> {
     });
     command
         .args(["--settings", &settings.to_string()])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env(STATUS_PATH, scratch.path().join(STATUS_FILE))
         .env("TERM", "xterm-256color");
     terminal_identity(command, scratch).await

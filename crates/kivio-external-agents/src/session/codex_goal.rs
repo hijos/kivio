@@ -23,8 +23,13 @@ impl<'a> GoalCommand<'a> {
             return None;
         }
         let argument = argument.trim();
+        let (subcommand, _) = argument
+            .split_once(char::is_whitespace)
+            .unwrap_or((argument, ""));
         Some(
-            if argument.is_empty() || argument.eq_ignore_ascii_case("edit") {
+            // Codex cannot edit a goal inline; `/goal edit <text>` should show the current goal
+            // rather than overwriting it with a literal "edit ..." objective.
+            if argument.is_empty() || subcommand.eq_ignore_ascii_case("edit") {
                 Self::Show
             } else if argument.eq_ignore_ascii_case("pause") {
                 Self::Pause
@@ -121,6 +126,12 @@ mod tests {
     fn only_standalone_command_words_control_the_goal() {
         for (input, expected) in [
             (" /GOAL\tEdIt ", Some(GoalCommand::Show)),
+            ("/goal edit keep existing goal", Some(GoalCommand::Show)),
+            ("/goal\nEDIT\tmore text", Some(GoalCommand::Show)),
+            (
+                "/goal editable feature",
+                Some(GoalCommand::Set("editable feature")),
+            ),
             ("/goal\nPAUSE", Some(GoalCommand::Pause)),
             (
                 "/goal pause deployment\nthen check",

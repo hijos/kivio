@@ -20,6 +20,21 @@ const REASONING: &[(&str, &str)] = &[
     ("max", "Max"),
 ];
 
+pub const DEFAULT_PI_SANDBOX: &str = "full-access";
+
+pub fn normalize_pi_sandbox(sandbox: Option<&str>) -> &'static str {
+    match sandbox.map(str::trim) {
+        Some("approval-required") => "approval-required",
+        Some("auto-accept-edits") => "auto-accept-edits",
+        _ => DEFAULT_PI_SANDBOX,
+    }
+}
+
+pub fn normalize_pi_service_tier(tier: Option<&str>) -> Option<&str> {
+    tier.map(str::trim)
+        .filter(|tier| !tier.is_empty() && !tier.eq_ignore_ascii_case("default"))
+}
+
 pub fn chat_mcp_extension() -> Result<tempfile::NamedTempFile, String> {
     use std::io::Write;
     let mut file = tempfile::Builder::new()
@@ -92,8 +107,12 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: None,
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
-    delegation: crate::delegation::NATIVE,
-    sandbox_options: &[],
+    delegation: crate::delegation::PI,
+    sandbox_options: &[
+        ("approval-required", "每次确认"),
+        ("auto-accept-edits", "接受编辑"),
+        ("full-access", "完全 (默认)"),
+    ],
     list_models_args: Some(&["--offline", "--list-models"]),
     list_models_timeout_secs: Some(20),
     models_from_stderr: true,
@@ -117,7 +136,7 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         script_windows: None,
         update: super::super::types::UpdateStrategy::Command(&["update", "--self"]),
         latest_version: super::super::types::LatestVersionStrategy::Registry,
-        docs: "https://github.com/badlogic/pi-mono",
+        docs: "https://github.com/earendil-works/pi",
         config_dir: Some(".pi"),
         config_dir_env: None,
         requires_pnpm: false,
@@ -177,7 +196,13 @@ mod tests {
         let path = file.path().to_path_buf();
         let source = std::fs::read_to_string(&path).unwrap();
         assert!(source.contains("pi.registerTool"));
-        assert!(source.contains("process.env.KIVIO_MCP_AUTHORIZATION"));
+        assert!(source.contains("pi.registerPendingNamespace"));
+        assert!(source.contains("isProjectTrusted"));
+        assert!(source.contains("kivio-service-tier"));
+        assert!(source.contains("KIVIO_PI_RUNTIME_MODE"));
+        assert!(source.contains("imageMimeType"));
+        assert!(source.contains("process.env[name]"));
+        assert!(source.contains("KIVIO_MCP_AUTHORIZATION"));
         assert!(!source.contains("Bearer "));
         drop(file);
         assert!(!path.exists());

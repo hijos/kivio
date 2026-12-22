@@ -56,6 +56,15 @@ const agents: DetectedExternalAgent[] = [
       { id: 'plan', label: '计划 (只读)' },
     ],
   },
+  {
+    id: 'pi', name: 'Pi', available: true, models: [],
+    capabilities,
+    sandboxOptions: [
+      { id: 'approval-required', label: '每次确认' },
+      { id: 'auto-accept-edits', label: '接受编辑' },
+      { id: 'full-access', label: '完全 (默认)' },
+    ],
+  },
 ]
 
 describe('derivePermissionModes（底栏模式胶囊）', () => {
@@ -98,6 +107,22 @@ describe('derivePermissionModes（底栏模式胶囊）', () => {
     expect(derivePermissionModes({
       target: 'titlebar', agentRuntime: externalRuntime('opencode', 'plan'), agents,
     }).current).toBe('plan')
+  })
+
+  it('pi defaults to full-access and preserves approval-required and auto-accept-edits', () => {
+    const { options, current } = derivePermissionModes({
+      target: 'titlebar',
+      agentRuntime: externalRuntime('pi'),
+      agents,
+    })
+    expect(current).toBe('full-access')
+    expect(options.map((o) => o.value)).toEqual(['approval-required', 'auto-accept-edits', 'full-access'])
+    expect(derivePermissionModes({
+      target: 'titlebar', agentRuntime: externalRuntime('pi', 'auto-accept-edits'), agents,
+    }).current).toBe('auto-accept-edits')
+    expect(derivePermissionModes({
+      target: 'titlebar', agentRuntime: externalRuntime('pi', 'approval-required'), agents,
+    }).current).toBe('approval-required')
   })
 
   it('还没探测到 agent 列表时也是空表，不会退回 Kivio 三档', () => {

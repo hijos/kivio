@@ -64,14 +64,8 @@ impl AntigravityOutcomeWatcher {
         let start_idx = candidates
             .iter()
             .find(|path| is_regular_non_symlink(path))
-            .map(|path| read_max_step_idx(path))
-            .unwrap_or(Some(-1));
-        let Some(start_idx) = start_idx else {
-            return Self {
-                candidates: Vec::new(),
-                start_idx: -1,
-            };
-        };
+            .and_then(|path| read_max_step_idx(path))
+            .unwrap_or(-1);
         Self {
             candidates,
             start_idx,
@@ -125,7 +119,7 @@ fn read_terminal_error_step_after(path: &Path, after_idx: i64) -> Option<Vec<u8>
     let (idx, step_type, payload): (i64, i64, Option<Vec<u8>>) = conn
         .query_row(
             "SELECT idx, step_type, \
-             CASE WHEN step_type = ?1 AND length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+             CASE WHEN step_type = ?1 THEN substr(step_payload, 1, ?2) ELSE NULL END \
              FROM steps ORDER BY idx DESC LIMIT 1",
             rusqlite::params![ERROR_STEP_TYPE, MAX_ERROR_STEP_PAYLOAD_BYTES],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -136,6 +130,65 @@ fn read_terminal_error_step_after(path: &Path, after_idx: i64) -> Option<Vec<u8>
     } else {
         None
     }
+}
+
+const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+const DISK_FULL_SCAN_WINDOW_BYTES: usize = 8192;
+
+/// Inspect an `agy acp` per-process log file after an unexpected mid-turn exit to detect
+/// disk-full / SQLite-storage-full aborts (`no space left on device` / `database or disk is full`).
+pub fn diagnose_antigravity_disk_full_log(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if !is_regular_non_symlink(path) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 {
+        return None;
+    }
+    let start = size.saturating_sub(MAX_LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(size.min(MAX_LOG_TAIL_BYTES) as usize);
+    file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    let log = String::from_utf8_lossy(&buf);
+    let end = log.rfind("\nSIGABRT: abort").unwrap_or(log.len());
+    let mut window_start = end.saturating_sub(DISK_FULL_SCAN_WINDOW_BYTES);
+    while window_start < end && !log.is_char_boundary(window_start) {
+        window_start += 1;
+    }
+    let matched = log[window_start..end].lines().rev().find(|line| {
+        let trimmed = line.trim();
+        is_go_error_or_warn_line(trimmed)
+            && (trimmed.ends_with(": no space left on device")
+                || trimmed.ends_with(": database or disk is full"))
+    })?;
+    Some(format!(
+        "Antigravity could not save the turn because the disk or database is full: {}",
+        matched.trim()
+    ))
+}
+
+fn is_go_error_or_warn_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 6
+        || !matches!(bytes[0], b'E' | b'W')
+        || !bytes[1..5].iter().all(u8::is_ascii_digit)
+        || bytes[5] != b' '
+    {
+        return false;
+    }
+    let Some(bracket) = line.find(']') else {
+        return false;
+    };
+    let header = &line[..bracket];
+    let Some((before_colon, line_no)) = header.rsplit_once(':') else {
+        return false;
+    };
+    before_colon.ends_with(".go")
+        && !line_no.is_empty()
+        && line_no.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Extract an actionable diagnostic line from a raw Antigravity `ERROR_MESSAGE` protobuf payload.
@@ -158,9 +211,34 @@ pub fn extract_antigravity_trajectory_error(payload: &[u8]) -> Option<String> {
         "VALIDATION_REQUIRED",
         "QUOTA_EXHAUSTED",
         "RESOURCE_EXHAUSTED",
+        "reason:INVALID_MEDIA",
+        "Unable to process input: the file or media data is empty, corrupted, or malformed",
+        "mediaresolve: request inline media budget exceeded",
         "Invalid `signature` in `thinking` block",
         "thinking.signature: Field required",
+        "Corrupted thought signature",
+        "API_KEY_INVALID",
+        "API_KEY_EXPIRED",
+        "API key not valid",
+        "aiplatform.endpoints.predict",
+        "unknown model key MODEL_PLACEHOLDER_",
+        "failed to construct executor: plan model not specified",
+        "Individual quota reached",
+        "Third-party quota reached",
+        "Weekly quota reached",
+        "usage limit reached",
+        "quota limit reached",
+        "You have exhausted your",
+        "prepaid balance is insufficient",
+        "PERMISSION_DENIED (code 403):",
+        "RESOURCE_EXHAUSTED (code 429):",
+        "INVALID_ARGUMENT (code 400):",
+        "UNAUTHENTICATED (code 401):",
+        "INTERNAL (code 500):",
+        "UNAVAILABLE (code 503):",
         "API error (",
+        "request failed (code ",
+        "request failed with status ",
         "request failed: stream idle timeout",
         "stream reading error:",
         "There was a network issue connecting to the server",
@@ -176,7 +254,14 @@ pub fn extract_antigravity_trajectory_error(payload: &[u8]) -> Option<String> {
             // Pull a slightly wider window before structured reason markers so status/URL/reset hints stay attached.
             let start = if matches!(
                 marker,
-                "VALIDATION_REQUIRED" | "QUOTA_EXHAUSTED" | "RESOURCE_EXHAUSTED"
+                "VALIDATION_REQUIRED"
+                    | "QUOTA_EXHAUSTED"
+                    | "RESOURCE_EXHAUSTED"
+                    | "reason:INVALID_MEDIA"
+                    | "API_KEY_INVALID"
+                    | "API_KEY_EXPIRED"
+                    | "aiplatform.endpoints.predict"
+                    | "Corrupted thought signature"
             ) {
                 let back = pos.saturating_sub(120);
                 normalized[..pos]
@@ -232,6 +317,15 @@ pub fn antigravity_supports_prompt_steer(init_result: &serde_json::Value) -> boo
         .is_some_and(|version| version >= (1, 5, 0))
 }
 
+/// `agy acp` >= 1.5.26 lazy-loads client MCP servers behind `call_mcp_tool` unless `_meta.antigravity.eagerMcpServers` names them.
+pub fn antigravity_supports_eager_mcp_servers(init_result: &serde_json::Value) -> bool {
+    init_result
+        .pointer("/agentInfo/version")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_antigravity_version)
+        .is_some_and(|version| version >= (1, 5, 26))
+}
+
 // agy can echo its background-task envelope as assistant text, with or without the role line.
 const TASK_NOTICE_BODY_START: &str = concat!(
     "The following is a <SYSTEM_MESSAGE> not actually sent by the user. ",
@@ -246,16 +340,221 @@ const TASK_NOTICE_WITH_ROLE_START: &str = concat!(
 );
 const TASK_NOTICE_STARTS: [&str; 2] = [TASK_NOTICE_WITH_ROLE_START, TASK_NOTICE_BODY_START];
 const TASK_NOTICE_END: &str = "\n</SYSTEM_MESSAGE>";
+const INVENTED_TURN_MARKER: &str = "USER_REQUEST_WAIT_END";
+const INVENTED_TURN_MARKER_PREFIX: &str = "USER_REQUEST_";
+const INVENTED_TURN_OPENS: [&str; 2] = ["<USER_REQUEST>", "<SYSTEM_MESSAGE>"];
+
+#[derive(Default)]
+struct InventedTurnFilter {
+    fence: Option<(u8, usize)>,
+    line_buf: String,
+    mid_line: bool,
+    pending: String,
+    awaiting_tag: bool,
+    cut: bool,
+}
+
+impl InventedTurnFilter {
+    fn line_might_be_fence_or_marker(&self, line: &str) -> bool {
+        if self.fence.is_none() && INVENTED_TURN_MARKER.starts_with(line) {
+            return true;
+        }
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if leading_spaces > 3 {
+            return false;
+        }
+        let rest = &line[leading_spaces..];
+        if rest.is_empty() {
+            return true;
+        }
+        let ch = rest.as_bytes()[0];
+        if ch != b'`' && ch != b'~' {
+            return false;
+        }
+        let run = rest.bytes().take_while(|&b| b == ch).count();
+        run >= 3 || run == rest.len()
+    }
+    fn update_fence(&mut self, line: &str) {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
+        if leading_spaces > 3 {
+            return;
+        }
+        let rest = &trimmed[leading_spaces..];
+        let Some(&ch) = rest.as_bytes().first() else {
+            return;
+        };
+        if ch != b'`' && ch != b'~' {
+            return;
+        }
+        let run = rest.bytes().take_while(|&b| b == ch).count();
+        if run < 3 {
+            return;
+        }
+        let after = &rest[run..];
+        match self.fence {
+            None => {
+                if ch == b'`' && after.contains('`') {
+                    return;
+                }
+                self.fence = Some((ch, run));
+            }
+            Some((open_ch, open_run)) => {
+                if ch == open_ch && run >= open_run && after.trim().is_empty() {
+                    self.fence = None;
+                }
+            }
+        }
+    }
+
+    fn flush_pending(&mut self, out: &mut String) {
+        let pending = std::mem::take(&mut self.pending);
+        self.awaiting_tag = false;
+        for line in pending.split_inclusive('\n') {
+            self.update_fence(line);
+        }
+        out.push_str(&pending);
+    }
+
+    fn process_complete_line(&mut self, line: &str, out: &mut String) {
+        if self.cut {
+            return;
+        }
+        let body = line.trim_end_matches(['\r', '\n']).trim_end();
+        if !self.pending.is_empty() {
+            if body.is_empty() {
+                self.pending.push_str(line);
+                return;
+            }
+            if !self.awaiting_tag {
+                if body == "user" {
+                    self.awaiting_tag = true;
+                    self.pending.push_str(line);
+                } else {
+                    self.flush_pending(out);
+                    self.update_fence(line);
+                    out.push_str(line);
+                }
+                return;
+            }
+            if INVENTED_TURN_OPENS
+                .iter()
+                .any(|open| body.starts_with(open))
+            {
+                self.pending.clear();
+                self.awaiting_tag = false;
+                self.cut = true;
+            } else {
+                self.flush_pending(out);
+                self.update_fence(line);
+                out.push_str(line);
+            }
+            return;
+        }
+        if self.fence.is_none() && body == INVENTED_TURN_MARKER {
+            self.pending.push_str(line);
+            self.awaiting_tag = false;
+            return;
+        }
+        self.update_fence(line);
+        out.push_str(line);
+    }
+
+    fn push(&mut self, text: &str) -> String {
+        if self.cut || text.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut remaining = text;
+        if self.mid_line {
+            if let Some(nl) = remaining.find('\n') {
+                out.push_str(&remaining[..=nl]);
+                remaining = &remaining[nl + 1..];
+                self.mid_line = false;
+            } else {
+                out.push_str(remaining);
+                return out;
+            }
+        }
+        self.line_buf.push_str(remaining);
+        while let Some(nl) = self.line_buf.find('\n') {
+            let line: String = self.line_buf.drain(..=nl).collect();
+            self.process_complete_line(&line, &mut out);
+            if self.cut {
+                self.line_buf.clear();
+                return out;
+            }
+        }
+        if !self.line_buf.is_empty() {
+            if !self.pending.is_empty() {
+                let body = self.line_buf.trim_end();
+                if !body.is_empty() {
+                    if !self.awaiting_tag {
+                        if !"user".starts_with(body) {
+                            self.flush_pending(&mut out);
+                            out.push_str(&std::mem::take(&mut self.line_buf));
+                            self.mid_line = true;
+                        }
+                    } else if INVENTED_TURN_OPENS
+                        .iter()
+                        .any(|open| body.starts_with(open))
+                    {
+                        self.pending.clear();
+                        self.line_buf.clear();
+                        self.awaiting_tag = false;
+                        self.cut = true;
+                    } else if !INVENTED_TURN_OPENS
+                        .iter()
+                        .any(|open| open.starts_with(body))
+                    {
+                        self.flush_pending(&mut out);
+                        out.push_str(&std::mem::take(&mut self.line_buf));
+                        self.mid_line = true;
+                    }
+                }
+            } else if !self.line_might_be_fence_or_marker(&self.line_buf) {
+                out.push_str(&std::mem::take(&mut self.line_buf));
+                self.mid_line = true;
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        let state = std::mem::take(self);
+        if state.cut {
+            return String::new();
+        }
+        if !state.pending.is_empty() {
+            // Stream ended on `USER_REQUEST_WAIT_END` (or its `user` / `<USER_REQUEST>` prefix).
+            return String::new();
+        }
+        let body = state.line_buf.trim_end();
+        if state.fence.is_none()
+            && body.starts_with(INVENTED_TURN_MARKER_PREFIX)
+            && INVENTED_TURN_MARKER.starts_with(body)
+        {
+            return String::new();
+        }
+        state.line_buf
+    }
+}
 
 #[derive(Default)]
 pub struct AntigravityReplyText {
     tail: String,
     in_notice: bool,
     line_continues: bool,
+    invented_turn: InventedTurnFilter,
 }
 
 impl AntigravityReplyText {
     pub fn push(&mut self, delta: &str) -> String {
+        let stripped = self.push_notice_filter(delta);
+        self.invented_turn.push(&stripped)
+    }
+
+    fn push_notice_filter(&mut self, delta: &str) -> String {
         self.tail.push_str(delta);
         if self.tail.contains('\r') {
             self.tail = self.tail.replace("\r\n", "\n");
@@ -332,12 +631,14 @@ impl AntigravityReplyText {
     }
 
     pub fn finish(&mut self) -> String {
-        let reply = std::mem::take(self);
-        if reply.in_notice {
+        let mut reply = std::mem::take(self);
+        let mut out = if reply.in_notice {
             String::new()
         } else {
-            reply.tail
-        }
+            reply.invented_turn.push(&reply.tail)
+        };
+        out.push_str(&reply.invented_turn.finish());
+        out
     }
 }
 
@@ -597,6 +898,15 @@ mod tests {
         assert!(antigravity_supports_prompt_steer(
             &serde_json::json!({ "agentInfo": { "version": "agy_acp_server_1.5.25" } })
         ));
+        assert!(!antigravity_supports_eager_mcp_servers(
+            &serde_json::json!({ "agentInfo": { "version": "1.5.25" } })
+        ));
+        assert!(antigravity_supports_eager_mcp_servers(
+            &serde_json::json!({ "agentInfo": { "version": "1.5.26" } })
+        ));
+        assert!(antigravity_supports_eager_mcp_servers(
+            &serde_json::json!({ "agentInfo": { "version": "1.6.1" } })
+        ));
     }
 
     #[test]
@@ -659,9 +969,43 @@ mod tests {
         let sig_classified = crate::errors::classify(&sig, None, "", "antigravity");
         assert!(sig_classified.user_message.contains("思考块签名已失效"));
 
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 17, 3, ?1)",
+            [b"Error 400, Message: Unable to process input: the file or media data is empty, corrupted, or malformed., Status: INVALID_ARGUMENT, Details: [map[reason:INVALID_MEDIA]]".as_slice()],
+        )
+        .unwrap();
+        let media = watcher
+            .diagnose_terminal_error()
+            .expect("invalid media error");
+        let media_classified = crate::errors::classify(&media, None, "", "antigravity");
+        assert_eq!(
+            media_classified.kind,
+            crate::errors::ExternalAgentErrorKind::InvalidHistory
+        );
+        assert!(media_classified
+            .user_message
+            .contains("损坏或无效的媒体附件"));
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 17, 3, ?1)",
+            [b"mediaresolve: request inline media budget exceeded".as_slice()],
+        )
+        .unwrap();
+        let budget = watcher
+            .diagnose_terminal_error()
+            .expect("media budget error");
+        let budget_classified = crate::errors::classify(&budget, None, "", "antigravity");
+        assert_eq!(
+            budget_classified.kind,
+            crate::errors::ExternalAgentErrorKind::InvalidHistory
+        );
+        assert!(budget_classified
+            .user_message
+            .contains("媒体内容超出了单次请求上限"));
+
         // A later non-error step (e.g. PLANNER_RESPONSE = 15) means the retry recovered; must not false-positive.
         conn.execute(
-            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 15, 2, ?1)",
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 15, 2, ?1)",
             [b"Recovered answer".as_slice()],
         )
         .unwrap();
@@ -670,5 +1014,165 @@ mod tests {
         // Reject path traversal IDs.
         let bad = AntigravityOutcomeWatcher::start_in(dir.path().to_path_buf(), "../escape");
         assert_eq!(bad.diagnose_terminal_error(), None);
+    }
+
+    #[test]
+    fn antigravity_outcome_watcher_handles_large_stack_traces_new_markers_and_deleted_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let sid = "session-outcome-2";
+        let db_path = conv_dir.join(format!("{sid}.db"));
+
+        // Brand-new empty file before `steps` table exists must not permanently disable the watcher.
+        std::fs::write(&db_path, []).unwrap();
+        let watcher = AntigravityOutcomeWatcher::start_in(dir.path().to_path_buf(), sid);
+        assert_eq!(watcher.diagnose_terminal_error(), None);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+
+        // Payload > 16 KiB (leading error + long Go stack trace) must still diagnose via substr().
+        let mut huge = b"PERMISSION_DENIED (code 403): Permission 'aiplatform.endpoints.predict' denied on resource\n".to_vec();
+        huge.extend(vec![b'x'; 24_000]);
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 17, 3, ?1)",
+            [huge.as_slice()],
+        )
+        .unwrap();
+        let huge_diag = watcher
+            .diagnose_terminal_error()
+            .expect("large payload error");
+        assert!(huge_diag.contains("aiplatform.endpoints.predict"));
+
+        // Gemini corrupted thought signature & individual quota notice.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 17, 3, ?1)",
+            [b"INVALID_ARGUMENT (code 400): Corrupted thought signature".as_slice()],
+        )
+        .unwrap();
+        assert!(watcher
+            .diagnose_terminal_error()
+            .expect("corrupted thought signature")
+            .contains("Corrupted thought signature"));
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 17, 3, ?1)",
+            [b"Individual quota reached. Resets in 2h30m0s.".as_slice()],
+        )
+        .unwrap();
+        let quota = watcher.diagnose_terminal_error().expect("individual quota");
+        assert!(quota.contains("Individual quota reached"));
+        assert_eq!(
+            crate::errors::classify(&quota, None, "", "antigravity").kind,
+            crate::errors::ExternalAgentErrorKind::Quota
+        );
+
+        // Survives deleted DB cleanly without error/panic.
+        drop(conn);
+        std::fs::remove_file(&db_path).unwrap();
+        assert_eq!(watcher.diagnose_terminal_error(), None);
+    }
+
+    #[test]
+    fn diagnose_antigravity_disk_full_log_detects_go_storage_aborts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("agy-acp.log");
+        std::fs::write(
+            &log_path,
+            concat!(
+                "I0418 12:00:00.000000 1234 main.go:42] starting server\n",
+                "E0418 12:01:02.123456 1234 store.go:88] flush trajectory: no space left on device\n",
+                "SIGABRT: abort\n",
+                "PC=0x1234 m=0 sigcode=0\n",
+            ),
+        )
+        .unwrap();
+        let diag = diagnose_antigravity_disk_full_log(&log_path).expect("disk full diagnostic");
+        assert!(diag.contains("no space left on device"));
+
+        std::fs::write(
+            &log_path,
+            "W0418 12:01:02.123456 1234 db.go:19] sqlite commit failed: database or disk is full\n",
+        )
+        .unwrap();
+        let sqlite_diag =
+            diagnose_antigravity_disk_full_log(&log_path).expect("sqlite full diagnostic");
+        assert!(sqlite_diag.contains("database or disk is full"));
+
+        std::fs::write(
+            &log_path,
+            "E0418 12:01:02.123456 1234 net.go:12] request failed: connection reset by peer\n",
+        )
+        .unwrap();
+        assert_eq!(diagnose_antigravity_disk_full_log(&log_path), None);
+    }
+
+    #[test]
+    fn antigravity_reply_filter_strips_invented_user_turns_outside_code_fences() {
+        let run_chunked = |input: &str, chunk_size: usize| {
+            let mut filter = AntigravityReplyText::default();
+            let chars: Vec<char> = input.chars().collect();
+            let mut out = String::new();
+            for chunk in chars.chunks(chunk_size) {
+                let piece: String = chunk.iter().collect();
+                out.push_str(&filter.push(&piece));
+            }
+            out.push_str(&filter.finish());
+            out
+        };
+
+        let invented = concat!(
+            "已完成修改。\n",
+            "USER_REQUEST_WAIT_END\n",
+            "user\n",
+            "<USER_REQUEST>\n",
+            "请帮我再跑一次测试\n",
+            "</USER_REQUEST>\n",
+            "好的，我现在运行。",
+        );
+        for chunk_size in [1, 3, 7, invented.len()] {
+            assert_eq!(run_chunked(invented, chunk_size), "已完成修改。\n");
+        }
+
+        let fenced = concat!(
+            "示例：\n",
+            "```text\n",
+            "USER_REQUEST_WAIT_END\n",
+            "user\n",
+            "<USER_REQUEST>\n",
+            "```\n",
+            "结束。",
+        );
+        for chunk_size in [1, 4, fenced.len()] {
+            assert_eq!(run_chunked(fenced, chunk_size), fenced);
+        }
+
+        let prose_mention = "标志行如下：\nUSER_REQUEST_WAIT_END\n这不是伪造用户输入。";
+        assert_eq!(run_chunked(prose_mention, 5), prose_mention);
+
+        let truncated_marker = "已完成。\nUSER_REQUEST_WAIT";
+        assert_eq!(run_chunked(truncated_marker, 3), "已完成。\n");
+
+        let keep_user_request_word = "已完成。\nUSER_REQUEST";
+        assert_eq!(
+            run_chunked(keep_user_request_word, 4),
+            keep_user_request_word
+        );
+
+        // Mid-line marker split across chunks must never be treated as a line-start marker.
+        let mut mid = AntigravityReplyText::default();
+        let mut mid_out = String::new();
+        mid_out.push_str(&mid.push("prefix "));
+        mid_out.push_str(&mid.push("USER_REQUEST_WAIT_END\nuser\n<USER_REQUEST>\nbody"));
+        mid_out.push_str(&mid.finish());
+        assert_eq!(
+            mid_out,
+            "prefix USER_REQUEST_WAIT_END\nuser\n<USER_REQUEST>\nbody"
+        );
     }
 }

@@ -373,6 +373,8 @@ pub enum SessionCommand {
         service_tier: Option<String>,
         mentions: Vec<(String, String)>,
     },
+    /// Stage per-turn Pi options (e.g. `service_tier` sent to the injected Pi extension before `prompt`).
+    StagePiTurnOptions { service_tier: Option<String> },
     /// Shut the session down (close stdin + kill the child) and end the actor.
     Close,
 }
