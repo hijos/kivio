@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { StrictMode, useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getSettingsCached } from '../api/settingsCache'
+import { getSettingsCached, subscribeSettings } from '../api/settingsCache'
 import { chatApi } from './api'
 import * as chatApiModule from './api'
 import { api, type UpdateInfo } from '../api/tauri'
@@ -26,6 +26,8 @@ import type { ChatProject, Conversation, ConversationListItem } from './types'
 
 vi.mock('../api/settingsCache', () => ({
   getSettingsCached: vi.fn().mockResolvedValue({ chat: {} }),
+  peekSettingsSnapshot: vi.fn(() => null),
+  subscribeSettings: vi.fn(() => () => {}),
 }))
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
@@ -792,6 +794,50 @@ describe('Sidebar refresh lifecycle', () => {
     expect(screen.queryByRole('button', { name: '插件' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '任务' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '作品' })).not.toBeInTheDocument()
+  })
+
+  it('shows Plugins instead of Assistants in Extensions by default and updates live on custom shortcuts', async () => {
+    const user = userEvent.setup()
+    const { props } = setup()
+    const onOpenExtensionsItem = vi.fn()
+    let notifySettings: ((settings: Awaited<ReturnType<typeof getSettingsCached>>) => void) | null = null
+    vi.mocked(subscribeSettings).mockImplementation((listener) => {
+      notifySettings = listener
+      return () => { if (notifySettings === listener) notifySettings = null }
+    })
+
+    render(<Sidebar {...props} onOpenExtensionsItem={onOpenExtensionsItem} />)
+    await user.click(await screen.findByRole('button', { name: '扩展' }))
+
+    expect(screen.getByRole('button', { name: '插件' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '知识库' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '媒体站' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '笔记' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '助手' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '插件' }))
+    expect(onOpenExtensionsItem).toHaveBeenCalledWith('plugins')
+
+    act(() => {
+      notifySettings?.({
+        chat: {},
+        sidebarExtensionShortcuts: ['assistants', 'skill'],
+      } as unknown as Awaited<ReturnType<typeof getSettingsCached>>)
+    })
+    expect(screen.getByRole('button', { name: '助手' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Skill' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '插件' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '助手' }))
+    expect(onOpenExtensionsItem).toHaveBeenLastCalledWith('assistants')
+
+    act(() => {
+      notifySettings?.({
+        chat: {},
+        sidebarExtensionShortcuts: [],
+      } as unknown as Awaited<ReturnType<typeof getSettingsCached>>)
+    })
+    expect(screen.queryByRole('button', { name: '扩展' })).not.toBeInTheDocument()
   })
 
   it('honors disabled auto checks while accepting update notifications and disposing the listener', async () => {

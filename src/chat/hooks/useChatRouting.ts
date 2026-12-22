@@ -4,7 +4,6 @@ import {
   getRouteConversationId,
   getScheduleRoute,
   hashPath,
-  isChatAssistantCenterPath,
   isChatAutomationsPath,
   isChatSchedulesPath,
   isChatKnowledgeCenterPath,
@@ -70,7 +69,6 @@ export function useChatRouting({
     setHash(hash)
   }, [onLeaveConversation])
   const syncOnboardingRoute = useCallback(() => syncNonConversationRoute('#chat/onboarding'), [syncNonConversationRoute])
-  const syncAssistantCenterRoute = useCallback(() => syncNonConversationRoute('#chat/assistants'), [syncNonConversationRoute])
   const syncKnowledgeCenterRoute = useCallback(() => syncNonConversationRoute('#chat/knowledge'), [syncNonConversationRoute])
   const syncNotesRoute = useCallback(() => syncNonConversationRoute('#chat/notes'), [syncNonConversationRoute])
 
@@ -94,11 +92,6 @@ export function useChatRouting({
         setSettingsRoute(settings)
         onLeaveConversation()
         onViewChange('settings')
-        return
-      }
-      if (isChatAssistantCenterPath(path)) {
-        onLeaveConversation()
-        onViewChange('assistants')
         return
       }
       if (isChatKnowledgeCenterPath(path)) {
@@ -220,9 +213,8 @@ export function useChatRouting({
   }, [openEmbeddedSettings])
 
   const openAssistantCenter = useCallback(() => {
-    onViewChange('assistants')
-    syncAssistantCenterRoute()
-  }, [onViewChange, syncAssistantCenterRoute])
+    openEmbeddedSettings('assistants')
+  }, [openEmbeddedSettings])
 
   const openSkillCenter = useCallback(() => {
     openPluginsSettings('skill')
@@ -293,7 +285,6 @@ export function useChatRouting({
     openPluginsSettings,
     syncConversationRoute,
     syncOnboardingRoute,
-    syncAssistantCenterRoute,
     syncKnowledgeCenterRoute,
     syncNotesRoute,
     openEmbeddedSettings,

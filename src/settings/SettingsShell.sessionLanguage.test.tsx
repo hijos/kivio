@@ -91,6 +91,39 @@ describe('SettingsShell session center language slot', () => {
     expect(screen.getByTestId('plugin-center-slot')).toHaveTextContent('zh')
   })
 
+  it('includes the Assistants settings tab and customizes sidebar extension shortcuts under General -> Other', async () => {
+    const user = userEvent.setup()
+    const renderAssistantCenter = (lang: 'zh' | 'en') => <p data-testid="assistant-center-slot">{lang}</p>
+    render(
+      <SettingsShell
+        variant="embedded"
+        onClose={vi.fn()}
+        onSettingsChange={vi.fn()}
+        renderAssistantCenter={renderAssistantCenter}
+        renderReleaseNotes={() => null}
+      />,
+    )
+
+    const pluginsCheckbox = await screen.findByRole('checkbox', { name: i18n.zh.chatNavPlugins })
+    const assistantsCheckbox = screen.getByRole('checkbox', { name: i18n.zh.chatNavAssistants })
+    expect(pluginsCheckbox).toBeChecked()
+    expect(assistantsCheckbox).not.toBeChecked()
+    expect(screen.queryByRole('button', { name: '恢复默认' })).toBeNull()
+
+    await user.click(assistantsCheckbox)
+    expect(assistantsCheckbox).toBeChecked()
+    expect(screen.getByRole('button', { name: '恢复默认' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '上移 助手' }))
+    await user.click(screen.getByRole('button', { name: '恢复默认' }))
+    expect(screen.getByRole('checkbox', { name: i18n.zh.chatNavAssistants })).not.toBeChecked()
+    expect(screen.queryByRole('button', { name: '恢复默认' })).toBeNull()
+
+    const assistantsTab = screen.getByRole('button', { name: i18n.zh.chatNavAssistants })
+    await user.click(assistantsTab)
+    expect(screen.getByTestId('assistant-center-slot')).toHaveTextContent('zh')
+  })
+
   it('renders the unsaved language draft before the canonical snapshot changes', async () => {
     const user = userEvent.setup()
     const onClose = vi.fn()

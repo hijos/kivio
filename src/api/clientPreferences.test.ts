@@ -20,6 +20,7 @@ function snapshot(local: boolean, revision: number): SettingsSnapshot {
       theme: local ? 'light' : 'dark', themeColor: id, customThemes: [], translucentSidebar: local,
       settingsLanguage: local ? 'zh' : 'en', uiFontFamily: id, uiFontMono: id, uiFontScale: local ? 1.1 : 0.8,
       onboardingStatus: local ? 'completed' : 'pending', autoCheckUpdate: local, seenReleaseHighlights: [id],
+      sidebarExtensionShortcuts: local ? ['plugins', 'knowledge', 'media', 'notes'] : ['assistants'],
       providers: [{ id }], chatModel: id, favoriteModels: [],
       chat: { userAvatar: id, userDisplayName: id, systemPrompt: id, maxOutputTokens: 1024 },
     } as unknown as Settings,

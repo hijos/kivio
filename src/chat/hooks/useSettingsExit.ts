@@ -66,7 +66,7 @@ export function useSettingsExit({
       pendingAfterSettingsCloseRef.current = null
     }
     if (chatView !== 'conversation' || prev === chatView) return
-    if (prev === 'assistants' || prev === 'knowledge' || prev === 'settings') {
+    if (prev === 'knowledge' || prev === 'settings') {
       onReturnedToConversation()
     }
   }, [chatView, onReturnedToConversation])

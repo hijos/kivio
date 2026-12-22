@@ -5,7 +5,7 @@ import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { ChatRouteActiveContext } from './chatRouteActiveContext'
 import { SettingsNavFooter, type ConversationSelectionScope } from './Sidebar'
 import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
-import type { ConversationListItem, ConversationSearchHit } from './types'
+import type { ChatAssistant, ConversationListItem, ConversationSearchHit, SkillMeta } from './types'
 
 const SettingsShell = lazy(() => import('../settings/public/shell').then((module) => ({
   default: module.SettingsShell,
@@ -29,6 +29,10 @@ const McpCenter = lazy(() => import('./centers/McpCenter').then((module) => ({
 
 const MarketPage = lazy(() => import('./market/MarketPage').then((module) => ({
   default: module.MarketPage,
+})))
+
+const AssistantCenter = lazy(() => import('./centers/AssistantCenter').then((module) => ({
+  default: module.AssistantCenter,
 })))
 
 export interface ChatSettingsPaneProps {
@@ -56,6 +60,12 @@ export interface ChatSettingsPaneProps {
   onOpenPluginsSettings: (section: PluginSection) => void
   onSkillsChanged: () => void
   onMarketUse: (plugin: MarketPlugin) => Promise<void>
+  availableSkills: SkillMeta[]
+  currentAssistantId: string | null
+  hasCurrentConversation: boolean
+  onStartAssistantChat: (assistant: ChatAssistant) => unknown
+  onStartBuilderChat: () => unknown
+  onApplyAssistant: (assistantId: string | null) => unknown
   dockWorkdir: string
   lang: Lang
   onOpenSettings: (tab?: 'about') => void
@@ -88,6 +98,12 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
   onOpenPluginsSettings,
   onSkillsChanged,
   onMarketUse,
+  availableSkills,
+  currentAssistantId,
+  hasCurrentConversation,
+  onStartAssistantChat,
+  onStartBuilderChat,
+  onApplyAssistant,
   dockWorkdir,
   lang,
   onOpenSettings,
@@ -153,6 +169,25 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
     selectedPluginId,
   ])
 
+  const renderAssistantCenter = useCallback(() => (
+    <Suspense fallback={null}>
+      <AssistantCenter
+        skills={availableSkills}
+        currentAssistantId={currentAssistantId}
+        onStartAssistantChat={(assistant) => void onStartAssistantChat(assistant)}
+        onStartBuilder={() => void onStartBuilderChat()}
+        onApplyAssistant={hasCurrentConversation ? (assistantId) => void onApplyAssistant(assistantId) : undefined}
+      />
+    </Suspense>
+  ), [
+    availableSkills,
+    currentAssistantId,
+    hasCurrentConversation,
+    onApplyAssistant,
+    onStartAssistantChat,
+    onStartBuilderChat,
+  ])
+
   const renderReleaseNotes = useCallback((markdown: string) => (
     <Suspense fallback={<p>{markdown}</p>}>
       <ChatMarkdown content={markdown} />
@@ -189,6 +224,7 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
             onReady={onReady}
             renderSessionCenter={renderSessionCenter}
             renderPluginCenter={renderPluginCenter}
+            renderAssistantCenter={renderAssistantCenter}
             navFooter={<SettingsNavFooter lang={lang} onOpenSettings={onOpenSettings} onSelectLang={onSelectLang} onOpenUsage={onOpenUsage} />}
             renderReleaseNotes={renderReleaseNotes}
             onOpenReleaseHighlights={onOpenReleaseHighlights}

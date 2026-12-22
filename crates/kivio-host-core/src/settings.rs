@@ -2464,6 +2464,10 @@ pub struct Settings {
     /// 已查看过的重大版本更新弹窗 ID 列表，防止同一更新介绍在后续打开时重复弹出。
     #[serde(default)]
     pub seen_release_highlights: Vec<String>,
+    /// 侧边栏「扩展」区域显示的快捷入口 ID 列表（按显示顺序）。
+    /// 缺省为插件、知识库、媒体站、笔记；允许用户显式清空为 `[]` 以隐藏分组。
+    #[serde(default = "default_sidebar_extension_shortcuts")]
+    pub sidebar_extension_shortcuts: Vec<String>,
     // 旧版字段，用于迁移
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai: Option<OpenAIConfig>,
@@ -2624,6 +2628,7 @@ impl Default for Settings {
             image_archive_path: String::new(),
             favorite_models: Vec::new(),
             seen_release_highlights: Vec::new(),
+            sidebar_extension_shortcuts: default_sidebar_extension_shortcuts(),
             openai: None,
         }
     }
@@ -3564,6 +3569,8 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     settings.onboarding_status = normalize_onboarding_status(&settings);
     settings.seen_release_highlights =
         normalize_release_highlight_ids(settings.seen_release_highlights);
+    settings.sidebar_extension_shortcuts =
+        normalize_sidebar_extension_shortcuts(settings.sidebar_extension_shortcuts);
 
     sanitize_external_cli_agents(&mut settings.chat.external_cli_agents);
 
@@ -3586,6 +3593,41 @@ pub fn normalize_release_highlight_ids(ids: Vec<String>) -> Vec<String> {
     if out.len() > MAX_SEEN_RELEASE_HIGHLIGHTS {
         let drop_count = out.len() - MAX_SEEN_RELEASE_HIGHLIGHTS;
         out.drain(0..drop_count);
+    }
+    out
+}
+
+pub const DEFAULT_SIDEBAR_EXTENSION_SHORTCUTS: [&str; 4] =
+    ["plugins", "knowledge", "media", "notes"];
+
+pub const ALLOWED_SIDEBAR_EXTENSION_SHORTCUTS: [&str; 7] = [
+    "plugins",
+    "skill",
+    "mcp",
+    "knowledge",
+    "media",
+    "notes",
+    "assistants",
+];
+
+fn default_sidebar_extension_shortcuts() -> Vec<String> {
+    DEFAULT_SIDEBAR_EXTENSION_SHORTCUTS
+        .iter()
+        .map(|item| (*item).to_string())
+        .collect()
+}
+
+pub fn normalize_sidebar_extension_shortcuts(ids: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !ALLOWED_SIDEBAR_EXTENSION_SHORTCUTS.contains(&trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
     }
     out
 }
@@ -6748,5 +6790,37 @@ mod custom_theme_tests {
             sanitized.seen_release_highlights.last().map(String::as_str),
             Some("release-69")
         );
+    }
+
+    #[test]
+    fn sidebar_extension_shortcuts_defaults_on_legacy_and_sanitizes_custom_order() {
+        let legacy: Settings =
+            serde_json::from_value(legacy_body()).expect("legacy settings parse");
+        assert_eq!(
+            legacy.sidebar_extension_shortcuts,
+            vec!["plugins", "knowledge", "media", "notes"]
+        );
+
+        let mut custom = Settings::default();
+        custom.sidebar_extension_shortcuts = vec![
+            " assistants ".to_string(),
+            "unknown".to_string(),
+            "skill".to_string(),
+            "assistants".to_string(),
+            "".to_string(),
+            "mcp".to_string(),
+        ];
+        let sanitized = sanitize_settings(custom);
+        assert_eq!(
+            sanitized.sidebar_extension_shortcuts,
+            vec!["assistants", "skill", "mcp"]
+        );
+
+        let explicit_empty: Settings = serde_json::from_value(serde_json::json!({
+            "sidebarExtensionShortcuts": []
+        }))
+        .expect("explicit empty shortcuts parse");
+        let sanitized_empty = sanitize_settings(explicit_empty);
+        assert!(sanitized_empty.sidebar_extension_shortcuts.is_empty());
     }
 }

@@ -23,10 +23,6 @@ import type {
   SkillMeta,
 } from './types'
 
-const AssistantCenter = lazy(() => import('./centers/AssistantCenter').then((module) => ({
-  default: module.AssistantCenter,
-})))
-
 const OnboardingShell = lazy(() => import('../onboarding/public/shell').then((module) => ({
   default: module.OnboardingShell,
 })))
@@ -228,6 +224,12 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         onOpenPluginsSettings={onOpenPluginsSettings}
         onSkillsChanged={onSkillsChanged}
         onMarketUse={onMarketUse}
+        availableSkills={availableSkills}
+        currentAssistantId={currentAssistantId}
+        hasCurrentConversation={hasCurrentConversation}
+        onStartAssistantChat={onStartAssistantChat}
+        onStartBuilderChat={onStartBuilderChat}
+        onApplyAssistant={onApplyAssistant}
         dockWorkdir={dockWorkdir}
         lang={lang}
         onOpenSettings={onOpenSettings}
@@ -237,23 +239,6 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         resolveReleaseHighlightsLabel={resolveReleaseHighlightsLabel}
         onRender={onRender}
       />
-    )
-  }
-
-  if (chatView === 'assistants') {
-    return (
-      <div key="center" className={centerPageClass}>
-        {centerPageTopStrip}
-        <Suspense fallback={null}>
-          <AssistantCenter
-            skills={availableSkills}
-            currentAssistantId={currentAssistantId}
-            onStartAssistantChat={(assistant) => void onStartAssistantChat(assistant)}
-            onStartBuilder={() => void onStartBuilderChat()}
-            onApplyAssistant={hasCurrentConversation ? (assistantId) => void onApplyAssistant(assistantId) : undefined}
-          />
-        </Suspense>
-      </div>
     )
   }
 

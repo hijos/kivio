@@ -142,7 +142,7 @@ describe('conversationHash', () => {
 
 describe('extensionsNavItemForView', () => {
   it('maps center views to the extensions nav item and ignores the rest', () => {
-    expect(extensionsNavItemForView('assistants')).toBe('assistants')
+    expect(extensionsNavItemForView('assistants')).toBeNull()
     expect(extensionsNavItemForView('plugins')).toBeNull()
     expect(extensionsNavItemForView('skill')).toBeNull()
     expect(extensionsNavItemForView('mcp')).toBeNull()

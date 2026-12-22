@@ -96,7 +96,6 @@ describe('useChatRouting 分支顺序', () => {
   // 关键：中心页判定必须早于会话解析。若顺序反了，这些路由会被当作会话 id 去加载。
   const centerRoutes: Array<[string, string]> = [
     ['#chat/settings', 'settings'],
-    ['#chat/assistants', 'assistants'],
     ['#chat/knowledge', 'knowledge'],
     ['#chat/notes', 'notes'],
     ['#chat/media', 'media'],
@@ -145,6 +144,7 @@ describe('useChatRouting 分支顺序', () => {
     ['#chat/skill', '#chat/settings?tab=plugins&section=skill', { tab: 'plugins', section: 'skill' }],
     ['#chat/mcp', '#chat/settings?tab=plugins&section=mcp', { tab: 'plugins', section: 'mcp' }],
     ['#chat/sessions', '#chat/settings?tab=sessions', { tab: 'sessions' }],
+    ['#chat/assistants', '#chat/settings?tab=assistants', { tab: 'assistants' }],
   ] as const)('replaces %s in history and restores its selection on remount', (legacy, canonical, selection) => {
     window.history.replaceState({ retained: true }, '', legacy)
     const entries = window.history.length
@@ -347,7 +347,6 @@ describe('useChatRouting sync*Route', () => {
     const r = result.current.routing
     const cases: Array<[() => void, string]> = [
       [r.syncOnboardingRoute, '#chat/onboarding'],
-      [r.syncAssistantCenterRoute, '#chat/assistants'],
       [r.syncKnowledgeCenterRoute, '#chat/knowledge'],
       [r.syncNotesRoute, '#chat/notes'],
     ]
@@ -374,9 +373,11 @@ describe('useChatRouting center openers', () => {
     expect(window.location.hash).toBe('#chat/settings?tab=usage')
     act(() => { result.current.routing.openExtensionsItem('mcp') })
     expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
+    act(() => { result.current.routing.openExtensionsItem('assistants') })
+    expect(window.location.hash).toBe('#chat/settings?tab=assistants')
     act(() => { result.current.routing.openChatSettings() })
     expect(window.location.hash).toBe('#chat/settings')
-    expect(window.history.length).toBe(entries + 3)
+    expect(window.history.length).toBe(entries + 4)
   })
 
   it('opens Tasks on scheduled tasks when no tab has been used', () => {

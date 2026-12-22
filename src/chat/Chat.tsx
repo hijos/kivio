@@ -46,7 +46,6 @@ import {
   getRouteConversationId,
   getScheduleRoute,
   hashPath,
-  isChatAssistantCenterPath,
   isChatKnowledgeCenterPath,
   isChatNotesPath,
   isChatMediaPath,
@@ -404,7 +403,6 @@ const ChatEditor = memo(function ChatEditor({
     const path = hashPath()
     if (isChatOnboardingRoute(path)) return 'onboarding'
     if (getChatSettingsRoute(window.location.hash)) return 'settings'
-    if (isChatAssistantCenterPath(path)) return 'assistants'
     if (isChatKnowledgeCenterPath(path)) return 'knowledge'
     if (isChatNotesPath(path)) return 'notes'
     if (isChatMediaPath(path)) return 'media'
