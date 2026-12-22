@@ -38,6 +38,13 @@
   box-shadow: none;
 }
 
+/* Win10（build < 22000）无 DWM 圆角与 DWMWA_BORDER_COLOR，已关掉原生阴影以消除三边系统主题色边框；
+   由前端补上四边统一的 1px 主题边框，最大化时随 .chat-window-host--maximized 收起。 */
+.chat-window-host--win.chat-window-host--win-self-border:not(.chat-window-host--maximized) .chat-window-shell,
+.dark .chat-window-host--win.chat-window-host--win-self-border:not(.chat-window-host--maximized) .chat-window-shell {
+  border: 1px solid var(--theme-surface-border);
+}
+
 .chat-window-host--maximized {
   padding: 0;
 }
