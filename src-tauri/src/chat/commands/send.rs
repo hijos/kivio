@@ -711,7 +711,7 @@ pub(crate) async fn send_automation_with_inputs(
             .transpose()?
             .unwrap_or_default();
         let content = inputs.prompt(content);
-        send_backend_user_message(
+        let reply = send_backend_user_message(
             app,
             conversation_id,
             content,
@@ -723,8 +723,11 @@ pub(crate) async fn send_automation_with_inputs(
             Some(&|target| check_target(&id, target)),
             Default::default(),
         )
-        .await
-        .and_then(|reply| automation_turn_outcome(&reply, &id))
+        .await?;
+        if let Some((bot_id, text)) = bot_wake_reply_for_im(&reply, &id) {
+            crate::im::push_qq_bot_text(app, bot_id, text);
+        }
+        automation_turn_outcome(&reply, &id)
     }
     .await
     .unwrap_or_else(|error| match error.as_str() {
@@ -732,6 +735,28 @@ pub(crate) async fn send_automation_with_inputs(
         _ => AutomationTurnOutcome::Failed(error),
     });
     Ok(Some((id, outcome)))
+}
+
+fn bot_wake_reply_for_im<'a>(reply: &'a serde_json::Value, id: &str) -> Option<(&'a str, String)> {
+    if !id.starts_with(crate::bots::direct::PREFIX) {
+        return None;
+    }
+    let conversation = &reply["conversation"];
+    let bot_id = conversation["bot_id"].as_str()?;
+    let input = conversation["messages"]
+        .as_array()?
+        .iter()
+        .find(|message| message["id"] == id && message["role"] == "user")?;
+    if input["botDirectMessage"]["messageId"] != id
+        || input["botDirectMessage"]["recipientBotId"] != bot_id
+    {
+        return None;
+    }
+    let ImSendOutcome::Sent { reply_text, .. } = im_turn_outcome(reply, id, |_| None).ok()? else {
+        return None;
+    };
+    (!crate::im::format::should_suppress_outbound(&reply_text) && !is_no_change(&reply_text))
+        .then_some((bot_id, reply_text))
 }
 
 async fn claim_automation_message_when_idle<'a>(
@@ -1414,6 +1439,39 @@ mod automation_send_tests {
         ] {
             assert!(!super::is_no_change(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn bot_wake_push_uses_the_recipient_and_only_the_completed_user_reply() {
+        let id = format!("{}test", crate::bots::direct::PREFIX);
+        let mut reply = json!({"conversation": {
+            "bot_id": "recipient",
+            "messages": [
+                {"id": "old", "role": "assistant", "content": "old answer"},
+                {"id": id, "role": "user", "content": "private request",
+                 "botDirectMessage": {"messageId": id, "recipientBotId": "recipient"}},
+                {"id": "answer", "role": "assistant", "content": "报告已生成", "tool_calls": [
+                    {"name": "bot_send", "status": "success",
+                     "structured_content": {"body": "private reply"}},
+                    {"name": "send_to_user", "source": "mcp", "server_id": "Kivio-server",
+                     "status": "success", "structured_content": {"kivioMessage": "报告已生成"}}
+                ]},
+                {"id": "manual", "role": "user"}
+            ]
+        }});
+        let push = |reply: &serde_json::Value| {
+            super::bot_wake_reply_for_im(reply, &id).map(|(bot, text)| (bot.to_owned(), text))
+        };
+        let expected = Some(("recipient".to_owned(), "报告已生成".to_owned()));
+        assert_eq!(push(&reply), expected);
+        reply["conversation"]["messages"][2]["content"] = json!("");
+        assert_eq!(push(&reply), expected);
+        assert!(super::bot_wake_reply_for_im(&reply, "manual").is_none());
+        reply["conversation"]["messages"][2]["content"] = json!("NO_REPLY");
+        assert!(push(&reply).is_none());
+        reply["conversation"]["messages"][2]["content"] = json!("partial");
+        reply["conversation"]["messages"][2]["stream_outcome"] = json!("interrupted");
+        assert!(push(&reply).is_none());
     }
 
     #[test]

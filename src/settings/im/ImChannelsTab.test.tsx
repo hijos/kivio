@@ -693,12 +693,13 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     }
   })
 
-  it('shows group and proactive controls only on platforms that support them', async () => {
+  it('allows proactive push on QQ and hides group controls on WeChat', async () => {
     const user = userEvent.setup()
     render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} onClose={() => {}} />)
     await user.type(screen.getByPlaceholderText('App ID (cli_...)'), 'cli_feishu')
     await user.click(screen.getByRole('button', { name: 'QQ' }))
-    expect(screen.queryByLabelText('Proactive push', { exact: true })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Proactive push' })).toBeChecked()
+    expect(screen.getByLabelText('Proactive Push Target Chat ID')).toBeInTheDocument()
     expect(screen.getByLabelText('App ID', { exact: true })).toHaveValue('')
     expect(screen.getByRole('button', { name: 'Group Chat Policy' })).toBeInTheDocument()
     await user.click(screen.getByText('Group Context & Safety'))

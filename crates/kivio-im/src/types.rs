@@ -104,6 +104,7 @@ impl ImPlatform {
             Self::Feishu
                 | Self::Wecom
                 | Self::Telegram
+                | Self::Qq
                 | Self::Wechat
                 | Self::Dingtalk
                 | Self::Discord
