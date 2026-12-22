@@ -143,7 +143,7 @@ impl Config {
 
 pub(super) fn valid_device(raw: &str) -> bool {
     (32..=512).contains(&raw.len())
-        && raw.len() % 2 == 0
+        && raw.len().is_multiple_of(2)
         && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

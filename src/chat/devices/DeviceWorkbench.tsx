@@ -16,6 +16,13 @@ import {
   getSharedEnvironmentRegistry,
   scopedEntityKey, type ShellBotRow,
 } from '../../environment-runtime/public/index'
+import {
+  hostKivioLinkApi,
+  safeIsTauriRuntime,
+  type KivioLinkCloudEnvironment,
+  type KivioLinkCloudUser,
+  type KivioLinkHostSnapshot,
+} from '../../api/environmentContracts'
 import { SearchInput } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import { workbenchBots, type BotEndpoint } from '../bots/crossDeviceDelivery'
@@ -196,6 +203,19 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
   const dialog = useRef<HTMLDialogElement>(null)
   const observer = useRef<ReturnType<typeof observeDeviceWorkbench>>()
   const [devices, setDevices] = useState<DeviceDirectory[]>([])
+  const [hostSnap, setHostSnap] = useState<KivioLinkHostSnapshot | null>(null)
+  const [approvingThumbprint, setApprovingThumbprint] = useState<string | null>(null)
+  const [restoringHidden, setRestoringHidden] = useState(false)
+  const [compactViewport, setCompactViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 740px), (max-height: 400px)').matches
+      : false,
+  )
+  const [cloudInfo, setCloudInfo] = useState<{
+    cloudUser: KivioLinkCloudUser | null
+    hiddenCloudEnvironments: ReadonlyArray<KivioLinkCloudEnvironment>
+    remoteEntriesCount: number
+  }>({ cloudUser: null, hiddenCloudEnvironments: [], remoteEntriesCount: 0 })
   const [tab, setTab] = useState<Tab>(initialBot ? 'collaboration' : initialInbox ? 'inbox' : 'directory')
   const [openedCollaboration, setOpenedCollaboration] = useState(!!initialBot)
   const opening = useRef<DeviceWorkbenchTarget>()
@@ -222,7 +242,24 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
     const node = dialog.current
     if (node && !node.open) node.showModal?.()
     const registry = getSharedEnvironmentRegistry()
-    const monitor = observeDeviceWorkbench(registry, setDevices)
+    const syncCloudInfo = () => {
+      const snap = registry.getSnapshot()
+      const entries = snap?.entries ?? []
+      const remoteEntriesCount = entries.filter(
+        entry =>
+          entry.target.kind !== 'PrimaryLocal' &&
+          !registry.isEmbeddedPrimaryLocal(entry.target.environmentId),
+      ).length
+      setCloudInfo({
+        cloudUser: snap?.cloudUser ?? null,
+        hiddenCloudEnvironments: snap?.hiddenCloudEnvironments ?? [],
+        remoteEntriesCount,
+      })
+    }
+    const monitor = observeDeviceWorkbench(registry, (rows) => {
+      setDevices(rows)
+      syncCloudInfo()
+    })
     observer.current = monitor
     return () => {
       opening.current = undefined
@@ -230,6 +267,65 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
       node?.close?.()
     }
   }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 740px), (max-height: 400px)')
+    const onChange = () => setCompactViewport(mq.matches)
+    onChange()
+    mq.addEventListener?.('change', onChange)
+    return () => {
+      mq.removeEventListener?.('change', onChange)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!safeIsTauriRuntime()) return
+    let active = true
+    let receivedUpdate = false
+    let unsub: (() => void) | undefined
+    void hostKivioLinkApi
+      .subscribeChanged((next) => {
+        receivedUpdate = true
+        if (active) setHostSnap(next)
+      })
+      .then((fn) => {
+        if (active) unsub = fn
+        else fn()
+      })
+      .catch(() => {})
+    void hostKivioLinkApi
+      .snapshot()
+      .then((next) => {
+        if (active && !receivedUpdate) setHostSnap(next)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      unsub?.()
+    }
+  }, [])
+
+  function handleRefreshAll() {
+    const registry = getSharedEnvironmentRegistry()
+    const snap = registry.getSnapshot()
+    if (snap?.cloudUser) {
+      void registry.refreshCloudEnvironments?.().catch(() => {})
+    }
+    for (const entry of snap?.entries ?? []) {
+      const id = entry.target.environmentId
+      if (snap?.states?.[id]?.phase === 'backoff') {
+        registry.retryEnvironment?.(id)
+      }
+    }
+    observer.current?.refresh()
+    center?.refresh()
+  }
+
+  function openRemoteAccessSettings() {
+    onClose()
+    window.location.hash = '#chat/settings?tab=remote'
+  }
 
   const { inbox: center, feeds } = useDeviceNotices()
   const [marking, setMarking] = useState(false)
@@ -274,6 +370,51 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
   const hasMore = sections.some(([, items]) => items.length > limit)
   const empty = sections.every(([, items]) => !items.length)
 
+  const pendingApprovalDevices = hostSnap?.config.requireConnectDeviceApproval
+    ? hostSnap.pendingDevices
+    : []
+  const renderPendingApprovalCards = () =>
+    pendingApprovalDevices.map(dev => {
+      const devLabel = dev.label || (zh ? '新设备' : 'New device')
+      const targetId = dev.proofKeyThumbprint || dev.verificationCode
+      const approving = approvingThumbprint === targetId
+      const summary = zh
+        ? `待本机批准 · ${devLabel} · 验证码 ${dev.verificationCode}`
+        : `Pending local approval · ${devLabel} · Code ${dev.verificationCode}`
+      return (
+        <div
+          key={`pending:${targetId}`}
+          className="dw-pending-approval"
+          title={summary}
+        >
+          <span className="block truncate font-medium text-warning">
+            {zh ? `待本机批准 · ${devLabel}` : `Approve · ${devLabel}`}
+          </span>
+          <span className="dw-connection block whitespace-nowrap font-mono">
+            {zh ? `验证码 ${dev.verificationCode}` : `Code ${dev.verificationCode}`}
+          </span>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={approving || !targetId}
+            onClick={() => {
+              if (!targetId) return
+              setApprovingThumbprint(targetId)
+              void hostKivioLinkApi
+                .approveDevice(targetId)
+                .then((next) => setHostSnap(next))
+                .catch((err) => notifyError(err instanceof Error ? err.message : String(err)))
+                .finally(() =>
+                  setApprovingThumbprint((cur) => (cur === targetId ? null : cur)),
+                )
+            }}
+          >
+            {zh ? '批准' : 'Approve'}
+          </Button>
+        </div>
+      )
+    })
+
   const all = zh ? '全部设备' : 'All devices'
   const collab = tab === 'collaboration'
   const names = { directory: all, tasks: zh ? '定时任务' : 'Scheduled tasks',
@@ -294,7 +435,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
         </header>
         <div className="dw-actions">
           <span className="dw-status"><i data-live={online > 0} />{online}/{devices.length} {zh ? '在线' : 'online'}</span>
-          <IconButton variant="ghost" size="sm" label={zh ? '刷新' : 'Refresh'} onClick={() => { observer.current?.refresh(); center?.refresh() }}>
+          <IconButton variant="ghost" size="sm" label={zh ? '刷新' : 'Refresh'} onClick={handleRefreshAll}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
           </IconButton>
           <IconButton variant="ghost" size="sm" label={zh ? '关闭' : 'Close'} onClick={onClose}><X size={17} /></IconButton>
@@ -316,15 +457,20 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
         </nav>
         <div className="dw-devices custom-scrollbar" role="group" aria-label={zh ? '设备' : 'Devices'}>
           <h3>{zh ? '连接状态' : 'Connections'}</h3>
+          {!compactViewport && renderPendingApprovalCards()}
           {devices.map(host => {
+            const approvalPending = !host.online && host.approvalCode
+              ? (zh ? `等待对端批准 · 验证码 ${host.approvalCode}` : `Awaiting approval · Code ${host.approvalCode}`)
+              : ''
             const issue = host.syncFailed ? (zh ? '目录同步失败，点刷新重试' : 'Directory sync failed. Refresh to retry')
               : host.probeFailed ? (zh ? '探测未响应' : 'Probe unanswered') : ''
-            const status = !host.online ? (zh ? '离线' : 'Offline')
+            const status = !host.online
+              ? (approvalPending || (zh ? '离线' : 'Offline'))
               : issue || (host.ready ? (zh ? '在线' : 'Online') : (zh ? '同步中' : 'Syncing'))
             const route = host.route && {
               PrimaryLocal: zh ? '本机' : 'Local', KivioLink: 'Link', Ssh: 'SSH', Direct: zh ? '直连' : 'Direct',
             }[host.route]
-            const detail = [issue, route, host.serverVersion,
+            const detail = [approvalPending, issue, route, host.serverVersion,
               host.roundTripMs !== undefined ? host.roundTripMs + ' ms' : '',
             ].filter(Boolean).join(' · ')
             const files = host.workspaceWatch === undefined ? '' : host.workspaceWatch
@@ -339,13 +485,23 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
               />
               <span className="min-w-0">
                 <span className="block truncate">{host.label}</span>
-                {detail && <span className="dw-connection block truncate">{detail}</span>}
+                {detail && (
+                  <span
+                    className={
+                      approvalPending
+                        ? 'dw-connection block break-words'
+                        : 'dw-connection block truncate'
+                    }
+                  >
+                    {detail}
+                  </span>
+                )}
               </span>
               <span className="dw-status" title={status}>
                 <i data-live={host.ready && !issue} /><span className="sr-only">{status}</span>
               </span>
             </>
-            const name = [host.label, !issue && status, detail, files, host.snapshotAt && new Date(host.snapshotAt).toLocaleString()]
+            const name = [host.label, !issue && !approvalPending && status, detail, files, host.snapshotAt && new Date(host.snapshotAt).toLocaleString()]
               .filter(Boolean).join(' · ')
             return <div className="dw-choice" key={host.environmentId} title={name}>{content}</div>
           })}
@@ -359,12 +515,62 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
                 aria-label={zh ? '搜索设备和条目' : 'Search devices and items'} clearLabel={zh ? '清除' : 'Clear'} />
             )}
           </div>
+          {compactViewport && pendingApprovalDevices.length > 0 && (
+            <div className="dw-pending-approval-banner">
+              {renderPendingApprovalCards()}
+            </div>
+          )}
           {/* Retain the draft and any in-flight receipt for this dialog across tab changes. */}
           {openedCollaboration && <div hidden={!collab} className="dw-scroll custom-scrollbar">
             <CrossDeviceBots initialBot={initialBot} zh={zh} bots={availableBots}
               onOpen={(environmentId, id) => onNavigate({ environmentId, kind: 'conversation', id })} />
           </div>}
           {!collab && <div key={JSON.stringify([tab, term])} className="dw-scroll custom-scrollbar">
+            {cloudInfo.hiddenCloudEnvironments.length > 0 ? (
+              <div className="dw-guidance">
+                <span className="min-w-0 truncate">
+                  {zh
+                    ? `有 ${cloudInfo.hiddenCloudEnvironments.length} 台同账号设备已被隐藏`
+                    : `${cloudInfo.hiddenCloudEnvironments.length} ${cloudInfo.hiddenCloudEnvironments.length === 1 ? 'device' : 'devices'} on your account hidden`}
+                </span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={restoringHidden}
+                  onClick={() => {
+                    if (restoringHidden) return
+                    setRestoringHidden(true)
+                    const registry = getSharedEnvironmentRegistry()
+                    void (registry.adoptAllRemovedCloudEnvironments?.() ?? Promise.resolve())
+                      .catch(err => notifyError(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setRestoringHidden(false))
+                  }}
+                >
+                  {zh ? '一键恢复显示' : 'Restore all'}
+                </Button>
+              </div>
+            ) : cloudInfo.remoteEntriesCount === 0 && (
+              <div className="dw-guidance">
+                <span className="min-w-0 truncate">
+                  {cloudInfo.cloudUser
+                    ? (zh
+                        ? `已登录 ${cloudInfo.cloudUser.email} · 正在等待其他设备登录同一账号`
+                        : `Signed in as ${cloudInfo.cloudUser.email} · Waiting for other devices on this account`)
+                    : (zh
+                        ? '尚未登录 Kivio Link，登录后可自动发现同账号电脑与手机'
+                        : 'Sign in to Kivio Link to automatically discover computers and phones on your account')}
+                </span>
+                {cloudInfo.cloudUser ? (
+                  <Button size="sm" variant="ghost" onClick={handleRefreshAll}>
+                    {zh ? '刷新发现' : 'Refresh discovery'}
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="primary" onClick={openRemoteAccessSettings}>
+                    {zh ? '前往远程访问设置' : 'Remote Access Settings'}
+                  </Button>
+                )}
+              </div>
+            )}
             {devices.filter(host => !host.online && host.snapshotAt).map(host =>
               <p key={host.environmentId} className="dw-note">
                 {host.label} · {zh ? '快照时间' : 'Snapshot'} {new Date(host.snapshotAt!).toLocaleString(zh ? 'zh-CN' : 'en-US')}

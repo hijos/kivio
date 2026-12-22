@@ -10,12 +10,16 @@ import type { ConnectionCatalogEntry, ConnectionRoute, PreparedConnection } from
 import {
   connectionRouteId,
   connectionRouteKind,
+  connectionRouteLabelText,
   connectionRoutes,
   entryWithRoutes,
   insertRoute,
+  isDirectUploadConnection,
   mergeLearnedRoutes,
   ROUTE_KIND_RANK,
+  routeKeepsItsHost,
   routesAfterSignOut,
+  routeTlsFingerprint,
   sendsTokenInClear,
   usableRoutes,
 } from './routes'
@@ -414,5 +418,72 @@ describe('Multi-Route Priority, Anti-Downgrade, 500ms Head-Start Racing & 60s Ho
     expect(preflightSpy).not.toHaveBeenCalled()
     expect(supervisor.getState().activeRouteId).toBe('kivio-link')
     supervisor.dispose()
+  })
+
+  it('gates self-signed tlsFingerprint learned routes behind allowPinnedTls, supports fingerprint rotation, and labels LAN HTTPS routes', () => {
+    const fp1 = `sha256:${'11223344'.repeat(8)}`
+    const fp2 = `sha256:${'55667788'.repeat(8)}`
+    const relay = makeRelayRoute('env-1')
+    const baseEntry: ConnectionCatalogEntry = {
+      target: relay.target,
+      profile: null,
+      enabled: true,
+    }
+
+    // Plain browser mode (allowPinnedTls: false) MUST skip self-signed tlsFingerprint endpoints
+    const browserMerged = mergeLearnedRoutes({
+      entry: baseEntry,
+      activeRoute: relay,
+      allowInsecure: true,
+      allowPinnedTls: false,
+      reported: [
+        { httpBaseUrl: 'https://192.168.1.50:3774', kind: 'lan', tlsFingerprint: fp1 },
+      ],
+    })
+    expect(browserMerged).toBeNull()
+
+    // Desktop mode (allowPinnedTls: true) learns https://<lan>:<port> + persists normalized tlsFingerprint
+    const desktopMerged = mergeLearnedRoutes({
+      entry: baseEntry,
+      activeRoute: relay,
+      allowInsecure: false,
+      allowPinnedTls: true,
+      reported: [
+        { httpBaseUrl: 'https://192.168.1.50:3774', kind: 'lan', tlsFingerprint: fp1.toUpperCase() },
+        // Malformed fingerprint or http: with fingerprint must be rejected
+        { httpBaseUrl: 'https://192.168.1.51:3774', kind: 'lan', tlsFingerprint: 'sha256:short' },
+        { httpBaseUrl: 'http://192.168.1.52:3774', kind: 'lan', tlsFingerprint: fp1 },
+      ],
+    })
+    expect(desktopMerged).not.toBeNull()
+    expect(desktopMerged).toHaveLength(2)
+    const learnedLanTls = desktopMerged![0]!
+    expect(connectionRouteKind(learnedLanTls)).toBe('lan')
+    expect(routeTlsFingerprint(learnedLanTls)).toBe(fp1)
+    expect(routeKeepsItsHost(learnedLanTls)).toBe(true)
+    expect(connectionRouteLabelText(learnedLanTls, true)).toBe('局域网 HTTPS')
+    expect(connectionRouteLabelText(learnedLanTls, false)).toBe('LAN HTTPS')
+    expect(
+      isDirectUploadConnection({
+        target: learnedLanTls.target,
+        httpBaseUrl: 'http://127.0.0.1:54321/',
+        dpopBaseUrl: 'https://192.168.1.50:3774/',
+        tlsFingerprint: fp1,
+      }),
+    ).toBe(true)
+
+    // Fingerprint rotation on the same learned address updates the stored tlsFingerprint
+    const entryWithPinned = entryWithRoutes(baseEntry, desktopMerged!)
+    const rotated = mergeLearnedRoutes({
+      entry: entryWithPinned,
+      activeRoute: relay,
+      allowInsecure: false,
+      allowPinnedTls: true,
+      reported: [
+        { httpBaseUrl: 'https://192.168.1.50:3774', kind: 'lan', tlsFingerprint: fp2 },
+      ],
+    })
+    expect(rotated).not.toBeNull()
+    expect(routeTlsFingerprint(rotated![0]!)).toBe(fp2)
   })
 })

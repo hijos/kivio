@@ -80,6 +80,7 @@ fn serve(
     );
 
     if opts.link || opts.cloud_token.is_some() || opts.for_email.is_some() || opts.label.is_some() {
+        let gateway_for_link = std::sync::Arc::clone(&gateway);
         let connector = std::sync::Arc::clone(gateway.kivio_link().connector());
         let update = kivio_link::tunnel::KivioLinkHostUpdateInput {
             enabled: Some(true),
@@ -93,12 +94,20 @@ fn serve(
             cloud_token: opts
                 .cloud_token
                 .or_else(|| std::env::var("KIVIO_LINK_TOKEN").ok()),
+            cloud_email: None,
+            expected_cloud_user_id: None,
             for_email: opts.for_email,
             unlink: None,
         };
         host::async_runtime::spawn(async move {
+            gateway_for_link.ensure_for_kivio_link().await;
             match connector.update_host_config(update).await {
                 Ok(snap) => {
+                    if !snap.enabled {
+                        gateway_for_link.stop_hidden_loopback_if_idle().await;
+                    } else {
+                        gateway_for_link.reconcile_kivio_link_listeners().await;
+                    }
                     if let Some(pending) = snap.pending_host_request {
                         println!(
                             "Kivio Link waiting for approval ({}): verification code {}",
@@ -109,6 +118,7 @@ fn serve(
                     }
                 }
                 Err(err) => {
+                    gateway_for_link.stop_hidden_loopback_if_idle().await;
                     eprintln!("Kivio Link setup warning: {err}");
                 }
             }

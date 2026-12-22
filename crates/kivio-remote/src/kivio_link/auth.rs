@@ -527,6 +527,45 @@ impl EnvironmentAuthStore {
         Ok(changed)
     }
 
+    /// Revokes all Kivio Link `cloud-connect` DPoP sessions, approved connect devices,
+    /// pending device approvals, and in-memory cloud-connect grants/WS tickets/retired identities.
+    /// Non-cloud sessions (such as local LAN `one-time-token` pairings) remain untouched.
+    pub fn revoke_cloud_connect_sessions(&self) -> Result<Vec<Uuid>, String> {
+        let _io = self.persist_lock.lock();
+        let mut revoked_sessions = Vec::new();
+        let (changed, next) = {
+            let mut stored = self.stored.lock();
+            let had_approved = !stored.approved_devices.is_empty();
+            stored.approved_devices.clear();
+            stored.sessions.retain(|s| {
+                if s.subject == SUBJECT_CLOUD_CONNECT {
+                    revoked_sessions.push(s.session_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            (!revoked_sessions.is_empty() || had_approved, stored.clone())
+        };
+        {
+            let mut grants = self.grants.lock();
+            grants
+                .pairing_grants
+                .retain(|g| g.subject != SUBJECT_CLOUD_CONNECT);
+            grants
+                .ws_tickets
+                .retain(|t| t.subject != SUBJECT_CLOUD_CONNECT);
+            grants.pending_approvals.clear();
+            grants
+                .retired_session_identities
+                .retain(|(_, _, sub, _, _)| sub != SUBJECT_CLOUD_CONNECT);
+        }
+        if changed {
+            self.persist_state(&next)?;
+        }
+        Ok(revoked_sessions)
+    }
+
     pub fn dpop_sessions_snapshot(
         &self,
         now_ms: i64,
@@ -706,9 +745,25 @@ impl EnvironmentAuthStore {
         scopes: Option<Vec<String>>,
         now: DateTime<Utc>,
     ) -> Result<IssuedPairingCredential, String> {
+        self.issue_pairing_credential_with_fp(base_url, bound_thumbprint, scopes, None, now)
+    }
+
+    pub fn issue_pairing_credential_with_fp(
+        &self,
+        base_url: &str,
+        bound_thumbprint: Option<String>,
+        scopes: Option<Vec<String>>,
+        tls_fingerprint: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<IssuedPairingCredential, String> {
         let code = URL_SAFE_NO_PAD.encode(random_bytes::<18>());
         let expires_at = (now + TimeDelta::seconds(PAIRING_CODE_TTL_SECS)).timestamp_millis();
-        let pairing_url = format!("{}/#pair={code}", base_url.trim_end_matches('/'));
+        let pairing_url = match tls_fingerprint {
+            Some(fp) if !fp.is_empty() => {
+                format!("{}/#pair={code}&fp={fp}", base_url.trim_end_matches('/'))
+            }
+            _ => format!("{}/#pair={code}", base_url.trim_end_matches('/')),
+        };
         let qr_svg = QrCode::new(pairing_url.as_bytes())
             .map_err(|e| format!("generate pairing QR: {e}"))?
             .render::<svg::Color<'_>>()
@@ -1967,5 +2022,185 @@ mod tests {
         assert_ne!(rotated_cloud_tok.access_token, cloud_tok.access_token);
         assert!(store.notification_active(cloud_tok.session_id, now_ms + 65 * 60_000));
         assert!(store.session_is_valid(cloud_tok.session_id, now_ms + 65 * 60_000));
+    }
+
+    #[test]
+    fn revoke_cloud_connect_sessions_clears_cloud_state_but_preserves_local_pairing_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvironmentAuthStore::load_or_init(dir.path()).unwrap();
+        let now = Utc::now();
+        let now_sec = now.timestamp();
+        let now_ms = now.timestamp_millis();
+
+        let lan_device = crate::kivio_link::crypto::DpopClientKeyPair::generate().unwrap();
+        let cloud_device = crate::kivio_link::crypto::DpopClientKeyPair::generate().unwrap();
+        let pending_device = crate::kivio_link::crypto::DpopClientKeyPair::generate().unwrap();
+
+        // 1. Create a local LAN pairing session (`one-time-token`).
+        let pair = store
+            .issue_pairing_credential("http://192.168.1.10:3773", None, None, now)
+            .unwrap();
+        let lan_url = "http://192.168.1.10:3773/oauth/token";
+        let lan_proof = lan_device
+            .sign_proof("POST", lan_url, now_sec, None, None)
+            .unwrap();
+        let lan_tok = store
+            .exchange_or_renew_oauth_token(
+                &OAuthTokenRequest {
+                    grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(pair.code),
+                    subject_token_type: None,
+                    requested_token_type: None,
+                    client_label: Some("LAN Laptop".into()),
+                    client_device_type: None,
+                    client_os: None,
+                    scope: None,
+                },
+                Some(&lan_proof),
+                None,
+                lan_url,
+                None,
+                |_, _| false,
+                now,
+            )
+            .unwrap();
+
+        // 2. Enable device approval, approve `cloud_device`, issue & exchange `cloud-connect` session,
+        // and trigger a pending approval for `pending_device`.
+        store.set_require_connect_device_approval(true).unwrap();
+        store
+            .approve_connect_device_at(cloud_device.thumbprint(), now_ms)
+            .unwrap();
+        let (cloud_cred, _) = store.issue_cloud_connect_credential(cloud_device.thumbprint(), now);
+        let cloud_url = "https://link.kivio-desktop.xyz/t/env-1/oauth/token";
+        let cloud_proof = cloud_device
+            .sign_proof("POST", cloud_url, now_sec, None, None)
+            .unwrap();
+        let cloud_tok = store
+            .exchange_or_renew_oauth_token(
+                &OAuthTokenRequest {
+                    grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(cloud_cred),
+                    subject_token_type: Some(TOKEN_TYPE_BOOTSTRAP.into()),
+                    requested_token_type: None,
+                    client_label: Some("Cloud Phone".into()),
+                    client_device_type: None,
+                    client_os: None,
+                    scope: None,
+                },
+                Some(&cloud_proof),
+                None,
+                cloud_url,
+                None,
+                |_, _| false,
+                now,
+            )
+            .unwrap();
+
+        let (pending_cred, _) =
+            store.issue_cloud_connect_credential(pending_device.thumbprint(), now);
+        let pending_proof = pending_device
+            .sign_proof("POST", cloud_url, now_sec, None, None)
+            .unwrap();
+        let pending_res = store.exchange_or_renew_oauth_token(
+            &OAuthTokenRequest {
+                grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                subject_token: Some(pending_cred),
+                subject_token_type: Some(TOKEN_TYPE_BOOTSTRAP.into()),
+                requested_token_type: None,
+                client_label: Some("Waiting Tablet".into()),
+                client_device_type: None,
+                client_os: None,
+                scope: None,
+            },
+            Some(&pending_proof),
+            None,
+            cloud_url,
+            None,
+            |_, _| false,
+            now,
+        );
+        assert!(matches!(
+            pending_res,
+            Err(OAuthExchangeError::ApprovalPending { .. })
+        ));
+        assert_eq!(store.approved_devices().len(), 1);
+        assert_eq!(store.pending_device_approvals(now_ms).len(), 1);
+
+        // Mint WS tickets for both LAN and cloud sessions.
+        let (lan_ws_ticket, _) = store.issue_ws_ticket(
+            &AuthenticatedEnvironmentSession {
+                session_id: lan_tok.session_id,
+                subject: SUBJECT_ONE_TIME_TOKEN.into(),
+                scopes: vec!["environment:full".into()],
+                method: AuthSessionMethod::Dpop,
+                proof_key_thumbprint: Some(lan_device.thumbprint().into()),
+                expires_at_ms: Some(lan_tok.expires_at),
+            },
+            now_ms,
+        );
+        let (cloud_ws_ticket, _) = store.issue_ws_ticket(
+            &AuthenticatedEnvironmentSession {
+                session_id: cloud_tok.session_id,
+                subject: SUBJECT_CLOUD_CONNECT.into(),
+                scopes: vec!["environment:full".into()],
+                method: AuthSessionMethod::Dpop,
+                proof_key_thumbprint: Some(cloud_device.thumbprint().into()),
+                expires_at_ms: Some(cloud_tok.expires_at),
+            },
+            now_ms,
+        );
+
+        // 3. Revoke all cloud-connect sessions!
+        let revoked = store.revoke_cloud_connect_sessions().unwrap();
+        assert_eq!(revoked, vec![cloud_tok.session_id]);
+        assert!(!store.session_is_valid(cloud_tok.session_id, now_ms));
+        assert!(store.session_is_valid(lan_tok.session_id, now_ms));
+        assert!(store.approved_devices().is_empty());
+        assert!(store.pending_device_approvals(now_ms).is_empty());
+
+        // Cloud WS ticket is invalidated; LAN WS ticket still works.
+        let cloud_ws_proof = cloud_device
+            .sign_proof(
+                "GET",
+                "wss://link.kivio-desktop.xyz/t/env-1/ws/v1",
+                now_sec + 1,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .consume_ws_ticket(
+                &cloud_ws_ticket,
+                Some(&cloud_ws_proof),
+                "https://link.kivio-desktop.xyz/t/env-1/ws/v1",
+                now_ms + 1000,
+            )
+            .unwrap()
+            .is_none());
+        let lan_ws_proof = lan_device
+            .sign_proof(
+                "GET",
+                "ws://192.168.1.10:3773/ws/v1",
+                now_sec + 1,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .consume_ws_ticket(
+                &lan_ws_ticket,
+                Some(&lan_ws_proof),
+                "http://192.168.1.10:3773/ws/v1",
+                now_ms + 1000,
+            )
+            .unwrap()
+            .is_some());
+
+        // Reloading from disk confirms persistence.
+        let reloaded = EnvironmentAuthStore::load_or_init(dir.path()).unwrap();
+        assert!(!reloaded.session_is_valid(cloud_tok.session_id, now_ms));
+        assert!(reloaded.session_is_valid(lan_tok.session_id, now_ms));
+        assert!(reloaded.approved_devices().is_empty());
     }
 }

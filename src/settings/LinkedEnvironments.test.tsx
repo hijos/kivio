@@ -1,5 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { RemoteHttpError } from '../api/environmentContracts'
+import { selectEnvironmentView, setEnvironmentCapabilities } from '../api/environmentView'
 import { LinkedEnvironments } from './LinkedEnvironments'
 import { peerLinksApi } from '../api/peerHandoffContracts'
 import { AppNoticeHost } from '../components/AppNotice'
@@ -85,4 +87,112 @@ describe('Linked environments settings', () => {
     expect(screen.queryByText('Stale request')).not.toBeInTheDocument()
     expect(screen.getByText('Current request')).toBeVisible()
   })
+
+  it('invokes remote peer unlink on connected owner host when manually unlinking and disambiguates duplicate device labels', async () => {
+    const runtime = await import('../environment-runtime/public/index')
+    const registry = runtime.getSharedEnvironmentRegistry()
+    const invokeRpc = vi.fn(async () => ({ removed: true }))
+    const fakeSession = {
+      getSessionTier: () => 'owner_full_device',
+      invokeRpc,
+    }
+    const snapSpy = vi.spyOn(registry, 'getSnapshot').mockReturnValue({
+      defaultEnvironmentId: 'env-local',
+      primaryLocalEnvironmentId: 'env-local',
+      entries: [
+        { target: { kind: 'PrimaryLocal', environmentId: 'env-local', label: 'Mac', httpBaseUrl: 'http://127.0.0.1:3773', wsBaseUrl: 'ws://127.0.0.1:3773' }, profile: null, enabled: true },
+        { target: { kind: 'KivioLink', environmentId: 'env-remote-2', label: 'Mac' }, profile: null, enabled: true },
+      ],
+      states: {
+        'env-local': { desired: true, network: 'online', phase: 'connected', stage: null, attempt: 1, generation: 1, lastFailure: null, retryAt: null, activeRouteId: 'primary-local', refusedRouteIds: [] },
+        'env-remote-2': { desired: true, network: 'online', phase: 'connected', stage: null, attempt: 1, generation: 1, lastFailure: null, retryAt: null, activeRouteId: 'kivio-link', refusedRouteIds: [] },
+      },
+      cloudUser: null,
+      cloudRelayUrl: '',
+      cloudEnvironments: [],
+      removedRelayEnvironmentIds: [],
+      hiddenCloudEnvironments: [],
+      weights: {},
+      resources: {},
+      serverConfigs: {},
+      autoBalanceDrafts: false,
+    })
+    const supSpy = vi.spyOn(registry, 'getSupervisor').mockReturnValue({
+      getSession: () => fakeSession,
+    } as never)
+    vi.mocked(peerLinksApi.list).mockResolvedValue({
+      incoming: [],
+      requests: [],
+      outgoing: [
+        {
+          environmentId: 'env-remote-2',
+          label: 'Mac',
+          urls: ['https://relay.example/t/env-remote-2'],
+          access: 'full_access',
+          status: 'reachable',
+          linkedAt: Date.now(),
+          expiresAt: Date.now() + 3600_000,
+        },
+      ],
+    })
+    vi.mocked(peerLinksApi.unlink).mockResolvedValue({ removed: true, endedThere: true })
+
+    try {
+      render(<LinkedEnvironments zh={false} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Manage links' }))
+      // Disambiguated label includes environment id prefix when two entries share "Mac"
+      expect(await screen.findByText(/Mac/)).toBeVisible()
+      fireEvent.click(await screen.findByRole('button', { name: 'Unlink' }))
+      await waitFor(() => {
+        expect(peerLinksApi.unlink).toHaveBeenCalledWith('env-remote-2')
+        expect(invokeRpc).toHaveBeenCalledWith('kivio_peer_settings', {
+          action: { action: 'unlink', environment_id: 'env-local' },
+        })
+      })
+    } finally {
+      snapSpy.mockRestore()
+      supSpy.mockRestore()
+    }
+  })
+
+  it('skips peerLinksApi calls in session_basic, stops polling on requires_full_device, and hides primaryLocal auto-sync controls on remote view', async () => {
+    vi.mocked(peerLinksApi.targets).mockClear()
+    vi.mocked(peerLinksApi.list).mockClear()
+    setEnvironmentCapabilities({ sessionTier: 'session_basic', hostPhysicalTools: false })
+    try {
+      const { rerender } = render(<><AppNoticeHost lang="zh" /><LinkedEnvironments zh={true} /></>)
+      expect(screen.queryByText(/OwnerFullDevice/)).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '管理连接' }))
+      expect(await screen.findByText(/跨设备 Bot 链接需要全权设备 HTTPS\/DPoP 或 Kivio Link 会话/)).toBeVisible()
+      expect(peerLinksApi.targets).not.toHaveBeenCalled()
+      expect(peerLinksApi.list).not.toHaveBeenCalled()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+      // Switch to owner_full_device on a remote view (primaryLocal: false) and return requires_full_device 403 -> stops polling cleanly
+      vi.useFakeTimers()
+      selectEnvironmentView('env-remote-view', false, null, {
+        sessionTier: 'owner_full_device',
+        hostPhysicalTools: false,
+      })
+      vi.mocked(peerLinksApi.list).mockRejectedValue(
+        new RemoteHttpError(403, 'forbidden', { code: 'requires_full_device' }),
+      )
+      vi.mocked(peerLinksApi.targets).mockRejectedValue(
+        new RemoteHttpError(403, 'forbidden', { code: 'requires_full_device' }),
+      )
+      rerender(<><AppNoticeHost lang="zh" /><LinkedEnvironments zh={true} /></>)
+      await act(async () => { await Promise.resolve() })
+      expect(peerLinksApi.list).toHaveBeenCalledTimes(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+      expect(peerLinksApi.list).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+      selectEnvironmentView('', true, null, { sessionTier: 'local_admin', hostPhysicalTools: true })
+    }
+  })
+})
+
+afterEach(() => {
+  selectEnvironmentView('', true, null, { sessionTier: 'local_admin', hostPhysicalTools: true })
 })

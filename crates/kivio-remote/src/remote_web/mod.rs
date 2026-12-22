@@ -65,8 +65,11 @@ pub struct RemoteWebGateway {
 #[derive(Default)]
 struct GatewayRuntime {
     bound_addr: Option<SocketAddr>,
+    tls_bound_addr: Option<SocketAddr>,
+    tls_preferred_port: Option<u16>,
     last_error: Option<String>,
     listener: Option<RunningListener>,
+    tls_listener: Option<RunningTlsListener>,
     active_ws_sessions: HashMap<Uuid, ActiveDevice>,
 }
 
@@ -74,6 +77,12 @@ struct RunningListener {
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     _mdns: Option<crate::kivio_link::discovery::LanMdnsAdvertiser>,
+}
+
+struct RunningTlsListener {
+    handle: axum_server::Handle,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct ActiveDevice {
@@ -184,6 +193,34 @@ impl RemoteWebGateway {
         *self.snapshot_listener.lock() = Some(listener);
     }
 
+    /// Wires `KivioLinkHostConnector`'s cross-account / unlink session revocation hook
+    /// and idle hidden-loopback teardown hook via weak references (no Arc cycle).
+    pub fn install_connector_session_revoker(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.kivio_link
+            .connector()
+            .set_session_revoked_listener(Arc::new(move |session_ids, reason| {
+                if let Some(gateway) = weak.upgrade() {
+                    for &sid in session_ids {
+                        gateway.disconnect_ws_session(sid, reason);
+                    }
+                    gateway.notify_changed();
+                }
+            }));
+        let weak_idle = Arc::downgrade(self);
+        self.kivio_link
+            .connector()
+            .set_idle_listener_stopper(Arc::new(move || {
+                if let Some(gateway) = weak_idle.upgrade() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            gateway.stop_hidden_loopback_if_idle().await;
+                        });
+                    }
+                }
+            }));
+    }
+
     // Durable work follows the session that authorized it, even after the
     // controller closes. Never use an open socket as proof of continued access.
     pub fn full_session_active(&self, id: Uuid) -> bool {
@@ -242,6 +279,15 @@ impl RemoteWebGateway {
         self.runtime.lock().bound_addr
     }
 
+    pub fn tls_bound_addr(&self) -> Option<SocketAddr> {
+        self.runtime.lock().tls_bound_addr
+    }
+
+    pub fn lan_cookie_web_allowed(&self) -> bool {
+        let cfg = self.config.lock();
+        cfg.enabled && cfg.bind_mode == RemoteWebBindMode::Lan
+    }
+
     pub fn is_running(&self) -> bool {
         self.runtime.lock().bound_addr.is_some()
     }
@@ -279,10 +325,11 @@ impl RemoteWebGateway {
     pub fn snapshot(&self, now: DateTime<Utc>) -> RemoteWebSnapshot {
         let config = self.config.lock().clone();
         let auth = self.auth.lock();
-        let (bound_addr, last_error, active_ws_count, mut sessions) = {
+        let (bound_addr, tls_bound_addr, last_error, active_ws_count, mut sessions) = {
             let runtime = self.runtime.lock();
             (
                 runtime.bound_addr,
+                runtime.tls_bound_addr,
                 runtime.last_error.clone(),
                 runtime
                     .active_ws_sessions
@@ -308,7 +355,10 @@ impl RemoteWebGateway {
             sessions.sort_by_key(|s| std::cmp::Reverse(s.last_seen_at));
         }
 
-        let network = auth::detect_network_info(&config, bound_addr.map(|addr| addr.port()));
+        let tls_ep =
+            tls_bound_addr.map(|addr| (addr.port(), self.kivio_link.lan_tls().fingerprint()));
+        let network =
+            auth::detect_network_info_with_tls(&config, bound_addr.map(|addr| addr.port()), tls_ep);
         RemoteWebSnapshot {
             config,
             running: bound_addr.is_some(),
@@ -390,18 +440,61 @@ impl RemoteWebGateway {
     }
 
     /// Starts an internal loopback HTTP/WS listener on demand (e.g. when Desktop enables
-    /// `Kivio Link` or requests `PrimaryLocal` info) without changing LAN exposure.
+    /// `Kivio Link` or requests `PrimaryLocal` info) without changing LAN exposure or
+    /// clobbering a saved configured port.
     pub async fn ensure_loopback_started(self: &Arc<Self>) {
         let _guard = self.lifecycle.lock().await;
         if self.runtime.lock().bound_addr.is_some() {
+            let stored = self.config.lock().clone();
+            let kl_enabled = self.kivio_link.connector().snapshot().enabled;
+            self.reconcile_tls_listener(&stored, kl_enabled).await;
             return;
         }
-        let mut cfg = self.config.lock().clone();
-        cfg.enabled = true;
-        if cfg.bind_mode != RemoteWebBindMode::Lan {
-            cfg.port = 0;
+        let stored = self.config.lock().clone();
+        if stored.enabled {
+            self.reconcile_listener_inner(&stored, None).await;
+        } else {
+            let hidden = RemoteWebConfig {
+                enabled: true,
+                bind_mode: RemoteWebBindMode::Loopback,
+                port: 0,
+                ..stored
+            };
+            self.reconcile_listener_inner(&hidden, None).await;
         }
-        self.reconcile_listener(&cfg).await;
+    }
+
+    /// Ensures BOTH the local HTTP/WS listener and the companion LAN Pinned-TLS listener
+    /// are bound BEFORE `KivioLinkHostConnector::update_host_config` generates its initial
+    /// `LinkProof` descriptor.
+    pub async fn ensure_for_kivio_link(self: &Arc<Self>) {
+        let _guard = self.lifecycle.lock().await;
+        let stored = self.config.lock().clone();
+        self.reconcile_listener_inner(&stored, Some(true)).await;
+    }
+
+    /// Reconciles both HTTP and companion LAN TLS listeners against current config and
+    /// `KivioLinkHostConnector` enabled state.
+    pub async fn reconcile_kivio_link_listeners(self: &Arc<Self>) {
+        let _guard = self.lifecycle.lock().await;
+        let config = self.config.lock().clone();
+        self.reconcile_listener_inner(&config, None).await;
+        self.notify_changed();
+    }
+
+    /// Stops the hidden loopback listener if both Remote Web and Kivio Link are disabled,
+    /// and reconciles the companion LAN TLS listener.
+    pub async fn stop_hidden_loopback_if_idle(self: &Arc<Self>) {
+        let _guard = self.lifecycle.lock().await;
+        let config = self.config.lock().clone();
+        let kl_enabled = self.kivio_link.connector().snapshot().enabled;
+        if !config.enabled && !kl_enabled {
+            self.reconcile_listener_inner(&config, Some(false)).await;
+            self.notify_changed();
+        } else {
+            self.reconcile_tls_listener(&config, kl_enabled).await;
+            self.notify_changed();
+        }
     }
 
     /// Starts the gateway explicitly with `config` (used by headless `kivio up`).
@@ -425,13 +518,8 @@ impl RemoteWebGateway {
 
     pub async fn start(self: &Arc<Self>) {
         let _guard = self.lifecycle.lock().await;
-        let mut config = self.config.lock().clone();
+        let config = self.config.lock().clone();
         if (config.enabled && config.auto_start) || self.kivio_link.connector().snapshot().enabled {
-            if !config.enabled {
-                config.enabled = true;
-                config.bind_mode = RemoteWebBindMode::Loopback;
-                config.port = 0;
-            }
             self.reconcile_listener(&config).await;
             self.notify_changed();
         }
@@ -452,15 +540,52 @@ impl RemoteWebGateway {
     }
 
     async fn reconcile_listener(self: &Arc<Self>, config: &RemoteWebConfig) {
-        let addr = SocketAddr::from((config.bind_mode.address(), config.port));
-        if config.enabled && config.port != 0 && self.runtime.lock().bound_addr == Some(addr) {
-            return;
+        self.reconcile_listener_inner(config, None).await;
+    }
+
+    async fn reconcile_listener_inner(
+        self: &Arc<Self>,
+        config: &RemoteWebConfig,
+        kivio_link_enabled_override: Option<bool>,
+    ) {
+        let kivio_link_enabled = kivio_link_enabled_override
+            .unwrap_or_else(|| self.kivio_link.connector().snapshot().enabled);
+
+        // Reconcile the companion LAN Pinned-TLS listener first so mDNS & initial descriptors
+        // immediately see the active TLS port and fingerprint.
+        self.reconcile_tls_listener(config, kivio_link_enabled)
+            .await;
+
+        let desired = if config.enabled {
+            Some(SocketAddr::from((config.bind_mode.address(), config.port)))
+        } else if kivio_link_enabled {
+            Some(SocketAddr::from((RemoteWebBindMode::Loopback.address(), 0)))
+        } else {
+            None
+        };
+
+        let current_bound = self.runtime.lock().bound_addr;
+        match (desired, current_bound) {
+            (Some(target), Some(bound))
+                if config.enabled && target.port() != 0 && bound == target =>
+            {
+                return;
+            }
+            (Some(_), Some(bound))
+                if !config.enabled
+                    && bound.ip().is_loopback()
+                    && (config.port == 0 || bound.port() != config.port) =>
+            {
+                return;
+            }
+            _ => {}
         }
-        self.stop_listener().await;
+
+        self.stop_http_listener().await;
         self.runtime.lock().last_error = None;
-        if !config.enabled {
+        let Some(addr) = desired else {
             return;
-        }
+        };
 
         let Some(backend) = self.backend.lock().clone() else {
             self.runtime.lock().last_error =
@@ -498,28 +623,54 @@ impl RemoteWebGateway {
                 }
             });
 
-            let task = tokio::spawn(server::serve(
-                listener,
+            // Build the Axum router and attach it synchronously to KivioLinkHostConnector BEFORE
+            // spawning the listener task so `local_router` and `local_bound_addr` are populated
+            // the instant `ensure_loopback_started()` or `start_with_override_config()` returns.
+            let prepared = server::prepare_server(
                 Arc::clone(self),
                 backend,
                 static_root,
+                Some(bound_addr),
                 shutdown.clone(),
-            ));
+            );
+            let task = tokio::spawn(server::serve_prepared(listener, prepared, shutdown.clone()));
             let mdns = if !bound_addr.ip().is_loopback() {
                 let desc = self.kivio_link.descriptor_service();
                 let env_id = desc.environment_id().to_owned();
-                let label = desc.default_label().to_owned();
+                let label = self
+                    .kivio_link
+                    .connector()
+                    .configured_label()
+                    .unwrap_or_else(|| desc.default_label().to_owned());
                 let platform = desc.platform().clone();
                 let port = bound_addr.port();
-                crate::kivio_link::discovery::LanMdnsAdvertiser::start(
+                let tailscale_https = tokio::time::timeout(
+                    Duration::from_millis(900),
+                    desc.tailscale_https_url(port),
+                )
+                .await
+                .ok()
+                .flatten();
+                let tls_ep = self
+                    .runtime
+                    .lock()
+                    .tls_bound_addr
+                    .map(|a| (a.port(), self.kivio_link.lan_tls().fingerprint().to_owned()));
+                match crate::kivio_link::discovery::LanMdnsAdvertiser::start(
                     &env_id,
                     &label,
                     port,
                     &platform.os,
                     platform.machine.as_deref(),
-                    None,
-                )
-                .ok()
+                    tailscale_https.as_deref(),
+                    tls_ep.as_ref().map(|(p, fp)| (*p, fp.as_str())),
+                ) {
+                    Ok(advertiser) => Some(advertiser),
+                    Err(err) => {
+                        eprintln!("Failed to start LAN mDNS advertiser on port {port}: {err}");
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -538,6 +689,95 @@ impl RemoteWebGateway {
         }
     }
 
+    async fn reconcile_tls_listener(
+        self: &Arc<Self>,
+        config: &RemoteWebConfig,
+        kivio_link_enabled: bool,
+    ) {
+        let want_tls =
+            kivio_link_enabled || (config.enabled && config.bind_mode == RemoteWebBindMode::Lan);
+        if !want_tls {
+            self.stop_tls_listener().await;
+            return;
+        }
+        // Derive the preferred TLS port from the persisted config (never from `hidden.port == 0`
+        // during `ensure_loopback_started()`) so startup races never pin an ephemeral TLS port.
+        let persisted_port = self.config.lock().port;
+        let preferred_port = if persisted_port > 0 && persisted_port < u16::MAX {
+            persisted_port.saturating_add(1)
+        } else {
+            0
+        };
+        let current = {
+            let rt = self.runtime.lock();
+            (rt.tls_bound_addr, rt.tls_preferred_port)
+        };
+        if let (Some(_bound), Some(prev_preferred)) = current {
+            if prev_preferred == preferred_port {
+                return;
+            }
+            self.stop_tls_listener().await;
+        }
+        let Some(backend) = self.backend.lock().clone() else {
+            return;
+        };
+        let static_root = backend.debug_dist_dir();
+
+        let std_listener =
+            match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, preferred_port)) {
+                Ok(l) => l,
+                Err(_) => match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        eprintln!("Failed to bind companion LAN TLS listener: {err}");
+                        return;
+                    }
+                },
+            };
+        if let Err(err) = std_listener.set_nonblocking(true) {
+            eprintln!("Failed to set LAN TLS listener nonblocking: {err}");
+            return;
+        }
+        let Ok(tls_bound_addr) = std_listener.local_addr() else {
+            return;
+        };
+
+        let lan_tls = self.kivio_link.lan_tls();
+        let rustls_config =
+            axum_server::tls_rustls::RustlsConfig::from_config(lan_tls.server_config());
+        let handle = axum_server::Handle::new();
+        let shutdown = CancellationToken::new();
+        let prepared = server::prepare_tls_server(
+            Arc::clone(self),
+            backend,
+            static_root,
+            Some(tls_bound_addr),
+            shutdown.clone(),
+        );
+        let task = tokio::spawn(server::serve_prepared_tls(
+            std_listener,
+            rustls_config,
+            handle.clone(),
+            prepared,
+            shutdown.clone(),
+        ));
+
+        self.kivio_link
+            .descriptor_service()
+            .set_lan_tls_endpoint(Some((
+                tls_bound_addr.port(),
+                lan_tls.fingerprint().to_owned(),
+            )));
+        let mut runtime = self.runtime.lock();
+        runtime.tls_bound_addr = Some(tls_bound_addr);
+        runtime.tls_preferred_port = Some(preferred_port);
+        runtime.tls_listener = Some(RunningTlsListener {
+            handle,
+            shutdown,
+            task,
+        });
+    }
+
     pub async fn stop(&self) -> Option<ServerOwnershipGuard> {
         let _guard = self.lifecycle.lock().await;
         self.kivio_link.shutdown().await;
@@ -548,11 +788,17 @@ impl RemoteWebGateway {
     }
 
     async fn stop_listener(&self) {
+        self.stop_tls_listener().await;
+        self.stop_http_listener().await;
+    }
+
+    async fn stop_http_listener(&self) {
         let listener = {
             let mut runtime = self.runtime.lock();
             runtime.bound_addr = None;
             runtime.listener.take()
         };
+        self.kivio_link.connector().set_local_bound_addr(None);
         if let Some(RunningListener {
             shutdown,
             mut task,
@@ -565,6 +811,35 @@ impl RemoteWebGateway {
                 .await
                 .is_err()
             {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    async fn stop_tls_listener(&self) {
+        let tls_listener = {
+            let mut runtime = self.runtime.lock();
+            runtime.tls_bound_addr = None;
+            runtime.tls_preferred_port = None;
+            runtime.tls_listener.take()
+        };
+        self.kivio_link
+            .descriptor_service()
+            .set_lan_tls_endpoint(None);
+        if let Some(RunningTlsListener {
+            handle,
+            shutdown,
+            mut task,
+        }) = tls_listener
+        {
+            shutdown.cancel();
+            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+            if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                handle.shutdown();
                 task.abort();
                 let _ = task.await;
             }
@@ -688,7 +963,7 @@ impl RemoteWebGateway {
                     ChatRunEvent::ToolApprovalWithdrawn { .. }
                     | ChatRunEvent::SessionConsentResolved
                     | ChatRunEvent::UserPromptResolved { .. } => {
-                        let is_running = summary.map_or(true, |s| s.is_running);
+                        let is_running = summary.is_none_or(|s| s.is_running);
                         (
                             "conversation.interaction_resolved",
                             false,
@@ -842,18 +1117,30 @@ impl RemoteWebGateway {
             }
             None if snapshot.config.bind_mode == RemoteWebBindMode::Lan => snapshot
                 .network
-                .lan_urls
-                .into_iter()
-                .next()
-                .unwrap_or(snapshot.network.local_url),
-            None => snapshot.network.local_url,
+                .lan_tls_urls
+                .first()
+                .cloned()
+                .or_else(|| snapshot.network.lan_urls.first().cloned())
+                .unwrap_or_else(|| snapshot.network.local_url.clone()),
+            None => snapshot.network.local_url.clone(),
         };
 
+        let normalized_base = base.trim_end_matches('/');
+        let tls_fp_for_qr = snapshot.network.tls_fingerprint.as_deref().filter(|_| {
+            snapshot.network.lan_tls_urls.iter().any(|u| {
+                u.trim_end_matches('/')
+                    .eq_ignore_ascii_case(normalized_base)
+            })
+        });
+
         if let Some(bound) = bound_thumbprint {
-            let issued =
-                self.kivio_link
-                    .auth()
-                    .issue_pairing_credential(&base, Some(bound), None, now)?;
+            let issued = self.kivio_link.auth().issue_pairing_credential_with_fp(
+                &base,
+                Some(bound),
+                None,
+                tls_fp_for_qr,
+                now,
+            )?;
             return Ok(RemoteWebPairingInfo {
                 code: issued.code,
                 expires_at: issued.expires_at,
@@ -865,7 +1152,7 @@ impl RemoteWebGateway {
 
         self.auth
             .lock()
-            .create_pairing(&base, now)
+            .create_pairing_with_fp(&base, tls_fp_for_qr, now)
             .map_err(|error| error.to_string())
     }
 
@@ -1122,5 +1409,260 @@ mod tests {
         assert_eq!(snapshot.active_ws_count, 2);
         assert!(snapshot.sessions[0].online);
         assert_eq!(snapshot.network.local_url, "http://127.0.0.1:4800");
+    }
+
+    struct NoopBackend;
+
+    impl RemoteBackend for NoopBackend {
+        fn rpc<'a>(
+            &'a self,
+            _cmd: String,
+            _args: Value,
+            _session: &'a crate::kivio_link::auth::AuthenticatedEnvironmentSession,
+            _reserved_creation_id: Option<String>,
+        ) -> self::backend::BoxFuture<'a, self::backend::ApiResult<self::backend::RpcBody>>
+        {
+            Box::pin(async { Ok(self::backend::RpcBody::Json("{}".into())) })
+        }
+
+        fn listen(
+            &self,
+            _event: &str,
+            _handler: self::backend::EventHandler,
+        ) -> self::backend::Unlisten {
+            Box::new(|| {})
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_remote_web_keeps_hidden_loopback_listener_while_kivio_link_is_enabled() {
+        use crate::kivio_link::tunnel::KivioLinkHostUpdateInput;
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let gateway = Arc::new(RemoteWebGateway::load_owned(owner, "desktop").unwrap());
+        gateway.set_backend(Arc::new(NoopBackend));
+
+        // Enable Kivio Link first, then start Remote Web on loopback port 0.
+        gateway
+            .kivio_link()
+            .connector()
+            .update_host_config(KivioLinkHostUpdateInput {
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Pick an available non-privileged port (`save_config` requires >= 1024).
+        let probe_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let enabled_snap = gateway
+            .apply_config(RemoteWebConfig {
+                enabled: true,
+                auto_start: true,
+                bind_mode: RemoteWebBindMode::Loopback,
+                port: probe_port,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(enabled_snap.running);
+        assert_eq!(gateway.bound_addr().unwrap().port(), probe_port);
+
+        // Toggle Remote Web OFF while Kivio Link remains ON: hidden loopback listener must stay live.
+        let disabled_rw = gateway
+            .apply_config(RemoteWebConfig {
+                enabled: false,
+                auto_start: false,
+                bind_mode: RemoteWebBindMode::Loopback,
+                port: probe_port,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!disabled_rw.config.enabled);
+        assert!(
+            disabled_rw.running,
+            "hidden loopback listener must stay live while Kivio Link is enabled"
+        );
+        let bound = gateway.bound_addr().expect("loopback listener bound");
+        assert!(bound.ip().is_loopback());
+        assert!(
+            tokio::net::TcpStream::connect(bound).await.is_ok(),
+            "hidden loopback listener must accept TCP connections"
+        );
+
+        // Now disable Kivio Link as well: idle hidden loopback listener stops cleanly.
+        gateway
+            .kivio_link()
+            .connector()
+            .update_host_config(KivioLinkHostUpdateInput {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        gateway.stop_hidden_loopback_if_idle().await;
+        assert!(!gateway.is_running());
+        assert!(gateway.bound_addr().is_none());
+        let _ = gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_loopback_started_binds_hidden_loopback_without_clobbering_saved_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let gateway = Arc::new(RemoteWebGateway::load_owned(owner, "desktop").unwrap());
+        gateway.set_backend(Arc::new(NoopBackend));
+
+        let saved_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // Saved config is disabled with LAN bind mode + explicit saved_port.
+        *gateway.config.lock() = RemoteWebConfig {
+            enabled: false,
+            auto_start: false,
+            bind_mode: RemoteWebBindMode::Lan,
+            port: saved_port,
+            ..Default::default()
+        };
+
+        gateway.ensure_loopback_started().await;
+        let bound = gateway.bound_addr().expect("hidden loopback bound");
+        assert!(
+            bound.ip().is_loopback(),
+            "disabled config must bind loopback, never 0.0.0.0 LAN"
+        );
+        // Saved config in memory remains intact.
+        {
+            let cfg = gateway.config.lock();
+            assert!(!cfg.enabled);
+            assert_eq!(cfg.bind_mode, RemoteWebBindMode::Lan);
+            assert_eq!(cfg.port, saved_port);
+        }
+
+        // Now test enabled=true with saved Loopback port: ensure_loopback_started must preserve port!
+        gateway.stop_hidden_loopback_if_idle().await;
+        assert!(!gateway.is_running());
+        *gateway.config.lock() = RemoteWebConfig {
+            enabled: true,
+            auto_start: false,
+            bind_mode: RemoteWebBindMode::Loopback,
+            port: saved_port,
+            ..Default::default()
+        };
+        gateway.ensure_loopback_started().await;
+        let bound_enabled = gateway.bound_addr().expect("configured loopback bound");
+        assert!(bound_enabled.ip().is_loopback());
+        assert_eq!(
+            bound_enabled.port(),
+            saved_port,
+            "ensure_loopback_started must not clobber saved port when enabled"
+        );
+        let _ = gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tls_listener_uses_persisted_port_during_ensure_loopback_started_and_rebinds_on_port_change(
+    ) {
+        use crate::kivio_link::tunnel::KivioLinkHostUpdateInput;
+
+        // Pick adjacent free ports outside the OS sequential ephemeral range (49152..65535)
+        // so parallel tests binding `:0` cannot immediately steal `base + 1`.
+        let pick_adjacent_pair = |start: u16| {
+            for offset in 0..400u16 {
+                let base = start.wrapping_add(offset * 2);
+                if (20_000..45_000).contains(&base) {
+                    if let (Ok(l1), Ok(l2)) = (
+                        std::net::TcpListener::bind(("0.0.0.0", base)),
+                        std::net::TcpListener::bind(("0.0.0.0", base + 1)),
+                    ) {
+                        return (base, l1, l2);
+                    }
+                }
+            }
+            panic!("could not find adjacent free ports for TLS test");
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let gateway = Arc::new(RemoteWebGateway::load_owned(owner, "desktop").unwrap());
+        gateway.set_backend(Arc::new(NoopBackend));
+
+        let seed_base = 31_000 + ((std::process::id() as u16) % 5_000) * 2;
+        let (port_a, hold_a1, hold_a2) = pick_adjacent_pair(seed_base);
+
+        // Persist port_a (Remote Web disabled, Kivio Link enabled), then call ensure_loopback_started
+        // followed by start() — TLS must bind directly to port_a + 1 (not ephemeral :0).
+        *gateway.config.lock() = RemoteWebConfig {
+            enabled: false,
+            auto_start: false,
+            bind_mode: RemoteWebBindMode::Loopback,
+            port: port_a,
+            ..Default::default()
+        };
+        gateway
+            .kivio_link()
+            .connector()
+            .update_host_config(KivioLinkHostUpdateInput {
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        drop((hold_a1, hold_a2));
+        gateway.ensure_loopback_started().await;
+        assert_eq!(
+            gateway.tls_bound_addr().map(|a| a.port()),
+            Some(port_a + 1),
+            "ensure_loopback_started must derive preferred TLS port from persisted config.port"
+        );
+        assert_eq!(
+            gateway
+                .kivio_link()
+                .descriptor_service()
+                .lan_tls_endpoint()
+                .map(|(p, _)| p),
+            Some(port_a + 1)
+        );
+
+        // Subsequent start() must preserve the stable port_a + 1 TLS binding.
+        gateway.start().await;
+        assert_eq!(gateway.tls_bound_addr().map(|a| a.port()), Some(port_a + 1));
+
+        let (port_b, hold_b1, hold_b2) = pick_adjacent_pair(port_a + 4);
+        drop((hold_b1, hold_b2));
+
+        // Updating RemoteWebConfig.port via apply_config must rebind TLS to port_b + 1
+        // and update descriptor_service.lan_tls_endpoint().
+        gateway
+            .apply_config(RemoteWebConfig {
+                enabled: false,
+                auto_start: false,
+                bind_mode: RemoteWebBindMode::Loopback,
+                port: port_b,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway.tls_bound_addr().map(|a| a.port()),
+            Some(port_b + 1),
+            "changing RemoteWebConfig.port must rebind companion LAN TLS listener"
+        );
+        assert_eq!(
+            gateway
+                .kivio_link()
+                .descriptor_service()
+                .lan_tls_endpoint()
+                .map(|(p, _)| p),
+            Some(port_b + 1)
+        );
+
+        let _ = gateway.stop().await;
     }
 }

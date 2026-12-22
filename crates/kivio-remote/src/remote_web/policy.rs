@@ -439,6 +439,8 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     local_admin_ipc("kivio_tailscale_status", true),
     local_admin_ipc("kivio_tailscale_serve_set", false),
     local_admin_ipc("kivio_discover_nearby_devices", true),
+    local_admin_ipc("kivio_pinned_tls_connect", false),
+    local_admin_ipc("kivio_pinned_tls_disconnect", false),
     // ── SessionBasic (Remote Web daily workbench) ───────────────────────────
     // Settings, system info, previews & peer hooks
     session_basic("get_settings", true),
@@ -452,8 +454,12 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("remote_web_snapshot", true),
     session_basic("remote_sign_asset_url", true),
     session_basic("host_resources_snapshot", true),
-    session_basic("kivio_peer_settings", false),
-    session_basic("kivio_peer_client_pairing", false),
+    owner_full_device("kivio_peer_settings", false, ReceiptRequirement::Optional),
+    owner_full_device(
+        "kivio_peer_client_pairing",
+        false,
+        ReceiptRequirement::Optional,
+    ),
     session_basic("kivio_peer_thread_relay", false),
     session_basic("kivio_peer_handoff", false),
     session_basic("create_html_preview", false),
@@ -2112,7 +2118,6 @@ mod tests {
             "device_push_unsubscribe",
             "bots_transfer_host",
             "host_resources_snapshot",
-            "kivio_peer_settings",
             "market_snapshot",
             "market_refresh",
             "market_install",
@@ -2123,6 +2128,30 @@ mod tests {
         }
         assert!(authorize_rpc_command("plugin_packages_import", &cookie).is_err());
         assert!(authorize_rpc_command("plugin_marketplaces_add", &cookie).is_err());
+        assert_eq!(
+            authorize_rpc_command("kivio_peer_settings", &cookie)
+                .unwrap_err()
+                .code,
+            Some(PolicyErrorCode::RequiresFullDevice)
+        );
+        assert_eq!(
+            authorize_rpc_command("kivio_peer_client_pairing", &cookie)
+                .unwrap_err()
+                .code,
+            Some(PolicyErrorCode::RequiresFullDevice)
+        );
+        let owner_dpop = AuthenticatedEnvironmentSession {
+            session_id: Uuid::new_v4(),
+            subject: "dpop_owner".into(),
+            scopes: vec!["environment:full".into()],
+            method: AuthSessionMethod::Dpop,
+            proof_key_thumbprint: Some("jkt_owner_123".into()),
+            expires_at_ms: None,
+        };
+        assert!(authorize_rpc_command("kivio_peer_settings", &owner_dpop).is_ok());
+        assert!(authorize_rpc_command("kivio_peer_client_pairing", &owner_dpop).is_ok());
+        assert!(authorize_rpc_command("kivio_peer_settings", &admin).is_ok());
+        assert!(authorize_rpc_command("kivio_peer_client_pairing", &admin).is_ok());
         assert!(authorize_rpc_command("show_device_notification", &admin).is_err());
         assert!(authorize_rpc_command("remote_web_create_pairing", &cookie).is_err());
         assert!(authorize_rpc_command("remote_web_create_pairing", &admin).is_ok());

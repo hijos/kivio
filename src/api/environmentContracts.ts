@@ -48,10 +48,20 @@ export interface ExecutionEnvironmentPlatform {
   machine?: EnvironmentMachineKind | string | null
 }
 
+const TLS_FINGERPRINT_RE = /^sha256:[0-9a-f]{64}$/i
+
+export function normalizeTlsFingerprint(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!TLS_FINGERPRINT_RE.test(trimmed)) return undefined
+  return trimmed.toLowerCase()
+}
+
 export interface ReportedDirectEndpoint {
   httpBaseUrl: string
   wsBaseUrl?: string
   kind?: 'lan' | 'tailnet' | 'vpn' | 'public' | string
+  tlsFingerprint?: string
 }
 
 export interface ExecutionEnvironmentCapabilities {
@@ -160,6 +170,7 @@ export type KivioLinkDeviceTokenPollResult =
 export interface KivioLinkAuthResult {
   user: KivioLinkCloudUser
   accessToken: string
+  refreshToken?: string
   tokenType?: string
   expiresAt?: string | number | null
 }
@@ -218,19 +229,27 @@ export interface KivioLinkConnectResult {
 export interface KivioLinkActivityItem {
   environmentId: string
   threadId?: string
+  projectTitle?: string | null
+  threadTitle?: string | null
+  phase?: string
+  headline?: string | null
+  detail?: string | null
+  modelTitle?: string | null
+  updatedAt?: string | number
+  deepLink?: string | null
   title?: string
   status?: string
   summary?: string
-  updatedAt?: string | number
 }
 
 export interface KivioLinkHostConfig {
   enabled: boolean
+  userDisabled?: boolean
   relayUrl: string
   requireConnectDeviceApproval: boolean
   holdWebhooksWhileOffline?: boolean
   notificationsEnabled?: boolean
-  customLabel?: string
+  customLabel?: string | null
 }
 
 export interface KivioLinkHostPendingDevice {
@@ -330,9 +349,43 @@ export interface DiscoveredNearbyDevice {
   httpBaseUrl: string
   alternateUrls?: string[]
   tailscaleHttpsUrl?: string | null
+  tlsFingerprint?: string
   os?: string | null
   machine?: string | null
   version?: string | null
+}
+
+export interface DesktopPinnedTlsProxyInfo {
+  proxyId: string
+  remoteHttpBaseUrl: string
+  tlsFingerprint: string
+  localHttpBaseUrl: string
+  localWsBaseUrl: string
+}
+
+export type KivioLinkDirectoryEvent =
+  | {
+      readonly type: 'connected'
+      readonly seq: number
+      readonly keepAliveSeconds?: number
+    }
+  | {
+      readonly type: 'directory_changed'
+      readonly seq: number
+      readonly reason: string
+      readonly environmentId?: string
+      readonly status?: 'online' | 'offline' | null
+      readonly generation?: number
+      readonly timestamp?: string
+    }
+
+export const KIVIO_LINK_EVENTS_WATCHDOG_MS = 75_000
+
+const MIN_RETRY_AFTER_MS = 1_000
+const MAX_RETRY_AFTER_MS = 120_000
+
+function clampRetryAfterMs(ms: number): number {
+  return Math.max(MIN_RETRY_AFTER_MS, Math.min(MAX_RETRY_AFTER_MS, Math.round(ms)))
 }
 
 export class KivioLinkHttpError extends Error {
@@ -340,6 +393,10 @@ export class KivioLinkHttpError extends Error {
   readonly code?: string
   readonly reason?: string
   readonly dpopFailureReason?: string
+  readonly endpointFailure?: string
+  readonly offlineReason?: string
+  readonly retryAfterSeconds?: number
+  readonly retryAfterMs?: number
   readonly serverTimeMs?: number
   readonly verificationCode?: string
   readonly traceId?: string
@@ -350,6 +407,10 @@ export class KivioLinkHttpError extends Error {
     code?: string
     reason?: string
     dpopFailureReason?: string
+    endpointFailure?: string
+    offlineReason?: string
+    retryAfterSeconds?: number
+    retryAfterMs?: number
     serverTimeMs?: number
     verificationCode?: string
     traceId?: string
@@ -360,6 +421,19 @@ export class KivioLinkHttpError extends Error {
     this.code = input.code
     this.reason = input.reason
     this.dpopFailureReason = input.dpopFailureReason
+    this.endpointFailure = input.endpointFailure
+    this.offlineReason = input.offlineReason
+    this.retryAfterSeconds = input.retryAfterSeconds
+    this.retryAfterMs =
+      input.retryAfterMs !== undefined &&
+      Number.isFinite(input.retryAfterMs) &&
+      input.retryAfterMs > 0
+        ? clampRetryAfterMs(input.retryAfterMs)
+        : input.retryAfterSeconds !== undefined &&
+            Number.isFinite(input.retryAfterSeconds) &&
+            input.retryAfterSeconds > 0
+          ? clampRetryAfterMs(input.retryAfterSeconds * 1000)
+          : undefined
     this.serverTimeMs = input.serverTimeMs
     this.verificationCode = input.verificationCode
     this.traceId = input.traceId
@@ -420,6 +494,43 @@ async function parseKivioLinkResponse(response: Response): Promise<unknown> {
       : typeof body.verification_code === 'string'
         ? body.verification_code
         : undefined
+  const endpointFailure =
+    typeof body.endpointFailure === 'string'
+      ? body.endpointFailure
+      : typeof body.endpoint_failure === 'string'
+        ? body.endpoint_failure
+        : undefined
+  const offlineReason =
+    typeof body.offlineReason === 'string'
+      ? body.offlineReason
+      : typeof body.offline_reason === 'string'
+        ? body.offline_reason
+        : undefined
+  const retryAfterHeader = response.headers.get('retry-after') ?? response.headers.get('Retry-After')
+  const retryAfterTrimmed = retryAfterHeader?.trim() ?? ''
+  const retryAfterParsed = retryAfterTrimmed ? Number(retryAfterTrimmed) : Number.NaN
+  const retryAfterDateDeltaMs =
+    !Number.isFinite(retryAfterParsed) && retryAfterTrimmed
+      ? Date.parse(retryAfterTrimmed) - Date.now()
+      : Number.NaN
+  const retryAfterSeconds =
+    Number.isFinite(retryAfterParsed) && retryAfterParsed > 0
+      ? retryAfterParsed
+      : typeof body.retryAfterSeconds === 'number' &&
+          Number.isFinite(body.retryAfterSeconds) &&
+          body.retryAfterSeconds > 0
+        ? body.retryAfterSeconds
+        : typeof body.retry_after === 'number' &&
+            Number.isFinite(body.retry_after) &&
+            body.retry_after > 0
+          ? body.retry_after
+          : undefined
+  const retryAfterMs =
+    retryAfterSeconds !== undefined
+      ? clampRetryAfterMs(retryAfterSeconds * 1000)
+      : Number.isFinite(retryAfterDateDeltaMs) && retryAfterDateDeltaMs > 0
+        ? clampRetryAfterMs(retryAfterDateDeltaMs)
+        : undefined
   const traceId =
     typeof body.traceId === 'string'
       ? body.traceId
@@ -441,6 +552,10 @@ async function parseKivioLinkResponse(response: Response): Promise<unknown> {
     code,
     reason,
     dpopFailureReason,
+    endpointFailure,
+    offlineReason,
+    retryAfterSeconds,
+    retryAfterMs,
     serverTimeMs,
     verificationCode,
     traceId,
@@ -478,9 +593,12 @@ export function buildKivioLinkOAuthStartUrl(input: {
   relayUrl?: string
   provider: KivioLinkOAuthProviderId
   userCode: string
+  prompt?: 'select_account' | 'consent'
 }): string {
   const base = (input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim().replace(/\/+$/, '')
-  return `${base}/api/v1/auth/${input.provider}/start?user_code=${encodeURIComponent(input.userCode.trim())}`
+  const params = new URLSearchParams({ user_code: input.userCode.trim() })
+  if (input.prompt) params.set('prompt', input.prompt)
+  return `${base}/api/v1/auth/${input.provider}/start?${params.toString()}`
 }
 
 function normalizeHostRequest(raw: unknown): KivioLinkHostRequest {
@@ -575,6 +693,46 @@ function parseIssuedTokens(raw: unknown): Extract<KivioLinkDeviceTokenPollResult
     expiresIn,
     ...(refreshToken ? { refreshToken } : {}),
     ...(scope ? { scope } : {}),
+  }
+}
+
+function parseAuthResult(raw: Record<string, unknown>): KivioLinkAuthResult {
+  const accessToken =
+    typeof raw.accessToken === 'string'
+      ? raw.accessToken
+      : typeof raw.access_token === 'string'
+        ? raw.access_token
+        : ''
+  const refreshToken =
+    typeof raw.refreshToken === 'string' && raw.refreshToken
+      ? raw.refreshToken
+      : typeof raw.refresh_token === 'string' && raw.refresh_token
+        ? raw.refresh_token
+        : undefined
+  const tokenType =
+    typeof raw.tokenType === 'string'
+      ? raw.tokenType
+      : typeof raw.token_type === 'string'
+        ? raw.token_type
+        : 'Bearer'
+  const expiresIn =
+    typeof raw.expiresIn === 'number' && Number.isFinite(raw.expiresIn)
+      ? raw.expiresIn
+      : typeof raw.expires_in === 'number' && Number.isFinite(raw.expires_in)
+        ? raw.expires_in
+        : undefined
+  const expiresAt =
+    typeof raw.expiresAt === 'string' || typeof raw.expiresAt === 'number'
+      ? raw.expiresAt
+      : expiresIn && expiresIn > 0
+        ? new Date(Date.now() + expiresIn * 1000).toISOString()
+        : null
+  return {
+    user: normalizeCloudUser(raw.user),
+    accessToken,
+    ...(refreshToken ? { refreshToken } : {}),
+    tokenType,
+    expiresAt,
   }
 }
 
@@ -752,15 +910,7 @@ export const kivioLinkCloudApi = {
       signal,
     })
     const raw = (await parseKivioLinkResponse(res)) as Record<string, unknown>
-    return {
-      user: normalizeCloudUser(raw.user),
-      accessToken: typeof raw.accessToken === 'string' ? raw.accessToken : '',
-      tokenType: typeof raw.tokenType === 'string' ? raw.tokenType : 'Bearer',
-      expiresAt:
-        typeof raw.expiresAt === 'string' || typeof raw.expiresAt === 'number'
-          ? raw.expiresAt
-          : null,
-    }
+    return parseAuthResult(raw)
   },
 
   async login(
@@ -775,15 +925,7 @@ export const kivioLinkCloudApi = {
       signal,
     })
     const raw = (await parseKivioLinkResponse(res)) as Record<string, unknown>
-    return {
-      user: normalizeCloudUser(raw.user),
-      accessToken: typeof raw.accessToken === 'string' ? raw.accessToken : '',
-      tokenType: typeof raw.tokenType === 'string' ? raw.tokenType : 'Bearer',
-      expiresAt:
-        typeof raw.expiresAt === 'string' || typeof raw.expiresAt === 'number'
-          ? raw.expiresAt
-          : null,
-    }
+    return parseAuthResult(raw)
   },
 
   async me(
@@ -988,6 +1130,180 @@ export const kivioLinkCloudApi = {
     }
     return []
   },
+
+  async watchEnvironmentEvents(
+    input: {
+      readonly relayUrl?: string
+      readonly accessToken: string
+      readonly onEvent: (event: KivioLinkDirectoryEvent) => void
+      readonly watchdogTimeoutMs?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const base = input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL
+    const watchdogMs = input.watchdogTimeoutMs ?? KIVIO_LINK_EVENTS_WATCHDOG_MS
+    const streamAbort = new AbortController()
+    let timedOut = false
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null
+
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer)
+        watchdogTimer = null
+      }
+    }
+    const resetWatchdog = () => {
+      clearWatchdog()
+      if (watchdogMs > 0 && Number.isFinite(watchdogMs)) {
+        watchdogTimer = setTimeout(() => {
+          watchdogTimer = null
+          timedOut = true
+          streamAbort.abort()
+          void reader?.cancel().catch(() => {})
+        }, watchdogMs)
+      }
+    }
+    const onCallerAbort = () => {
+      streamAbort.abort()
+      void reader?.cancel().catch(() => {})
+    }
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+
+    try {
+      resetWatchdog()
+      const res = await fetch(joinUrlPath(base, '/api/v1/environments/events'), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          Accept: 'text/event-stream',
+        },
+        cache: 'no-store',
+        signal: streamAbort.signal,
+      })
+      resetWatchdog()
+      if (!res.ok) {
+        await parseKivioLinkResponse(res)
+        return
+      }
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (!contentType.includes('text/event-stream')) {
+        await res.body?.cancel().catch(() => {})
+        throw new KivioLinkHttpError({
+          status: 404,
+          code: 'unsupported_event_stream',
+          message: 'Directory SSE endpoint returned non-event-stream content-type',
+        })
+      }
+      if (!res.body) {
+        throw new Error('Kivio Link event stream response lacked a body')
+      }
+
+      reader = res.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (streamAbort.signal.aborted) {
+          if (timedOut && !signal?.aborted) {
+            throw new Error('Kivio Link event stream timed out waiting for activity')
+          }
+          throw new DOMException('Aborted', 'AbortError')
+        }
+        resetWatchdog()
+        if (done) {
+          buffer += decoder.decode()
+          const finalText = buffer.replace(/\r\n?/g, '\n')
+          for (const block of finalText.split('\n\n')) {
+            dispatchDirectorySseBlock(block, input.onEvent)
+          }
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const normalized = buffer.replace(/\r\n/g, '\n')
+        let pendingCr = ''
+        let work = normalized
+        if (work.endsWith('\r')) {
+          pendingCr = '\r'
+          work = work.slice(0, -1)
+        }
+        work = work.replace(/\r/g, '\n')
+        const blocks = work.split('\n\n')
+        buffer = (blocks.pop() ?? '') + pendingCr
+        for (const block of blocks) {
+          dispatchDirectorySseBlock(block, input.onEvent)
+        }
+      }
+    } catch (error) {
+      if (timedOut && !signal?.aborted) {
+        throw new Error('Kivio Link event stream timed out waiting for activity')
+      }
+      throw error
+    } finally {
+      clearWatchdog()
+      signal?.removeEventListener('abort', onCallerAbort)
+      if (reader) {
+        await reader.cancel().catch(() => {})
+      }
+    }
+  },
+}
+
+function dispatchDirectorySseBlock(
+  block: string,
+  onEvent: (event: KivioLinkDirectoryEvent) => void,
+): void {
+  if (!block) return
+  let eventName = ''
+  const dataLines: string[] = []
+  for (const line of block.split('\n')) {
+    if (!line || line.startsWith(':')) continue
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'event') {
+      eventName = value.trim()
+    } else if (field === 'data') {
+      dataLines.push(value)
+    }
+  }
+  if (dataLines.length === 0) return
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(dataLines.join('\n'))
+  } catch {
+    return
+  }
+  if (!isRecord(parsed)) return
+  const type = typeof parsed.type === 'string' ? parsed.type : eventName
+  if (type === 'connected') {
+    onEvent({
+      type: 'connected',
+      seq: typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0,
+      ...(typeof parsed.keepAliveSeconds === 'number' && Number.isFinite(parsed.keepAliveSeconds)
+        ? { keepAliveSeconds: parsed.keepAliveSeconds }
+        : {}),
+    })
+  } else if (type === 'directory_changed') {
+    onEvent({
+      type: 'directory_changed',
+      seq: typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : 'unknown',
+      ...(typeof parsed.environmentId === 'string' ? { environmentId: parsed.environmentId } : {}),
+      ...(parsed.status === 'online' || parsed.status === 'offline' || parsed.status === null
+        ? { status: parsed.status }
+        : {}),
+      ...(typeof parsed.generation === 'number' && Number.isFinite(parsed.generation)
+        ? { generation: parsed.generation }
+        : {}),
+      ...(typeof parsed.timestamp === 'string' ? { timestamp: parsed.timestamp } : {}),
+    })
+  }
 }
 
 const LOCAL_FALLBACK_PREFIX = 'kivio:client-store:'
@@ -1090,6 +1406,12 @@ export function normalizeKivioLinkHostSnapshot(raw: unknown): KivioLinkHostSnaps
       : typeof rec.enabled === 'boolean'
         ? rec.enabled
         : false
+  const userDisabled =
+    typeof cfg.userDisabled === 'boolean'
+      ? cfg.userDisabled
+      : typeof rec.userDisabled === 'boolean'
+        ? rec.userDisabled
+        : false
   const relayUrl =
     typeof cfg.relayUrl === 'string' && cfg.relayUrl
       ? cfg.relayUrl
@@ -1114,12 +1436,13 @@ export function normalizeKivioLinkHostSnapshot(raw: unknown): KivioLinkHostSnaps
       : typeof rec.notificationsEnabled === 'boolean'
         ? rec.notificationsEnabled
         : undefined
-  const customLabel =
+  const rawCustomLabel =
     typeof cfg.customLabel === 'string'
       ? cfg.customLabel
-      : typeof rec.label === 'string'
-        ? rec.label
-        : undefined
+      : typeof rec.customLabel === 'string'
+        ? rec.customLabel
+        : null
+  const customLabel = rawCustomLabel && rawCustomLabel.trim() ? rawCustomLabel.trim() : null
 
   const rawPending = Array.isArray(rec.pendingDevices)
     ? rec.pendingDevices
@@ -1230,11 +1553,12 @@ export function normalizeKivioLinkHostSnapshot(raw: unknown): KivioLinkHostSnaps
     label: typeof rec.label === 'string' && rec.label ? rec.label : environmentId,
     config: {
       enabled,
+      userDisabled,
       relayUrl,
       requireConnectDeviceApproval,
       ...(holdWebhooksWhileOffline !== undefined ? { holdWebhooksWhileOffline } : {}),
       ...(notificationsEnabled !== undefined ? { notificationsEnabled } : {}),
-      ...(customLabel !== undefined ? { customLabel } : {}),
+      customLabel,
     },
     linked: Boolean(rec.linked),
     linkedEmail:
@@ -1287,17 +1611,30 @@ export function normalizeDesktopPreviewTunnelInfo(raw: unknown): DesktopPreviewT
   }
 }
 
+export type KivioLinkHostUpdateInput = Partial<KivioLinkHostConfig> & {
+  label?: string | null
+  cloudToken?: string | null
+  cloudEmail?: string | null
+  forEmail?: string | null
+  expectedCloudUserId?: string | null
+  unlink?: boolean
+}
+
 export const hostKivioLinkApi = {
   snapshot: async (): Promise<KivioLinkHostSnapshot> =>
     normalizeKivioLinkHostSnapshot(await invoke<unknown>('kivio_link_host_snapshot')),
-  update: async (
-    patch: Partial<KivioLinkHostConfig> & {
-      cloudToken?: string | null
-      forEmail?: string | null
-      unlink?: boolean
-    },
-  ): Promise<KivioLinkHostSnapshot> => {
-    const raw = await invoke<unknown>('kivio_link_host_update', { config: patch, ...patch })
+  update: async (patch: KivioLinkHostUpdateInput): Promise<KivioLinkHostSnapshot> => {
+    let raw: unknown
+    try {
+      raw = await invoke<unknown>('kivio_link_host_update', { config: patch, ...patch })
+    } catch (err) {
+      if (err instanceof KivioLinkHttpError) throw err
+      const message = err instanceof Error ? err.message : String(err)
+      if (/\(401\b|status[:= ]+401|invalid_bearer|auth_invalid/i.test(message)) {
+        throw new KivioLinkHttpError({ status: 401, code: 'auth_invalid', message })
+      }
+      throw err
+    }
     return isHostSnapshotPayload(raw)
       ? normalizeKivioLinkHostSnapshot(raw)
       : hostKivioLinkApi.snapshot()
@@ -1318,13 +1655,23 @@ export const hostKivioLinkApi = {
     handler: (snapshot: KivioLinkHostSnapshot) => void,
   ): Promise<() => void> => {
     if (!safeIsTauriRuntime()) return () => {}
+    let unsubscribed = false
+    let lastSerialized = ''
+    const deliver = (snap: KivioLinkHostSnapshot) => {
+      if (unsubscribed) return
+      const serialized = JSON.stringify(snap)
+      if (serialized === lastSerialized) return
+      lastSerialized = serialized
+      handler(snap)
+    }
     const onPayload = (payload: unknown) => {
+      if (unsubscribed) return
       if (isHostSnapshotPayload(payload)) {
-        handler(normalizeKivioLinkHostSnapshot(payload))
+        deliver(normalizeKivioLinkHostSnapshot(payload))
       } else {
         void hostKivioLinkApi
           .snapshot()
-          .then(handler)
+          .then(deliver)
           .catch(() => {})
       }
     }
@@ -1351,8 +1698,13 @@ export const hostKivioLinkApi = {
       (result) => (result as PromiseFulfilledResult<() => void>).value,
     )
     return () => {
+      unsubscribed = true
       for (const unlisten of unlisteners) {
-        unlisten()
+        try {
+          void Promise.resolve(unlisten()).catch(() => {})
+        } catch {
+          // Best-effort cleanup if Tauri event internals are unavailable during teardown.
+        }
       }
     }
   },
@@ -1422,6 +1774,29 @@ export const desktopDirectDiscoveryApi = {
     } catch {
       return []
     }
+  },
+}
+
+export const desktopPinnedTlsApi = {
+  connect: async (
+    remoteHttpBaseUrl: string,
+    tlsFingerprint: string,
+  ): Promise<DesktopPinnedTlsProxyInfo> => {
+    if (!safeIsTauriRuntime()) {
+      throw new Error('Pinned-TLS direct connections require the desktop app.')
+    }
+    const normalized = normalizeTlsFingerprint(tlsFingerprint)
+    if (!normalized) {
+      throw new Error('Invalid TLS certificate fingerprint.')
+    }
+    return invoke<DesktopPinnedTlsProxyInfo>('kivio_pinned_tls_connect', {
+      remoteHttpBaseUrl,
+      tlsFingerprint: normalized,
+    })
+  },
+  disconnect: async (proxyId: string): Promise<void> => {
+    if (!safeIsTauriRuntime() || !proxyId) return
+    await invoke<void>('kivio_pinned_tls_disconnect', { proxyId })
   },
 }
 

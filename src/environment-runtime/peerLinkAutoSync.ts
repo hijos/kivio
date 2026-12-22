@@ -1,11 +1,15 @@
-import { safeIsTauriRuntime } from '../api/environmentContracts'
+import { hostKivioLinkApi, safeIsTauriRuntime } from '../api/environmentContracts'
 import type { PeerInvitationInfo, PeerLinkSummary, PeerSettingsSnapshot } from '../api/peerHandoffContracts'
 import { generateRpcCommandId } from '../api/remoteBridge'
 import { useSyncExternalStore } from 'react'
 import { invokeEmbedded } from './embeddedHost'
 import { isLocalLoopbackHost, isSharedAddressSpaceHost, isTailnetHost } from './hostClassification'
 import type { EnvironmentId } from './model'
-import { getSharedEnvironmentRegistry, type EnvironmentRegistry } from './registry'
+import {
+  getSharedEnvironmentRegistry,
+  registerCloudAccountResetHook,
+  type EnvironmentRegistry,
+} from './registry'
 import type { EnvironmentRpcSession } from './session'
 import { matchesTarget } from './targetedCommand'
 
@@ -66,7 +70,7 @@ export function hasHealthyFullAccessLink(
  */
 export function selectValidPeerUrls(
   rawUrls: readonly (string | null | undefined)[],
-  options?: { readonly preferNonLoopback?: boolean },
+  options?: { readonly preferNonLoopback?: boolean; readonly excludeLoopback?: boolean },
 ): string[] {
   const nonLoopback: string[] = []
   const loopback: string[] = []
@@ -86,6 +90,7 @@ export function selectValidPeerUrls(
     const host = parsed.hostname
     if (!host) continue
     const isLoop = isLocalLoopbackHost(host)
+    if (options?.excludeLoopback && isLoop) continue
     if (parsed.protocol === 'http:' && !isLoop && !isTailnetHost(host) && !isSharedAddressSpaceHost(host)) continue
     const normalized = parsed.toString().replace(/\/+$/, '')
     if (seen.has(normalized)) continue
@@ -129,13 +134,19 @@ function getEligibleOwnerFullSession(
 }
 
 class PeerLinkAutoSyncCoordinator {
-  private readonly inflight = new Map<EnvironmentId, Promise<PeerAutoSyncStatus>>()
+  private readonly inflight = new Map<
+    EnvironmentId,
+    { readonly promise: Promise<PeerAutoSyncStatus>; readonly forced: boolean }
+  >()
   private readonly pausedByUser = new Set<EnvironmentId>()
   private readonly statuses = new Map<EnvironmentId, PeerAutoSyncStatus>()
   private readonly syncedGeneration = new Map<EnvironmentId, number>()
   private readonly failedAttempts = new Map<EnvironmentId, { generation: number; count: number }>()
+  private readonly deferredDirectionB = new Set<EnvironmentId>()
   private readonly retryTimers = new Map<EnvironmentId, ReturnType<typeof setTimeout>>()
   private readonly listeners = new Set<() => void>()
+  private readonly envGeneration = new Map<EnvironmentId, number>()
+  private epoch = 0
   private snapshotCache: Readonly<Record<EnvironmentId, PeerAutoSyncStatus>> = EMPTY_STATUS_MAP
 
   subscribe = (listener: () => void): (() => void) => {
@@ -167,12 +178,40 @@ class PeerLinkAutoSyncCoordinator {
     }
   }
 
+  private isCancelled(
+    environmentId: EnvironmentId,
+    capturedEpoch: number,
+    capturedEnvGen: number,
+  ): boolean {
+    return (
+      this.epoch !== capturedEpoch ||
+      (this.envGeneration.get(environmentId) ?? 0) !== capturedEnvGen ||
+      this.pausedByUser.has(environmentId)
+    )
+  }
+
   markUnlinked(environmentId: EnvironmentId): void {
+    this.envGeneration.set(environmentId, (this.envGeneration.get(environmentId) ?? 0) + 1)
     this.pausedByUser.add(environmentId)
     this.syncedGeneration.delete(environmentId)
     this.failedAttempts.delete(environmentId)
+    this.deferredDirectionB.delete(environmentId)
     this.clearTimer(environmentId)
     this.setStatus(environmentId, { phase: 'paused', attempts: 0 })
+  }
+
+  resetForAccountChange(): void {
+    this.epoch += 1
+    this.envGeneration.clear()
+    for (const timer of this.retryTimers.values()) clearTimeout(timer)
+    this.retryTimers.clear()
+    this.pausedByUser.clear()
+    this.statuses.clear()
+    this.syncedGeneration.clear()
+    this.failedAttempts.clear()
+    this.deferredDirectionB.clear()
+    this.snapshotCache = EMPTY_STATUS_MAP
+    this.emit()
   }
 
   isPaused(environmentId: EnvironmentId): boolean {
@@ -199,6 +238,7 @@ class PeerLinkAutoSyncCoordinator {
         if (!eligible) continue
 
         if (this.syncedGeneration.get(envId) === eligible.generation) continue
+        if (this.deferredDirectionB.has(envId)) continue
         if (this.inflight.has(envId) || this.retryTimers.has(envId)) continue
 
         const prior = this.failedAttempts.get(envId)
@@ -212,10 +252,47 @@ class PeerLinkAutoSyncCoordinator {
     }
 
     const unsubscribe = registry.subscribe(scan)
+    const unsubAccount = registry.onCloudAccountChanged?.(() => {
+      if (!disposed) this.resetForAccountChange()
+    })
+    let prevTunnelConnected = false
+    let unsubHost: (() => void) | undefined
+    void hostKivioLinkApi
+      .subscribeChanged((snap) => {
+        if (disposed) return
+        const transitionedToConnected = snap.tunnelConnected && !prevTunnelConnected
+        prevTunnelConnected = snap.tunnelConnected
+        if (!snap.tunnelConnected) return
+        let shouldScan = false
+        if (this.deferredDirectionB.size > 0) {
+          this.deferredDirectionB.clear()
+          shouldScan = true
+        }
+        if (transitionedToConnected) {
+          for (const [envId, status] of this.statuses) {
+            if (status.phase === 'error' && !this.pausedByUser.has(envId)) {
+              this.failedAttempts.delete(envId)
+              this.clearTimer(envId)
+              shouldScan = true
+            }
+          }
+        }
+        if (shouldScan) {
+          scan()
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn()
+        else unsubHost = fn
+      })
+      .catch(() => {})
     scan()
     return () => {
       disposed = true
+      this.epoch += 1
       unsubscribe()
+      unsubAccount?.()
+      unsubHost?.()
       for (const timer of this.retryTimers.values()) clearTimeout(timer)
       this.retryTimers.clear()
     }
@@ -230,34 +307,50 @@ class PeerLinkAutoSyncCoordinator {
     if (!isDesktop()) {
       return { phase: 'idle', attempts: 0 }
     }
+
+    const existing = this.inflight.get(environmentId)
+    if (existing) {
+      if (!options.force || existing.forced) return existing.promise
+      await existing.promise.catch(() => {})
+      const afterExisting = this.statuses.get(environmentId)
+      if (afterExisting?.phase === 'synced') return afterExisting
+      const nextExisting = this.inflight.get(environmentId)
+      if (nextExisting) return nextExisting.promise
+    }
+
     if (options.force) {
       this.pausedByUser.delete(environmentId)
       this.syncedGeneration.delete(environmentId)
       this.failedAttempts.delete(environmentId)
+      this.deferredDirectionB.delete(environmentId)
       this.clearTimer(environmentId)
     } else if (this.pausedByUser.has(environmentId)) {
       return { phase: 'paused', attempts: 0 }
     }
 
-    const existing = this.inflight.get(environmentId)
-    if (existing) return existing
-
     const eligible = getEligibleOwnerFullSession(registry, environmentId)
     if (!eligible) {
       const status: PeerAutoSyncStatus = { phase: 'idle', attempts: 0 }
       if (options.force) {
-        throw new Error('目标设备未处于全权在线连接状态（需要 OwnerFullDevice 会话）')
+        throw new Error('目标设备未处于全权在线连接状态')
       }
       return status
     }
 
     const { primaryLocalId, primaryLabel, remoteLabel, session, generation } = eligible
+    const capturedEpoch = this.epoch
+    const capturedEnvGen = this.envGeneration.get(environmentId) ?? 0
+    const abortedStatus = (): PeerAutoSyncStatus => ({
+      phase: this.pausedByUser.has(environmentId) ? 'paused' : 'idle',
+      attempts: 0,
+    })
     const now = options.now ?? Date.now
     const backoff = options.backoffMs ?? DEFAULT_BACKOFF_MS
     const prior = this.failedAttempts.get(environmentId)
     const attemptNumber = prior && prior.generation === generation ? prior.count + 1 : 1
 
-    const task = (async (): Promise<PeerAutoSyncStatus> => {
+    const run = (async (): Promise<PeerAutoSyncStatus> => {
+      if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
       this.setStatus(environmentId, { phase: 'syncing', attempts: attemptNumber })
       try {
         const [localList, remoteList] = await Promise.all([
@@ -268,6 +361,7 @@ class PeerLinkAutoSyncCoordinator {
             action: { action: 'list' },
           }),
         ])
+        if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
 
         const currentNow = now()
         const localHasRemote = hasHealthyFullAccessLink(localList, environmentId, currentNow)
@@ -275,6 +369,7 @@ class PeerLinkAutoSyncCoordinator {
 
         let directionAError: string | null = null
         let directionBError: string | null = null
+        let directionBDeferred = false
 
         // Direction A: PrimaryLocal -> Remote
         if (!localHasRemote) {
@@ -284,10 +379,14 @@ class PeerLinkAutoSyncCoordinator {
               { action: { action: 'invite', access: 'full_access' } },
               { commandId: generateRpcCommandId() },
             )
-            const urls = selectValidPeerUrls([
-              session.prepared.httpBaseUrl,
-              ...(remoteInvite.urls ?? []),
-            ])
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
+            const urls = selectValidPeerUrls(
+              [
+                session.prepared.tlsFingerprint ? null : session.prepared.httpBaseUrl,
+                ...(remoteInvite.urls ?? []),
+              ],
+              { preferNonLoopback: true },
+            )
             if (!urls.length) {
               throw new Error('No valid reachable peer URL for remote host')
             }
@@ -302,12 +401,16 @@ class PeerLinkAutoSyncCoordinator {
                 expected_label: remoteInvite.label || remoteLabel,
               },
             })
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
           } catch (error) {
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
             directionAError = error instanceof Error ? error.message : String(error)
           }
         }
 
         // Direction B: Remote -> PrimaryLocal
+        // Never send loopback addresses (127.0.0.1 / localhost / ::1) to a remote host —
+        // on the remote machine they point to the remote host itself.
         if (!remoteHasLocal) {
           try {
             const localInvite = await invokeEmbedded<PeerInvitationInfo>(
@@ -315,37 +418,58 @@ class PeerLinkAutoSyncCoordinator {
               'kivio_peer_settings',
               { action: { action: 'invite', access: 'full_access' } },
             )
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
             const urls = selectValidPeerUrls(localInvite.urls ?? [], {
-              preferNonLoopback: true,
+              excludeLoopback: true,
             })
             if (!urls.length) {
-              throw new Error('No valid reachable peer URL for primary local host')
-            }
-            await session.invokeRpc(
-              'kivio_peer_settings',
-              {
-                action: {
-                  action: 'link',
-                  url: urls[0],
-                  ...(urls.length > 1 ? { alternate_urls: urls.slice(1) } : {}),
-                  pairing_code: localInvite.invitation,
-                  access: 'full_access',
-                  expected_environment_id: primaryLocalId,
-                  expected_label: localInvite.label || primaryLabel,
+              this.deferredDirectionB.add(environmentId)
+              if (options.force) {
+                throw new Error('No reachable non-loopback peer URL for primary local host yet')
+              }
+              directionBDeferred = true
+            } else {
+              this.deferredDirectionB.delete(environmentId)
+              await session.invokeRpc(
+                'kivio_peer_settings',
+                {
+                  action: {
+                    action: 'link',
+                    url: urls[0],
+                    ...(urls.length > 1 ? { alternate_urls: urls.slice(1) } : {}),
+                    pairing_code: localInvite.invitation,
+                    access: 'full_access',
+                    expected_environment_id: primaryLocalId,
+                    expected_label: localInvite.label || primaryLabel,
+                  },
                 },
-              },
-              { commandId: generateRpcCommandId() },
-            )
+                { commandId: generateRpcCommandId() },
+              )
+              if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
+            }
           } catch (error) {
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
             directionBError = error instanceof Error ? error.message : String(error)
           }
+        } else {
+          this.deferredDirectionB.delete(environmentId)
         }
+
+        if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
 
         if (directionAError || directionBError) {
           const combinedError = [directionAError, directionBError].filter(Boolean).join('; ')
           throw new Error(combinedError)
         }
 
+        if (directionBDeferred) {
+          this.clearTimer(environmentId)
+          const deferredStatus: PeerAutoSyncStatus = { phase: 'idle', attempts: 0 }
+          this.setStatus(environmentId, deferredStatus)
+          return deferredStatus
+        }
+
+        this.deferredDirectionB.delete(environmentId)
         this.syncedGeneration.set(environmentId, generation)
         this.failedAttempts.delete(environmentId)
         this.clearTimer(environmentId)
@@ -357,6 +481,9 @@ class PeerLinkAutoSyncCoordinator {
         this.setStatus(environmentId, synced)
         return synced
       } catch (error) {
+        if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) {
+          return abortedStatus()
+        }
         const message = error instanceof Error ? error.message : String(error)
         this.failedAttempts.set(environmentId, { generation, count: attemptNumber })
         const failed: PeerAutoSyncStatus = {
@@ -366,40 +493,42 @@ class PeerLinkAutoSyncCoordinator {
         }
         this.setStatus(environmentId, failed)
 
-        if (!this.pausedByUser.has(environmentId) && attemptNumber < backoff.length) {
+        if (!this.isCancelled(environmentId, capturedEpoch, capturedEnvGen) && attemptNumber < backoff.length) {
           const delay = backoff[attemptNumber - 1]
           this.clearTimer(environmentId)
           const timer = setTimeout(() => {
             this.retryTimers.delete(environmentId)
+            if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return
             void this.sync(registry, environmentId, { ...options, force: false }).catch(() => {})
           }, delay)
           this.retryTimers.set(environmentId, timer)
         }
         if (options.force) throw error
         return failed
-      } finally {
-        this.inflight.delete(environmentId)
       }
     })()
 
-    this.inflight.set(environmentId, task)
+    const task = run.finally(() => {
+      if (this.inflight.get(environmentId)?.promise === task) {
+        this.inflight.delete(environmentId)
+      }
+    })
+    this.inflight.set(environmentId, { promise: task, forced: options.force === true })
     return task
   }
 
   resetForTest(): void {
-    for (const timer of this.retryTimers.values()) clearTimeout(timer)
-    this.retryTimers.clear()
     this.inflight.clear()
-    this.pausedByUser.clear()
-    this.statuses.clear()
-    this.syncedGeneration.clear()
-    this.failedAttempts.clear()
-    this.snapshotCache = EMPTY_STATUS_MAP
-    this.emit()
+    this.resetForAccountChange()
   }
 }
 
 const sharedCoordinator = new PeerLinkAutoSyncCoordinator()
+registerCloudAccountResetHook(() => sharedCoordinator.resetForAccountChange())
+
+export function resetPeerLinkAutoSyncForAccountChange(): void {
+  sharedCoordinator.resetForAccountChange()
+}
 
 export function startPeerLinkAutoSync(
   registry: EnvironmentRegistry = getSharedEnvironmentRegistry(),

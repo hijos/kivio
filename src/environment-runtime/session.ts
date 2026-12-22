@@ -979,6 +979,13 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       )
       return
     }
+    if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+      auth.invalidatePinnedTlsProxy(
+        prepared.dpopBaseUrl,
+        prepared.tlsFingerprint,
+        prepared.pinnedTlsProxyId,
+      )
+    }
     finishWithFailure(
       new ConnectionTransientError({
         reason: pingTimedOut ? 'timeout' : 'transport',
@@ -1158,7 +1165,11 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       if (refreshed) authorization = refreshed
       checkRequest()
     }
-    const authHeaders = await auth.buildAuthorizedHttpHeaders(url, method, authorization)
+    const relativeSuffix = endpoint.pathname.slice(prefix.length) || '/'
+    const dpopUrl = prepared.dpopBaseUrl
+      ? joinBaseUrlPath(prepared.dpopBaseUrl, relativeSuffix)
+      : url
+    const authHeaders = await auth.buildAuthorizedHttpHeaders(dpopUrl, method, authorization)
     checkRequest()
     const headers = new Headers(init.headers)
     for (const [k, v] of Object.entries(authHeaders)) {
@@ -1179,8 +1190,24 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       )
       return { response, usedAuth: authorization }
     } catch (error) {
-      if (reqSignal.didTimeout()) throw reqSignal.abortError()
+      if (reqSignal.didTimeout()) {
+        if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+          auth.invalidatePinnedTlsProxy(
+            prepared.dpopBaseUrl,
+            prepared.tlsFingerprint,
+            prepared.pinnedTlsProxyId,
+          )
+        }
+        throw reqSignal.abortError()
+      }
       if (!reqSignal.didCallerAbort() && !reqSignal.didSessionAbort() && isNetworkFailure(error)) {
+        if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+          auth.invalidatePinnedTlsProxy(
+            prepared.dpopBaseUrl,
+            prepared.tlsFingerprint,
+            prepared.pinnedTlsProxyId,
+          )
+        }
         throw transportFailure()
       }
       throw error

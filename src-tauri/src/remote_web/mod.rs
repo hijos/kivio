@@ -23,6 +23,7 @@ use crate::kivio_link::shell::ShellAggregateKind;
 /// so both desktop and headless `kivio up` share one setup.
 pub(crate) fn attach_host_hooks(app: &AppHandle, gateway: &Arc<RemoteWebGateway>) {
     gateway.set_backend(Arc::new(backend::HostBackend(app.clone())));
+    gateway.install_connector_session_revoker();
     let app_for_remote = app.clone();
     gateway.set_snapshot_listener(Arc::new(move |snap| {
         let _ = app_for_remote.emit(CHANGED_EVENT, snap);

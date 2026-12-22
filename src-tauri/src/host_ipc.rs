@@ -699,6 +699,28 @@ pub(crate) async fn kivio_preview_tunnel_close(
 }
 
 #[tauri::command]
+pub(crate) async fn kivio_pinned_tls_connect(
+    client: crate::host::State<'_, crate::kivio_link::ClientTunnels>,
+    remote_http_base_url: String,
+    tls_fingerprint: String,
+) -> Result<crate::kivio_link::lan_tls::DesktopPinnedTlsProxyInfo, String> {
+    crate::kivio_link::commands::kivio_pinned_tls_connect(
+        client,
+        remote_http_base_url,
+        tls_fingerprint,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn kivio_pinned_tls_disconnect(
+    client: crate::host::State<'_, crate::kivio_link::ClientTunnels>,
+    proxy_id: String,
+) -> Result<bool, String> {
+    crate::kivio_link::commands::kivio_pinned_tls_disconnect(client, proxy_id).await
+}
+
+#[tauri::command]
 pub(crate) async fn kivio_tailscale_status(
     gateway: crate::host::State<'_, std::sync::Arc<crate::remote_web::RemoteWebGateway>>,
 ) -> Result<crate::kivio_link::environment::TailscaleStatusInfo, String> {

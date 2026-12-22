@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import { listen } from '@tauri-apps/api/event'
+import { hostKivioLinkApi, safeIsTauriRuntime, type KivioLinkHostSnapshot } from '../../api/environmentContracts'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { closeBrowserNotices, pruneBrowserPush } from '../../api/browserPush'
 import { hostPush, observeBrowserPush, type PushAddress } from './devicePush'
@@ -318,7 +319,14 @@ export function createDeviceInbox() {
         const prior = observers.get(id)
         if (prior?.session === session) continue
         prior?.dispose()
-        observers.set(id, observe(id, session, () => deviceLabels(registry.getSnapshot().entries)(entry)))
+        observers.set(
+          id,
+          observe(id, session, () => {
+            const currentEntries = registry.getSnapshot().entries
+            const currentEntry = currentEntries.find(e => e.target.environmentId === id) ?? entry
+            return deviceLabels(currentEntries)(currentEntry)
+          }),
+        )
       }
       for (const id of remaining) {
         observers.get(id)?.dispose()
@@ -328,6 +336,62 @@ export function createDeviceInbox() {
     }
     let disposed = false
     let stopOpen: (() => void) | undefined
+    let stopHostPending: (() => void) | undefined
+    const notifiedPendingDevices = new Set<string>()
+    const handleHostPendingSnapshot = (snap: KivioLinkHostSnapshot) => {
+      if (disposed) return
+      const activeKeys = new Set<string>()
+      if (snap.config.requireConnectDeviceApproval) {
+        const docLang = typeof document !== 'undefined' ? document.documentElement?.lang : ''
+        const zh = viewer?.zh ?? (docLang ? docLang.toLowerCase().startsWith('zh') : true)
+        for (const dev of snap.pendingDevices) {
+          const key = dev.proofKeyThumbprint || dev.verificationCode
+          if (!key) continue
+          activeKeys.add(key)
+          if (notifiedPendingDevices.has(key)) continue
+          notifiedPendingDevices.add(key)
+          const noticeId = 'kivio-link-pending-device:' + key
+          const label = dev.label || (zh ? '新设备' : 'New device')
+          publishNotice({
+            id: noticeId,
+            tone: 'warning',
+            message: zh
+              ? `新设备「${label}」请求连接本机 · 验证码 ${dev.verificationCode}`
+              : `New device "${label}" requested access · Code ${dev.verificationCode}`,
+            actionLabel: zh ? '前往批准' : 'Review & approve',
+            onAction: () => {
+              dismissNotice(noticeId)
+              window.location.hash = '#chat/settings?tab=remote'
+            },
+          })
+        }
+      }
+      for (const key of notifiedPendingDevices) {
+        if (!activeKeys.has(key)) {
+          dismissNotice('kivio-link-pending-device:' + key)
+          notifiedPendingDevices.delete(key)
+        }
+      }
+    }
+    if (safeIsTauriRuntime()) {
+      let receivedHostEvent = false
+      void hostKivioLinkApi
+        .subscribeChanged((snap) => {
+          receivedHostEvent = true
+          handleHostPendingSnapshot(snap)
+        })
+        .then(stop => {
+          if (disposed) stop()
+          else stopHostPending = stop
+        })
+        .catch(() => {})
+      void hostKivioLinkApi
+        .snapshot()
+        .then((snap) => {
+          if (!disposed && !receivedHostEvent) handleHostPendingSnapshot(snap)
+        })
+        .catch(() => {})
+    }
     const primary = registry.getSnapshot().primaryLocalEnvironmentId
     // The native notification receiver belongs to this window even when
     // its primary host is a separately running daemon.
@@ -358,6 +422,11 @@ export function createDeviceInbox() {
     return () => {
       disposed = true
       stopOpen?.()
+      stopHostPending?.()
+      for (const key of notifiedPendingDevices) {
+        dismissNotice('kivio-link-pending-device:' + key)
+      }
+      notifiedPendingDevices.clear()
       stopPush?.()
       unsubscribe()
       window.clearInterval(timer)

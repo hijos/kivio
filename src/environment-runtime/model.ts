@@ -47,6 +47,7 @@ export type DirectConnectionProfile = {
   readonly label: string
   readonly httpBaseUrl: string
   readonly wsBaseUrl: string
+  readonly tlsFingerprint?: string
   readonly learned?: boolean
   readonly authorization?: 'kivio-link'
   readonly network?: 'tailscale'
@@ -221,6 +222,10 @@ export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000
 export interface DirectDpopConnection {
   readonly connectionId: string
   readonly httpBaseUrl: string
+  /** Canonical remote HTTPS base URL for signing DPoP `htu` when `httpBaseUrl` points to a local pinned-TLS proxy. */
+  readonly dpopHttpBaseUrl?: string
+  readonly tlsFingerprint?: string
+  readonly pinnedTlsProxyId?: string
 }
 
 export type PreparedHttpAuthorization =
@@ -246,6 +251,10 @@ export interface PreparedConnection {
   readonly environmentId: EnvironmentId
   readonly label: string
   readonly httpBaseUrl: string
+  /** Canonical remote HTTPS base URL for DPoP `htu` signing when `httpBaseUrl` points to a local pinned-TLS proxy. */
+  readonly dpopBaseUrl?: string
+  readonly tlsFingerprint?: string
+  readonly pinnedTlsProxyId?: string
   readonly socketUrl: string
   readonly httpAuthorization: PreparedHttpAuthorization
   readonly target: ConnectionTarget

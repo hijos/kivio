@@ -135,6 +135,9 @@ pub struct ServerDirectEndpoint {
     pub kind: DirectEndpointKind,
     pub http_base_url: String,
     pub ws_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tls_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -268,6 +271,23 @@ pub fn is_virtual_interface_name(name: &str, platform: &str) -> bool {
     {
         return true;
     }
+    if platform == "windows"
+        && (lower.contains("vethernet")
+            || lower.contains("wsl")
+            || lower.contains("hyper-v")
+            || lower.contains("docker")
+            || lower.contains("vmware")
+            || lower.contains("virtualbox")
+            || lower.contains("loopback")
+            || lower.contains("teredo")
+            || lower.contains("isatap")
+            || lower.contains("wintun")
+            || lower.contains("clash")
+            || lower.contains("mihomo")
+            || lower.contains("sing-box"))
+    {
+        return true;
+    }
     false
 }
 
@@ -350,6 +370,46 @@ pub fn resolve_bound_direct_endpoints(
     interfaces: &HashMap<String, Vec<NetworkInterfaceEntry>>,
     on_cloud_vm: bool,
     isolated_bridges: &HashSet<String>,
+) -> Vec<ServerDirectEndpoint> {
+    resolve_bound_direct_endpoints_with_scheme(
+        platform,
+        bound_host,
+        port,
+        interfaces,
+        on_cloud_vm,
+        isolated_bridges,
+        None,
+    )
+}
+
+pub fn resolve_bound_tls_direct_endpoints(
+    platform: &str,
+    bound_host: IpAddr,
+    tls_port: u16,
+    tls_fingerprint: &str,
+    interfaces: &HashMap<String, Vec<NetworkInterfaceEntry>>,
+    on_cloud_vm: bool,
+    isolated_bridges: &HashSet<String>,
+) -> Vec<ServerDirectEndpoint> {
+    resolve_bound_direct_endpoints_with_scheme(
+        platform,
+        bound_host,
+        tls_port,
+        interfaces,
+        on_cloud_vm,
+        isolated_bridges,
+        Some(tls_fingerprint),
+    )
+}
+
+fn resolve_bound_direct_endpoints_with_scheme(
+    platform: &str,
+    bound_host: IpAddr,
+    port: u16,
+    interfaces: &HashMap<String, Vec<NetworkInterfaceEntry>>,
+    on_cloud_vm: bool,
+    isolated_bridges: &HashSet<String>,
+    tls_fingerprint: Option<&str>,
 ) -> Vec<ServerDirectEndpoint> {
     if bound_host.is_loopback() || port == 0 {
         return Vec::new();
@@ -434,14 +494,20 @@ pub fn resolve_bound_direct_endpoints(
                 IpAddr::V4(v4) => v4.to_string(),
                 IpAddr::V6(v6) => format!("[{v6}]"),
             };
+            let (http_scheme, ws_scheme) = if tls_fingerprint.is_some() {
+                ("https", "wss")
+            } else {
+                ("http", "ws")
+            };
             ServerDirectEndpoint {
                 kind: if is_ts {
                     DirectEndpointKind::Tailnet
                 } else {
                     DirectEndpointKind::Lan
                 },
-                http_base_url: format!("http://{host_str}:{port}/"),
-                ws_base_url: format!("ws://{host_str}:{port}/"),
+                http_base_url: format!("{http_scheme}://{host_str}:{port}/"),
+                ws_base_url: format!("{ws_scheme}://{host_str}:{port}/"),
+                tls_fingerprint: tls_fingerprint.map(str::to_owned),
             }
         })
         .collect()
@@ -498,13 +564,145 @@ pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>
     map
 }
 
+fn parse_windows_mac_hex(text: &str) -> Option<[u8; 6]> {
+    let trimmed = text.trim();
+    if trimmed.len() != 17 {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (idx, part) in parts.into_iter().enumerate() {
+        if part.len() != 2 {
+            return None;
+        }
+        mac[idx] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(mac)
+}
+
+fn extract_ipv4_from_value(value: &str) -> Option<Ipv4Addr> {
+    let token: String = value
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    token.parse::<Ipv4Addr>().ok()
+}
+
+/// Parses `ipconfig /all` output (locale-agnostic: works across English, Chinese, Japanese, etc.
+/// Windows codepages by matching ASCII adapter colons, `XX-XX-XX-XX-XX-XX` MACs, and `IPv4` lines).
+pub fn parse_windows_ipconfig_all(raw: &[u8]) -> HashMap<String, Vec<NetworkInterfaceEntry>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut map: HashMap<String, Vec<NetworkInterfaceEntry>> = HashMap::new();
+    let mut current_name: Option<String> = None;
+    let mut current_mac: Option<[u8; 6]> = None;
+    let mut current_ips: Vec<Ipv4Addr> = Vec::new();
+
+    let flush = |map: &mut HashMap<String, Vec<NetworkInterfaceEntry>>,
+                 name_opt: &mut Option<String>,
+                 mac_opt: &mut Option<[u8; 6]>,
+                 ips: &mut Vec<Ipv4Addr>| {
+        if let Some(name) = name_opt.take() {
+            let mac = mac_opt.take();
+            for ip in ips.drain(..) {
+                map.entry(name.clone())
+                    .or_default()
+                    .push(NetworkInterfaceEntry {
+                        ip: IpAddr::V4(ip),
+                        internal: ip.is_loopback(),
+                        mac,
+                    });
+            }
+        } else {
+            *mac_opt = None;
+            ips.clear();
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented && trimmed.ends_with(':') {
+            flush(
+                &mut map,
+                &mut current_name,
+                &mut current_mac,
+                &mut current_ips,
+            );
+            let header = trimmed.trim_end_matches(':').trim();
+            if !header.is_empty() {
+                current_name = Some(header.to_owned());
+            }
+            continue;
+        }
+        if current_name.is_none() {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if current_mac.is_none() {
+            if let Some(mac) = parse_windows_mac_hex(rhs) {
+                current_mac = Some(mac);
+                continue;
+            }
+        }
+        let lhs_lower = lhs.to_ascii_lowercase();
+        if lhs_lower.contains("ipv4") && !lhs_lower.contains("autoconfiguration") {
+            if let Some(ip) = extract_ipv4_from_value(rhs) {
+                if !current_ips.contains(&ip) {
+                    current_ips.push(ip);
+                }
+            }
+        }
+    }
+    flush(
+        &mut map,
+        &mut current_name,
+        &mut current_mac,
+        &mut current_ips,
+    );
+    map
+}
+
 #[cfg(not(unix))]
 pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>> {
     use std::net::UdpSocket;
-    let mut map: HashMap<String, Vec<NetworkInterfaceEntry>> = HashMap::new();
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut map = std::process::Command::new("ipconfig")
+        .arg("/all")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_windows_ipconfig_all(&out.stdout))
+        .unwrap_or_default();
+
+    let mut seen_ips: HashSet<IpAddr> = map
+        .values()
+        .flat_map(|entries| entries.iter().map(|e| e.ip))
+        .collect();
+
+    // Supplement with fast non-blocking UDP route probes (covers default route, Tailnet,
+    // and common RFC1918 LAN subnets even if ipconfig is unavailable).
     for (idx, dest) in [
         Ipv4Addr::new(192, 0, 2, 1),
         Ipv4Addr::new(100, 100, 100, 100),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(192, 168, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
     ]
     .into_iter()
     .enumerate()
@@ -513,16 +711,19 @@ pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>
             if sock.connect((dest, 9)).is_ok() {
                 if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
                     let ip = *local.ip();
-                    let name = if is_tailnet_ipv4(ip) {
-                        format!("tailscale{idx}")
-                    } else {
-                        format!("eth{idx}")
-                    };
-                    map.entry(name).or_default().push(NetworkInterfaceEntry {
-                        ip: IpAddr::V4(ip),
-                        internal: ip.is_loopback(),
-                        mac: None,
-                    });
+                    let ip_addr = IpAddr::V4(ip);
+                    if seen_ips.insert(ip_addr) {
+                        let name = if is_tailnet_ipv4(ip) {
+                            format!("tailscale{idx}")
+                        } else {
+                            format!("eth{idx}")
+                        };
+                        map.entry(name).or_default().push(NetworkInterfaceEntry {
+                            ip: ip_addr,
+                            internal: ip.is_loopback(),
+                            mac: None,
+                        });
+                    }
                 }
             }
         }
@@ -963,6 +1164,7 @@ async fn probe_tailscale_https_endpoint(
         kind: DirectEndpointKind::Tailnet,
         http_base_url: format!("https://{host_part}/"),
         ws_base_url: format!("wss://{host_part}/"),
+        tls_fingerprint: None,
     })
 }
 
@@ -1009,6 +1211,7 @@ pub fn default_capabilities(agent_activity_publishing: bool) -> BTreeMap<String,
     caps.insert("previewTunnel".into(), json!(true));
     caps.insert("previewTunnelSetting".into(), json!(true));
     caps.insert("kivioLink".into(), json!(true));
+    caps.insert("lanPinnedTls".into(), json!(true));
     caps.insert("deviceApproval".into(), json!(true));
     caps.insert("wsAckWindow".into(), json!(DEFAULT_WS_ACK_WINDOW));
     caps.insert("nativePushRelay".into(), json!(1));
@@ -1058,6 +1261,7 @@ pub struct EnvironmentDescriptorService {
     platform: EnvironmentPlatformInfo,
     on_cloud_vm: OnceCell<bool>,
     tailscale_cache: Mutex<CachedTailscaleEndpoint>,
+    lan_tls_endpoint: Mutex<Option<(u16, String)>>,
     last_fields: Arc<Mutex<CachedRuntimeDescriptorFields>>,
     single_flight: Arc<Semaphore>,
 }
@@ -1082,6 +1286,7 @@ impl EnvironmentDescriptorService {
             platform: current_platform_info(),
             on_cloud_vm: OnceCell::new(),
             tailscale_cache: Mutex::new(CachedTailscaleEndpoint::default()),
+            lan_tls_endpoint: Mutex::new(None),
             last_fields: Arc::new(Mutex::new(CachedRuntimeDescriptorFields {
                 always_on: initial_always_on,
                 custom_label: None,
@@ -1089,6 +1294,14 @@ impl EnvironmentDescriptorService {
             })),
             single_flight: Arc::new(Semaphore::new(1)),
         })
+    }
+
+    pub fn set_lan_tls_endpoint(&self, endpoint: Option<(u16, String)>) {
+        *self.lan_tls_endpoint.lock() = endpoint;
+    }
+
+    pub fn lan_tls_endpoint(&self) -> Option<(u16, String)> {
+        self.lan_tls_endpoint.lock().clone()
     }
 
     pub fn environment_id(&self) -> &str {
@@ -1111,6 +1324,36 @@ impl EnvironmentDescriptorService {
         *self.tailscale_cache.lock() = CachedTailscaleEndpoint::default();
     }
 
+    /// Returns the active verified Tailscale Serve HTTPS origin (without trailing slash)
+    /// for `port`, reusing the 30-second TTL cache and returning `None` immediately when
+    /// Tailscale CLI is not installed.
+    pub async fn tailscale_https_url(&self, port: u16) -> Option<String> {
+        if port == 0 || resolve_tailscale_cli().is_none() {
+            return None;
+        }
+        let cached = {
+            let guard = self.tailscale_cache.lock();
+            let fresh = guard.probed_port == Some(port)
+                && guard
+                    .probed_at
+                    .is_some_and(|at| at.elapsed() < TAILSCALE_CACHE_TTL);
+            fresh.then(|| guard.endpoint.clone())
+        };
+        let ep = match cached {
+            Some(ep) => ep,
+            None => {
+                let found = probe_tailscale_https_endpoint(&self.environment_id, port).await;
+                *self.tailscale_cache.lock() = CachedTailscaleEndpoint {
+                    endpoint: found.clone(),
+                    probed_at: Some(Instant::now()),
+                    probed_port: Some(port),
+                };
+                found
+            }
+        };
+        ep.map(|e| e.http_base_url.trim_end_matches('/').to_owned())
+    }
+
     pub async fn is_cloud_vm(&self) -> bool {
         *self
             .on_cloud_vm
@@ -1124,15 +1367,17 @@ impl EnvironmentDescriptorService {
         &self,
         bound_addr: Option<SocketAddr>,
     ) -> Vec<ServerDirectEndpoint> {
-        let Some(addr) = bound_addr else {
-            return Vec::new();
-        };
-        let mut endpoints = if addr.ip().is_loopback() {
-            Vec::new()
-        } else {
+        let lan_tls = self.lan_tls_endpoint();
+        let need_lan_interfaces = lan_tls.is_some()
+            || bound_addr.is_some_and(|addr| !addr.ip().is_loopback() && addr.port() != 0);
+
+        let mut endpoints = Vec::new();
+        if need_lan_interfaces {
             let on_cloud_vm = self.is_cloud_vm().await;
             let interfaces = collect_system_interfaces();
-            let isolated_bridges = if self.platform.os == "linux" && addr.ip().is_unspecified() {
+            let need_linux_bridges = self.platform.os == "linux"
+                && (lan_tls.is_some() || bound_addr.is_some_and(|addr| addr.ip().is_unspecified()));
+            let isolated_bridges = if need_linux_bridges {
                 let names: Vec<String> = interfaces.keys().cloned().collect();
                 tokio::task::spawn_blocking(move || {
                     read_isolated_linux_bridges(&names, Path::new("/sys/class/net"))
@@ -1143,43 +1388,76 @@ impl EnvironmentDescriptorService {
                 HashSet::new()
             };
 
-            resolve_bound_direct_endpoints(
-                &self.platform.os,
-                addr.ip(),
-                addr.port(),
-                &interfaces,
-                on_cloud_vm,
-                &isolated_bridges,
-            )
-        };
+            // Emit pinned-TLS LAN endpoints AHEAD of any plain HTTP endpoints.
+            if let Some((tls_port, tls_fp)) = lan_tls {
+                let tls_eps = resolve_bound_tls_direct_endpoints(
+                    &self.platform.os,
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    tls_port,
+                    &tls_fp,
+                    &interfaces,
+                    on_cloud_vm,
+                    &isolated_bridges,
+                );
+                for ep in tls_eps {
+                    if !endpoints.iter().any(|existing: &ServerDirectEndpoint| {
+                        existing.http_base_url == ep.http_base_url
+                    }) {
+                        endpoints.push(ep);
+                    }
+                }
+            }
+
+            if let Some(addr) = bound_addr.filter(|a| !a.ip().is_loopback() && a.port() != 0) {
+                let http_eps = resolve_bound_direct_endpoints(
+                    &self.platform.os,
+                    addr.ip(),
+                    addr.port(),
+                    &interfaces,
+                    on_cloud_vm,
+                    &isolated_bridges,
+                );
+                for ep in http_eps {
+                    if !endpoints
+                        .iter()
+                        .any(|existing| existing.http_base_url == ep.http_base_url)
+                    {
+                        endpoints.push(ep);
+                    }
+                }
+            }
+        }
 
         // TTL-cached Tailscale Serve HTTPS probe: works even when bound to 127.0.0.1!
-        let cached = {
-            let guard = self.tailscale_cache.lock();
-            let fresh = guard.probed_port == Some(addr.port())
-                && guard
-                    .probed_at
-                    .is_some_and(|at| at.elapsed() < TAILSCALE_CACHE_TTL);
-            fresh.then(|| guard.endpoint.clone())
-        };
-        let ts_ep = match cached {
-            Some(ep) => ep,
-            None => {
-                let found = probe_tailscale_https_endpoint(&self.environment_id, addr.port()).await;
-                *self.tailscale_cache.lock() = CachedTailscaleEndpoint {
-                    endpoint: found.clone(),
-                    probed_at: Some(Instant::now()),
-                    probed_port: Some(addr.port()),
-                };
-                found
-            }
-        };
-        if let Some(ts_ep) = ts_ep {
-            if !endpoints
-                .iter()
-                .any(|e| e.http_base_url == ts_ep.http_base_url)
-            {
-                endpoints.push(ts_ep);
+        if let Some(addr) = bound_addr.filter(|a| a.port() != 0) {
+            let cached = {
+                let guard = self.tailscale_cache.lock();
+                let fresh = guard.probed_port == Some(addr.port())
+                    && guard
+                        .probed_at
+                        .is_some_and(|at| at.elapsed() < TAILSCALE_CACHE_TTL);
+                fresh.then(|| guard.endpoint.clone())
+            };
+            let ts_ep = match cached {
+                Some(ep) => ep,
+                None => {
+                    let found =
+                        probe_tailscale_https_endpoint(&self.environment_id, addr.port()).await;
+                    *self.tailscale_cache.lock() = CachedTailscaleEndpoint {
+                        endpoint: found.clone(),
+                        probed_at: Some(Instant::now()),
+                        probed_port: Some(addr.port()),
+                    };
+                    found
+                }
+            };
+            if let Some(ts_ep) = ts_ep {
+                if !endpoints
+                    .iter()
+                    .any(|e| e.http_base_url == ts_ep.http_base_url)
+                {
+                    endpoints.push(ts_ep);
+                }
             }
         }
 
@@ -1846,5 +2124,45 @@ mod tests {
             Some("https://zmair-mac.tail1a2b.ts.net")
         );
         assert_eq!(parse_tailscale_serve_matches_port(serve_json, 4000), None);
+    }
+
+    #[test]
+    fn parse_windows_ipconfig_all_extracts_physical_lan_and_filters_wsl_mac_and_virtual_names() {
+        let sample = "\r\n\
+Ethernet adapter vEthernet (WSL (Hyper-V firewall)):\r\n\
+   Physical Address. . . . . . . . . : 00-15-5D-95-A6-2B\r\n\
+   IPv4 Address. . . . . . . . . . . : 172.27.16.1(Preferred)\r\n\
+   Subnet Mask . . . . . . . . . . . : 255.255.240.0\r\n\
+\r\n\
+无线局域网适配器 WLAN:\r\n\
+   物理地址. . . . . . . . . . . . . : A4-B1-C2-D3-E4-F5\r\n\
+   IPv4 地址 . . . . . . . . . . . . : 192.168.31.42(首选)\r\n\
+   默认网关. . . . . . . . . . . . . : 192.168.31.1\r\n\
+\r\n\
+Unknown adapter Tailscale:\r\n\
+   IPv4 Address. . . . . . . . . . . : 100.64.12.34(Preferred)\r\n\
+";
+        let ifaces = parse_windows_ipconfig_all(sample.as_bytes());
+        assert_eq!(ifaces.len(), 3);
+        let endpoints = resolve_bound_direct_endpoints(
+            "windows",
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            3773,
+            &ifaces,
+            false,
+            &HashSet::new(),
+        );
+        assert!(endpoints.iter().any(|e| e.kind == DirectEndpointKind::Lan
+            && e.http_base_url == "http://192.168.31.42:3773/"));
+        assert!(endpoints
+            .iter()
+            .any(|e| e.kind == DirectEndpointKind::Tailnet
+                && e.http_base_url == "http://100.64.12.34:3773/"));
+        assert!(
+            !endpoints
+                .iter()
+                .any(|e| e.http_base_url.contains("172.27.16.1")),
+            "WSL / Hyper-V adapter must be filtered out"
+        );
     }
 }

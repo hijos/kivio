@@ -1001,6 +1001,8 @@ pub fn run() {
             host_ipc::kivio_preview_tunnels_list,
             host_ipc::kivio_preview_tunnel_open,
             host_ipc::kivio_preview_tunnel_close,
+            host_ipc::kivio_pinned_tls_connect,
+            host_ipc::kivio_pinned_tls_disconnect,
             host_ipc::kivio_tailscale_status,
             host_ipc::kivio_tailscale_serve_set,
             host_ipc::kivio_discover_nearby_devices,

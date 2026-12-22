@@ -355,8 +355,8 @@ export function ThreadHandoffModal({
           ) : targets.length === 0 ? (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3.5 text-[var(--text-muted)]">
               {zh
-                ? '暂无可用的互联节点。请先在「设置 → 远程与多端互联」中绑定另一台设备或登录 Kivio Link。'
-                : 'No linked peer machines available yet. Link another machine in Settings → Remote & Environments first.'}
+                ? '暂无可用的互联节点。请先在「设置 → 远程访问」中绑定另一台设备或登录 Kivio Link。'
+                : 'No linked peer machines available yet. Link another machine in Settings → Remote Access first.'}
             </div>
           ) : (
             <>

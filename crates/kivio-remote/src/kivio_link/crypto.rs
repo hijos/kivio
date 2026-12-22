@@ -601,8 +601,6 @@ struct RelayJwtHeader {
 struct RegisteredRelayClaims {
     iss: String,
     aud: Value,
-    #[allow(dead_code)]
-    sub: Option<String>,
     jti: String,
     iat: i64,
     exp: i64,

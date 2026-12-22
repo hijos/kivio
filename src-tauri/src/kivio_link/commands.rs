@@ -14,6 +14,7 @@ use super::environment::{
     inspect_tailscale_status, sample_host_resources, set_tailscale_serve, HostResourcesSnapshot,
     TailscaleStatusInfo,
 };
+use super::lan_tls::DesktopPinnedTlsProxyInfo;
 use super::ownership::PrimaryLocalBootstrap;
 use super::ssh_and_preview::{
     DesktopSshEnvironmentConnection, DesktopSshEnvironmentTarget, PreviewTunnelInfo,
@@ -83,15 +84,25 @@ pub async fn kivio_link_host_update(
     gateway: State<'_, Arc<RemoteWebGateway>>,
     config: KivioLinkHostUpdateInput,
 ) -> Result<KivioLinkHostSnapshot, String> {
-    // Ensure local router is attached (and listener reconciled if enabled)
-    if config.enabled == Some(true) && !gateway.is_running() {
-        gateway.ensure_loopback_started().await;
+    // Ensure local router and companion LAN TLS listener are bound BEFORE `update_host_config`
+    // generates its initial signed `LinkProof` descriptor.
+    let should_ensure_server = config.enabled == Some(true)
+        || (config.enabled.is_none()
+            && (config.cloud_token.is_some() || config.for_email.is_some()));
+    if should_ensure_server {
+        gateway.ensure_for_kivio_link().await;
     }
-    let snap = gateway
+    let res = gateway
         .kivio_link()
         .connector()
         .update_host_config(config)
-        .await?;
+        .await;
+    if res.is_err() || matches!(&res, Ok(s) if !s.enabled) {
+        gateway.stop_hidden_loopback_if_idle().await;
+    } else {
+        gateway.reconcile_kivio_link_listeners().await;
+    }
+    let snap = res?;
     emit_kivio_link_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -215,6 +226,24 @@ pub async fn kivio_preview_tunnel_close(
     tunnel_id: String,
 ) -> Result<bool, String> {
     Ok(client.preview().close(&tunnel_id).await)
+}
+
+pub async fn kivio_pinned_tls_connect(
+    client: State<'_, super::ClientTunnels>,
+    remote_http_base_url: String,
+    tls_fingerprint: String,
+) -> Result<DesktopPinnedTlsProxyInfo, String> {
+    client
+        .pinned_tls()
+        .connect(&remote_http_base_url, &tls_fingerprint)
+        .await
+}
+
+pub async fn kivio_pinned_tls_disconnect(
+    client: State<'_, super::ClientTunnels>,
+    proxy_id: String,
+) -> Result<bool, String> {
+    Ok(client.pinned_tls().disconnect(&proxy_id).await)
 }
 
 pub fn host_resources_snapshot() -> HostResourcesSnapshot {

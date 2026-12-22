@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { extractRemotePolicyError } from '../api/environmentContracts'
+import {
+  environmentCapabilities,
+  environmentView,
+  subscribeEnvironmentCapabilities,
+  subscribeEnvironmentView,
+} from '../api/environmentView'
 import { peerLinksApi, type PeerInvitationInfo, type PeerSettingsSnapshot } from '../api/peerHandoffContracts'
 import { Button } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
+import { deviceLabels } from '../components/deviceLabels'
 import {
   getSharedEnvironmentRegistry,
   hasHealthyFullAccessLink,
@@ -29,6 +37,7 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
   const [requestId, setRequestId] = useState('')
   const [status, setStatus] = useState('')
   const [pollFailed, setPollFailed] = useState(false)
+  const [requiresFullDevice, setRequiresFullDevice] = useState(false)
   const [peerUrl, setPeerUrl] = useState('')
   const [peerCode, setPeerCode] = useState('')
   const [peerAccess, setPeerAccess] = useState('full_access')
@@ -37,10 +46,29 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
   const managementSession = useRef(0)
   const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
   const autoSyncStatuses = usePeerLinkAutoSyncStatuses()
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
+  const currentEnvView = useSyncExternalStore(
+    subscribeEnvironmentView,
+    environmentView,
+    environmentView,
+  )
+  const canManagePeerLinks =
+    envCapabilities.sessionTier === 'local_admin' ||
+    envCapabilities.sessionTier === 'owner_full_device'
+
+  useEffect(() => {
+    if (canManagePeerLinks) setRequiresFullDevice(false)
+  }, [canManagePeerLinks])
 
   const connectedOwnerHosts = useMemo(() => {
+    if (!currentEnvView.primaryLocal) return []
     const registry = getSharedEnvironmentRegistry()
     const primaryId = runtimeSnapshot.primaryLocalEnvironmentId
+    const labelOf = deviceLabels(runtimeSnapshot.entries)
     return runtimeSnapshot.entries
       .filter(entry => {
         const envId = entry.target.environmentId
@@ -51,24 +79,30 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
       })
       .map(entry => ({
         environmentId: entry.target.environmentId,
-        label: entry.target.label,
+        label: labelOf(entry),
       }))
-  }, [runtimeSnapshot])
+  }, [runtimeSnapshot, currentEnvView.primaryLocal])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !canManagePeerLinks || requiresFullDevice) return
     const session = managementSession.current
     void peerLinksApi.targets().then(result => {
       if (session === managementSession.current) setTargets(result.targets)
     }).catch(error => {
-      if (session === managementSession.current) notifyError(String(error))
+      if (session !== managementSession.current) return
+      if (extractRemotePolicyError(error)?.code === 'requires_full_device') {
+        setRequiresFullDevice(true)
+        return
+      }
+      notifyError(String(error))
     })
     return () => { managementSession.current += 1 }
-  }, [open])
+  }, [open, canManagePeerLinks, requiresFullDevice])
 
   useEffect(() => {
-    if (!open || busy) return
+    if (!open || busy || !canManagePeerLinks || requiresFullDevice) return
     let active = true
+    let stopPolling = false
     let timer: ReturnType<typeof setTimeout>
     async function refresh() {
       try {
@@ -78,15 +112,23 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
           setPollFailed(false)
           setIssued(current => current && next.incoming.some(link => link.id === current.id && !link.paired) ? current : null)
         }
-      } catch {
-        if (active) setPollFailed(true)
+      } catch (err) {
+        if (extractRemotePolicyError(err)?.code === 'requires_full_device') {
+          stopPolling = true
+          if (active) {
+            setRequiresFullDevice(true)
+            setPollFailed(false)
+          }
+        } else if (active) {
+          setPollFailed(true)
+        }
       } finally {
-        if (active) timer = setTimeout(refresh, 3000)
+        if (active && !stopPolling) timer = setTimeout(refresh, 3000)
       }
     }
     void refresh()
     return () => { active = false; clearTimeout(timer) }
-  }, [open, busy])
+  }, [open, busy, canManagePeerLinks, requiresFullDevice])
 
   async function run<T>(operation: () => Promise<T>, onSuccess?: (result: T) => void) {
     const session = managementSession.current
@@ -114,16 +156,40 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
     sandbox: zh ? '权限模式' : 'Permission mode',
   }
   return <SettingsGroup title={zh ? '已连接的环境' : 'Linked environments'}>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] py-2.5 text-xs text-[var(--text-muted)]">
+      <span>
+        {zh
+          ? '在「设置 → 远程访问」登录同一 Kivio Link 账号即可自动发现设备并同步 Bot 协作链接，无需手动配对码。'
+          : 'Sign into the same Kivio Link account in Settings → Remote Access to automatically discover devices and sync Bot collaboration links without manual pairing codes.'}
+      </span>
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => {
+          window.location.hash = '#chat/settings?tab=remote'
+        }}
+      >
+        {zh ? '前往远程访问' : 'Open Remote Access'}
+      </Button>
+    </div>
     <SettingRow label={zh ? '跨设备协作与任务' : 'Tasks between devices'} description={zh
-      ? '已登录全权访问（OwnerFullDevice）的在线设备会自动同步双向持久连接，使本机与对端 Bot 可直接协作；也支持手动配对与任务审阅。'
+      ? '已登录全权访问的在线设备会自动同步双向持久连接，使本机与对端 Bot 可直接协作；也支持手动配对与任务审阅。'
       : 'Connected full-access devices automatically sync bidirectional persistent links for cross-device Bot collaboration. Manual pairing and task review remain available.'}>
       <Button onClick={() => {
         setOpen(!open); setInvitation(''); setIssued(null); setRequestId(''); setStatus(''); setPollFailed(false)
+        if (!open && canManagePeerLinks) setRequiresFullDevice(false)
       }}>
         {open ? (zh ? '收起' : 'Close') : (zh ? '管理连接' : 'Manage links')}
       </Button>
     </SettingRow>
-    {open && <>
+    {open && (!canManagePeerLinks || requiresFullDevice) && (
+      <p role="status" className="kv-row-desc">
+        {zh
+          ? '跨设备 Bot 链接需要全权设备 HTTPS/DPoP 或 Kivio Link 会话。'
+          : 'Cross-device Bot links require a full-device HTTPS/DPoP or Kivio Link session.'}
+      </p>
+    )}
+    {open && canManagePeerLinks && !requiresFullDevice && <>
       {pollFailed && <p role="status" className="kv-row-desc">{zh ? '暂时无法刷新连接，正在重试。' : 'Could not refresh links. Retrying…'}</p>}
       {connectedOwnerHosts.map(host => {
         const linked = (snapshot.outgoing ?? []).find(item => item.environmentId === host.environmentId)
@@ -168,7 +234,18 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
               onClick={() => void run(
                 async () => {
                   markPeerEnvironmentUnlinked(host.environmentId)
-                  return peerLinksApi.unlink(host.environmentId)
+                  const result = await peerLinksApi.unlink(host.environmentId)
+                  const registry = getSharedEnvironmentRegistry()
+                  const primaryLocalId = runtimeSnapshot.primaryLocalEnvironmentId
+                  const remoteSession = registry.getSupervisor(host.environmentId)?.getSession()
+                  if (primaryLocalId && remoteSession) {
+                    await remoteSession
+                      .invokeRpc('kivio_peer_settings', {
+                        action: { action: 'unlink', environment_id: primaryLocalId },
+                      })
+                      .catch(() => {})
+                  }
+                  return result
                 },
                 () => {
                   setSnapshot(cur => ({

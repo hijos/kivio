@@ -438,4 +438,115 @@ describe('Device workbench', () => {
     expect(await screen.findByText('运行中')).toBeVisible()
     expect(screen.queryByText('Running')).toBeNull()
   })
+
+  it('refreshes cloud discovery + backed-off supervisors, shows approval_pending code, and renders guidance bar for empty/hidden devices', async () => {
+    const refreshCloudEnvironments = vi.fn(async () => [])
+    const retryEnvironment = vi.fn()
+    const adoptAllRemovedCloudEnvironments = vi.fn(async () => {})
+    let snapshot: Record<string, unknown> = {
+      primaryLocalEnvironmentId: 'pc',
+      entries: [
+        { target: { kind: 'PrimaryLocal', label: 'PC', environmentId: 'pc' }, enabled: true },
+        { target: { kind: 'KivioLink', label: 'ZMair', environmentId: 'mac' }, enabled: true },
+      ],
+      states: {
+        mac: {
+          phase: 'backoff',
+          lastFailure: {
+            _tag: 'ConnectionTransientError',
+            reason: 'approval-pending',
+            verificationCode: 'ABCD-1234',
+            detail: 'Approve this device',
+          },
+        },
+      },
+      cloudUser: { id: 'u1', email: 'me@example.org' },
+      hiddenCloudEnvironments: [{ environmentId: 'hidden-1', label: 'Old Mac', status: 'online' }],
+    }
+    let notify = () => {}
+    vi.mocked(getSharedEnvironmentRegistry).mockReturnValue({
+      subscribe: (listener: () => void) => { notify = listener; return () => { notify = () => {} } },
+      getSnapshot: () => snapshot,
+      getShellController: () => undefined,
+      getSupervisor: () => ({ getSession: () => null }),
+      isEmbeddedPrimaryLocal: (id: string) => id === 'pc',
+      refreshCloudEnvironments,
+      retryEnvironment,
+      adoptAllRemovedCloudEnvironments,
+    } as unknown as EnvironmentRegistry)
+
+    const onClose = vi.fn()
+    render(<DeviceWorkbench lang="zh" onNavigate={vi.fn()} onClose={onClose} />)
+
+    // Approval pending code is surfaced visibly without truncate and without duplicating in tooltip title
+    const outgoingApproval = await screen.findByText(/等待对端批准 · 验证码 ABCD-1234/, { selector: '.dw-connection' })
+    expect(outgoingApproval).toBeVisible()
+    expect(outgoingApproval.className).not.toContain('truncate')
+    const tooltip = outgoingApproval.closest('[title]')?.getAttribute('title') ?? ''
+    expect(tooltip.match(/ABCD-1234/g)).toHaveLength(1)
+    // Hidden device guidance bar offers 1-click restore
+    expect(screen.getByText('有 1 台同账号设备已被隐藏')).toBeVisible()
+    fireEvent.click(button(/一键恢复显示/))
+    expect(adoptAllRemovedCloudEnvironments).toHaveBeenCalledOnce()
+
+    // Refresh button triggers both cloud discovery refresh and backoff supervisor retry
+    fireEvent.click(button(/^刷新$/))
+    expect(refreshCloudEnvironments).toHaveBeenCalledOnce()
+    expect(retryEnvironment).toHaveBeenCalledWith('mac')
+
+    // Signed-out single-device state shows link to Remote Access settings
+    snapshot = {
+      primaryLocalEnvironmentId: 'pc',
+      entries: [{ target: { kind: 'PrimaryLocal', label: 'PC', environmentId: 'pc' }, enabled: true }],
+      states: {},
+      cloudUser: null,
+      hiddenCloudEnvironments: [],
+    }
+    act(() => notify())
+    expect(await screen.findByText(/尚未登录 Kivio Link/)).toBeVisible()
+    fireEvent.click(button(/前往远程访问设置/))
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(window.location.hash).toBe('#chat/settings?tab=remote')
+  })
+
+  it('shows incoming pending device approvals at the top of Connections on desktop with 1-click Approve', async () => {
+    const envContracts = await import('../../api/environmentContracts')
+    const tauriSpy = vi.spyOn(envContracts, 'safeIsTauriRuntime').mockReturnValue(true)
+    const pendingSnap = envContracts.normalizeKivioLinkHostSnapshot({
+      environmentId: 'pc',
+      label: 'PC',
+      enabled: true,
+      linked: true,
+      tunnelConnected: true,
+      requireConnectDeviceApproval: true,
+      pendingDevices: [
+        { proofKeyThumbprint: 'tp-phone-1', verificationCode: 'M4N5-P6Q7', label: 'iPhone 16' },
+      ],
+      approvedDevices: [],
+    })
+    const subSpy = vi.spyOn(envContracts.hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
+    const snapSpy = vi.spyOn(envContracts.hostKivioLinkApi, 'snapshot').mockResolvedValue(pendingSnap)
+    const approveSpy = vi.spyOn(envContracts.hostKivioLinkApi, 'approveDevice').mockResolvedValue({
+      ...pendingSnap,
+      pendingDevices: [],
+    })
+    try {
+      catalog()
+      render(<DeviceWorkbench lang="zh" onNavigate={vi.fn()} onClose={vi.fn()} />)
+      expect(await screen.findByText('待本机批准 · iPhone 16')).toBeVisible()
+      const codeEl = screen.getByText('验证码 M4N5-P6Q7')
+      expect(codeEl).toBeVisible()
+      expect(codeEl.className).not.toContain('truncate')
+      fireEvent.click(screen.getByRole('button', { name: '批准' }))
+      await waitFor(() => {
+        expect(approveSpy).toHaveBeenCalledWith('tp-phone-1')
+        expect(screen.queryByText('待本机批准 · iPhone 16')).toBeNull()
+      })
+    } finally {
+      tauriSpy.mockRestore()
+      subSpy.mockRestore()
+      snapSpy.mockRestore()
+      approveSpy.mockRestore()
+    }
+  })
 })

@@ -10,6 +10,7 @@ pub mod cli;
 pub mod crypto;
 pub mod discovery;
 pub mod environment;
+pub mod lan_tls;
 mod machine;
 pub mod ownership;
 pub use kivio_host_core::{shell, storage};
@@ -25,6 +26,7 @@ use self::assets::{
 };
 use self::auth::EnvironmentAuthStore;
 use self::environment::EnvironmentDescriptorService;
+use self::lan_tls::{LanTlsIdentity, PinnedTlsProxyManager};
 use self::shell::ShellStateStore;
 use self::ssh_and_preview::{PreviewTunnelManager, SshEnvironmentManager};
 use self::tunnel::KivioLinkHostConnector;
@@ -35,6 +37,7 @@ use self::tunnel::KivioLinkHostConnector;
 pub struct ClientTunnels {
     ssh: SshEnvironmentManager,
     preview: PreviewTunnelManager,
+    pinned_tls: PinnedTlsProxyManager,
 }
 
 impl ClientTunnels {
@@ -46,7 +49,12 @@ impl ClientTunnels {
         &self.preview
     }
 
+    pub fn pinned_tls(&self) -> &PinnedTlsProxyManager {
+        &self.pinned_tls
+    }
+
     pub async fn shutdown(&self) {
+        self.pinned_tls.shutdown_all().await;
         self.preview.shutdown_all();
         self.ssh.shutdown_all().await;
     }
@@ -58,6 +66,7 @@ pub struct KivioLinkEngine {
     descriptor: Arc<EnvironmentDescriptorService>,
     auth: Arc<EnvironmentAuthStore>,
     asset_signer: AssetSigner,
+    lan_tls: Arc<LanTlsIdentity>,
     shell: Arc<ShellStateStore>,
     connector: Arc<KivioLinkHostConnector>,
 }
@@ -74,6 +83,7 @@ impl KivioLinkEngine {
         )?);
         let auth = Arc::new(EnvironmentAuthStore::load_or_init(&app_data_dir)?);
         let asset_signer = AssetSigner::load_or_init(&app_data_dir)?;
+        let lan_tls = Arc::new(LanTlsIdentity::load_or_init(&app_data_dir)?);
         let shell = Arc::new(shell);
         let connector = KivioLinkHostConnector::load(
             app_data_dir.clone(),
@@ -86,9 +96,14 @@ impl KivioLinkEngine {
             descriptor,
             auth,
             asset_signer,
+            lan_tls,
             shell,
             connector,
         }))
+    }
+
+    pub fn lan_tls(&self) -> &Arc<LanTlsIdentity> {
+        &self.lan_tls
     }
 
     pub fn app_data_dir(&self) -> &Path {

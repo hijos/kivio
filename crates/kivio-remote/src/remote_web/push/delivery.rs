@@ -97,9 +97,8 @@ pub fn enqueue_at(
 }
 
 pub(super) fn client() -> reqwest::Result<Client> {
-    Client::builder()
+    crate::network::http_client_builder()
         .https_only(true)
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(12))

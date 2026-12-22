@@ -34,6 +34,7 @@ export interface DeviceDirectory {
   roundTripMs?: number
   probeFailed?: boolean
   syncFailed?: boolean
+  approvalCode?: string
   workspaceWatch?: boolean
   online: boolean
   ready: boolean
@@ -108,11 +109,19 @@ export function observeDeviceWorkbench(
   let disposed = false
   const emit = () => {
     if (disposed) return
-    const { entries } = registry.getSnapshot()
+    const { entries, states } = registry.getSnapshot()
     const label = deviceLabels(entries)
     publish(entries.flatMap(({ target, machine }) => {
       const device = devices.get(target.environmentId)
-      return device ? [{ ...device.current(), machine, label: label({ target }) }] : []
+      if (!device) return []
+      const failure = states?.[target.environmentId]?.lastFailure
+      const approvalCode =
+        failure &&
+        failure._tag === 'ConnectionTransientError' &&
+        failure.reason === 'approval-pending'
+          ? failure.verificationCode
+          : undefined
+      return [{ ...device.current(), machine, label: label({ target }), approvalCode }]
     }))
   }
 

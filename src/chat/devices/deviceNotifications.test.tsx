@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { listen } from '@tauri-apps/api/event'
+import * as envContracts from '../../api/environmentContracts'
 import { invokeOnEnvironment, showDeviceNotification, type EnvironmentRegistry } from '../../environment-runtime/public/index'
 import { pruneBrowserPush } from '../../api/browserPush'
 import { getNotices } from '../../components/appNoticeStore'
@@ -294,6 +295,93 @@ describe('device inbox', () => {
     notification.onclick()
     expect(navigate).toHaveBeenCalledWith({ kind: 'conversation', id: 'shared', environmentId: 'b' })
     expect(request).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('publishes a global pending-device approval notice once per thumbprint and jumps to Remote Access settings', async () => {
+    vi.spyOn(envContracts, 'safeIsTauriRuntime').mockReturnValue(true)
+    let subscribed = false
+    let emitHostChanged: (snap: envContracts.KivioLinkHostSnapshot) => void = () => {}
+    vi.spyOn(envContracts.hostKivioLinkApi, 'subscribeChanged').mockImplementation(async (handler) => {
+      subscribed = true
+      emitHostChanged = handler
+      return () => { subscribed = false; emitHostChanged = () => {} }
+    })
+    const { registry, inbox } = setup()
+    inbox.view({ environmentId: 'a', zh: true, navigate: vi.fn() })
+    const stop = inbox.start(registry)
+    await vi.waitFor(() => expect(subscribed).toBe(true))
+
+    const pendingSnap = envContracts.normalizeKivioLinkHostSnapshot({
+      environmentId: 'env-local',
+      label: 'ZMGIDD',
+      enabled: true,
+      linked: true,
+      tunnelConnected: true,
+      requireConnectDeviceApproval: true,
+      pendingDevices: [{ proofKeyThumbprint: 'tp-ipad', verificationCode: 'WXYZ-9876', label: 'iPad Air' }],
+      approvedDevices: [],
+    })
+    emitHostChanged(pendingSnap)
+    // Duplicate emission for the same thumbprint does not duplicate the notice
+    emitHostChanged(pendingSnap)
+
+    const notices = getNotices()
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.message).toContain('iPad Air')
+    expect(notices[0]?.message).toContain('WXYZ-9876')
+    notices[0]?.onAction?.()
+    expect(window.location.hash).toBe('#chat/settings?tab=remote')
+    expect(getNotices()).toHaveLength(0)
+    stop()
+  })
+
+  it('fetches initial host snapshot on start with Chinese fallback before viewer mounts and resolves renamed device labels dynamically', async () => {
+    vi.spyOn(envContracts, 'safeIsTauriRuntime').mockReturnValue(true)
+    vi.spyOn(envContracts.hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
+    vi.spyOn(envContracts.hostKivioLinkApi, 'snapshot').mockResolvedValue(
+      envContracts.normalizeKivioLinkHostSnapshot({
+        environmentId: 'env-local',
+        label: 'ZMGIDD',
+        enabled: true,
+        linked: true,
+        tunnelConnected: true,
+        requireConnectDeviceApproval: true,
+        pendingDevices: [{ proofKeyThumbprint: 'tp-initial', verificationCode: 'INIT-9999', label: 'MacBook' }],
+        approvedDevices: [],
+      }),
+    )
+
+    const { a, registry, inbox } = setup()
+    // Clear viewer to verify Chinese fallback before viewer mounts
+    const unview = inbox.view({ environmentId: 'a', zh: false, navigate: vi.fn() })
+    unview()
+    const stop = inbox.start(registry)
+    await vi.waitFor(() => {
+      const notices = getNotices()
+      expect(notices.some(n => n.message.includes('INIT-9999') && n.message.includes('新设备'))).toBe(true)
+    })
+
+    // Rename device 'a' dynamically in registry snapshot without replacing session
+    const baseSnapshot = registry.getSnapshot()
+    vi.spyOn(registry, 'getSnapshot').mockReturnValue({
+      ...baseSnapshot,
+      entries: baseSnapshot.entries.map(e =>
+        e.target.environmentId === 'a'
+          ? { ...e, target: { ...e.target, label: 'Renamed-A' } }
+          : e,
+      ),
+    })
+    inbox.view({ environmentId: 'b', zh: false, navigate: vi.fn() })
+    a.items = [notice('renamed-alert')]
+    a.changed()
+    await vi.waitFor(() => {
+      expect(showDeviceNotification).toHaveBeenCalledWith(
+        'Kivio · Renamed-A',
+        'Reply ready',
+        expect.objectContaining({ environmentId: 'a', id: 'renamed-alert' }),
+      )
+    })
     stop()
   })
 })

@@ -1376,26 +1376,61 @@ pub(crate) async fn kivio_peer_settings(
                 };
                 let mut resolved_urls = urls.unwrap_or_default();
                 if resolved_urls.is_empty() {
+                    let push_valid = |out: &mut Vec<String>, candidate: &str| {
+                        if let Ok(norm) = peer_handoff::store::normalize_peer_base_url(candidate) {
+                            if !out.contains(&norm) {
+                                out.push(norm);
+                            }
+                        }
+                    };
                     if let Some(gw) = app.try_state::<Arc<crate::remote_web::RemoteWebGateway>>() {
-                        if let Some(ep) = gw.kivio_link().connector().snapshot().endpoint {
-                            if !ep.http_base_url.trim().is_empty() {
-                                resolved_urls.push(ep.http_base_url);
+                        let kl = gw.kivio_link().connector().snapshot();
+                        let kl_endpoint_url = (kl.enabled && kl.linked)
+                            .then(|| kl.endpoint.as_ref().map(|ep| ep.http_base_url.clone()))
+                            .flatten();
+                        if kl.tunnel_connected {
+                            if let Some(ref url) = kl_endpoint_url {
+                                push_valid(&mut resolved_urls, url);
+                            }
+                        }
+                        let descriptor = gw
+                            .kivio_link()
+                            .descriptor_service()
+                            .descriptor(gw.bound_addr())
+                            .await;
+                        for ep in &descriptor.direct_endpoints {
+                            if ep.tls_fingerprint.is_some() {
+                                continue;
+                            }
+                            if ep.http_base_url.starts_with("https://") {
+                                push_valid(&mut resolved_urls, &ep.http_base_url);
+                            }
+                        }
+                        if !kl.tunnel_connected {
+                            if let Some(ref url) = kl_endpoint_url {
+                                push_valid(&mut resolved_urls, url);
+                            }
+                        }
+                        for ep in &descriptor.direct_endpoints {
+                            if ep.tls_fingerprint.is_some() {
+                                continue;
+                            }
+                            if !ep.http_base_url.starts_with("https://") {
+                                push_valid(&mut resolved_urls, &ep.http_base_url);
                             }
                         }
                         let snap = gw.snapshot(chrono::Utc::now());
                         if snap.running {
-                            if snap.config.bind_mode
-                                == crate::remote_web::types::RemoteWebBindMode::Lan
+                            if snap.config.enabled
+                                && snap.config.bind_mode
+                                    == crate::remote_web::types::RemoteWebBindMode::Lan
+                                && gw.bound_addr().is_some_and(|a| !a.ip().is_loopback())
                             {
-                                for u in snap.network.lan_urls {
-                                    if !resolved_urls.contains(&u) {
-                                        resolved_urls.push(u);
-                                    }
+                                for u in &snap.network.lan_urls {
+                                    push_valid(&mut resolved_urls, u);
                                 }
                             }
-                            if !resolved_urls.contains(&snap.network.local_url) {
-                                resolved_urls.push(snap.network.local_url);
-                            }
+                            push_valid(&mut resolved_urls, &snap.network.local_url);
                         }
                     }
                 }

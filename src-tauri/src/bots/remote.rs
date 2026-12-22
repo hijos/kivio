@@ -121,7 +121,7 @@ fn missing_full_link_error(
         );
     }
     if available(app, thread).is_empty() {
-        return "该设备没有可用的完整宿主连接：当前主机没有已建立的完全访问持久宿主连接，请勿重复重试。如需联系本机 Bot 请省略 environment_id；如需跨设备协作请先在「设置 → 已连接的环境」建立完全访问持久连接。".into();
+        return "该设备没有可用的完整宿主连接：当前主机没有已建立的完全访问持久宿主连接，请勿重复重试。如需联系本机 Bot 请省略 environment_id；如需跨设备协作请先在「设置 → 远程访问」建立完全访问持久连接。".into();
     }
     format!(
         "该设备没有可用的完整宿主连接：environment_id「{env}」不在当前已授权的 linkedEnvironments 中，请先调用不带 environment_id 的 bot_send(action=\"list\") 确认本机 Bot 或有效远端设备（请勿继续带此 environment_id 重试）。"

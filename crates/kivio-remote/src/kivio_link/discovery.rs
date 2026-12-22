@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::environment::{
-    is_private_or_tailnet_ipv4, is_tailnet_ipv4, list_tailscale_online_peers, TailscalePeerInfo,
+    collect_system_interfaces, is_private_or_tailnet_ipv4, is_tailnet_ipv4, is_tailscale_interface,
+    is_virtual_interface_name, is_windows_virtual_host_adapter_mac, list_tailscale_online_peers,
+    TailscalePeerInfo,
 };
+use super::lan_tls::canonicalize_tls_fingerprint;
 
 pub const KIVIO_MDNS_SERVICE_TYPE: &str = "_kivio._tcp.local.";
-pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const TAILSCALE_PEER_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const MAX_TAILSCALE_PEERS_TO_PROBE: usize = 16;
 const MAX_CONCURRENT_PEER_PROBES: usize = 8;
@@ -32,6 +35,10 @@ pub struct DiscoveredDevice {
     /// `"lan"`, `"tailscale"`, or `"lan+tailscale"`.
     pub source: String,
     pub http_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternate_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +65,7 @@ impl LanMdnsAdvertiser {
         os: &str,
         machine: Option<&str>,
         tailscale_https: Option<&str>,
+        tls_endpoint: Option<(u16, &str)>,
     ) -> Result<Self, String> {
         if port == 0 {
             return Err("mDNS requires a non-zero listening port".to_owned());
@@ -82,18 +90,44 @@ impl LanMdnsAdvertiser {
         {
             props.push(("ts_https", ts.trim_end_matches('/').to_owned()));
         }
+        if let Some((tls_port, tls_fp)) = tls_endpoint {
+            if tls_port > 0 {
+                if let Some(canonical_fp) = canonicalize_tls_fingerprint(tls_fp) {
+                    props.push(("tls_port", tls_port.to_string()));
+                    props.push(("tls_fp", canonical_fp));
+                }
+            }
+        }
 
         let prop_refs: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let service_info = ServiceInfo::new(
-            KIVIO_MDNS_SERVICE_TYPE,
-            &instance_name,
-            &host_name,
-            "",
-            port,
-            prop_refs.as_slice(),
-        )
-        .map_err(|e| format!("build mDNS ServiceInfo: {e}"))?
-        .enable_addr_auto();
+        let concrete_ips = collect_advertisable_lan_ipv4s();
+        let service_info = if !concrete_ips.is_empty() {
+            let ip_csv = concrete_ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            ServiceInfo::new(
+                KIVIO_MDNS_SERVICE_TYPE,
+                &instance_name,
+                &host_name,
+                ip_csv.as_str(),
+                port,
+                prop_refs.as_slice(),
+            )
+            .map_err(|e| format!("build mDNS ServiceInfo: {e}"))?
+        } else {
+            ServiceInfo::new(
+                KIVIO_MDNS_SERVICE_TYPE,
+                &instance_name,
+                &host_name,
+                "",
+                port,
+                prop_refs.as_slice(),
+            )
+            .map_err(|e| format!("build mDNS ServiceInfo: {e}"))?
+            .enable_addr_auto()
+        };
         let fullname = service_info.get_fullname().to_owned();
         daemon
             .register(service_info)
@@ -180,23 +214,108 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     input[..end].to_owned()
 }
 
-fn pick_best_lan_ipv4(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
-    // Prefer RFC 1918 LAN IPv4 over Tailnet CGNAT IPv4 for LAN entries.
+fn is_virtual_bridge_rfc1918(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [172, 17..=31, _, _])
+}
+
+fn rfc1918_tier(ip: Ipv4Addr) -> u8 {
+    match ip.octets() {
+        [192, 168, _, _] => 0,
+        [10, _, _, _] => 1,
+        [172, 16, _, _] => 2,
+        [172, 17..=31, _, _] => 3,
+        _ if is_tailnet_ipv4(ip) => 4,
+        _ => 5,
+    }
+}
+
+fn same_slash24(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let ao = a.octets();
+    let bo = b.octets();
+    ao[0] == bo[0] && ao[1] == bo[1] && ao[2] == bo[2]
+}
+
+fn lan_ipv4_preference_key(ip: Ipv4Addr, local_lan_ipv4s: &[Ipv4Addr]) -> (u8, u8, Ipv4Addr) {
+    let is_local_subnet = !is_tailnet_ipv4(ip)
+        && local_lan_ipv4s
+            .iter()
+            .copied()
+            .any(|local| !is_tailnet_ipv4(local) && same_slash24(ip, local));
+    let tier = rfc1918_tier(ip);
+    let group = if is_local_subnet {
+        0
+    } else if !is_tailnet_ipv4(ip) {
+        1
+    } else {
+        2
+    };
+    (group, tier, ip)
+}
+
+/// Collects local non-loopback, non-virtual RFC1918 LAN IPv4 addresses sorted by preference,
+/// excluding Hyper-V/WSL/Docker/VPN virtual adapters so mDNS advertisements and subnet matching
+/// stay anchored to physical Wi-Fi/Ethernet adapters.
+fn collect_advertisable_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "windows",
+        "linux" => "linux",
+        other => other,
+    };
+    let interfaces = collect_system_interfaces();
+    let mut ips: Vec<Ipv4Addr> = Vec::new();
+    for (name, entries) in &interfaces {
+        if is_tailscale_interface(name, entries) || is_virtual_interface_name(name, platform) {
+            continue;
+        }
+        if platform == "darwin" && name.to_ascii_lowercase().starts_with("utun") {
+            continue;
+        }
+        for entry in entries {
+            if entry.internal {
+                continue;
+            }
+            if platform == "windows"
+                && entry
+                    .mac
+                    .as_ref()
+                    .is_some_and(is_windows_virtual_host_adapter_mac)
+            {
+                continue;
+            }
+            if let std::net::IpAddr::V4(v4) = entry.ip {
+                if is_private_or_tailnet_ipv4(v4) && !is_tailnet_ipv4(v4) && !ips.contains(&v4) {
+                    ips.push(v4);
+                }
+            }
+        }
+    }
+    // If physical non-172.17..31 LAN IPs exist, exclude 172.17..31 virtual bridge ranges.
+    if ips.iter().any(|ip| !is_virtual_bridge_rfc1918(*ip)) {
+        ips.retain(|ip| !is_virtual_bridge_rfc1918(*ip));
+    }
+    ips.sort_by_key(|ip| lan_ipv4_preference_key(*ip, &[]));
+    ips
+}
+
+fn pick_best_lan_ipv4_for_local(
+    addrs: &[Ipv4Addr],
+    local_lan_ipv4s: &[Ipv4Addr],
+) -> Option<Ipv4Addr> {
     addrs
         .iter()
         .copied()
-        .filter(|ip| is_private_or_tailnet_ipv4(*ip) && !is_tailnet_ipv4(*ip))
-        .min()
-        .or_else(|| {
-            addrs
-                .iter()
-                .copied()
-                .filter(|ip| is_private_or_tailnet_ipv4(*ip))
-                .min()
-        })
+        .filter(|ip| is_private_or_tailnet_ipv4(*ip))
+        .min_by_key(|ip| lan_ipv4_preference_key(*ip, local_lan_ipv4s))
+}
+
+#[cfg(test)]
+fn pick_best_lan_ipv4(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    pick_best_lan_ipv4_for_local(addrs, &[])
 }
 
 async fn browse_mdns_lan(timeout: Duration) -> Vec<DiscoveredDevice> {
+    let local_lan_ipv4s = collect_advertisable_lan_ipv4s();
     let Ok(daemon) = ServiceDaemon::new() else {
         return Vec::new();
     };
@@ -228,16 +347,54 @@ async fn browse_mdns_lan(timeout: Duration) -> Vec<DiscoveredDevice> {
                     continue;
                 }
                 let mut ipv4s: Vec<Ipv4Addr> = resolved.get_addresses_v4().into_iter().collect();
-                ipv4s.sort_unstable();
-                let Some(primary_ip) = pick_best_lan_ipv4(&ipv4s) else {
+                ipv4s.sort_by_key(|ip| lan_ipv4_preference_key(*ip, &local_lan_ipv4s));
+                let Some(primary_ip) = pick_best_lan_ipv4_for_local(&ipv4s, &local_lan_ipv4s)
+                else {
                     continue;
                 };
-                let http_base_url = format!("http://{primary_ip}:{port}");
-                let mut alternate_urls: Vec<String> = ipv4s
-                    .into_iter()
-                    .filter(|ip| *ip != primary_ip && is_private_or_tailnet_ipv4(*ip))
-                    .map(|ip| format!("http://{ip}:{port}"))
-                    .collect();
+                let tls_port = resolved
+                    .get_property_val_str("tls_port")
+                    .and_then(|raw| raw.trim().parse::<u16>().ok())
+                    .filter(|&p| p > 0);
+                let tls_fp = resolved
+                    .get_property_val_str("tls_fp")
+                    .and_then(canonicalize_tls_fingerprint);
+                let (http_base_url, ws_base_url, tls_fingerprint, mut alternate_urls) =
+                    if let (Some(tp), Some(fp)) = (tls_port, tls_fp) {
+                        let primary_https = format!("https://{primary_ip}:{tp}");
+                        let primary_wss = format!("wss://{primary_ip}:{tp}");
+                        let mut alts: Vec<String> = ipv4s
+                            .iter()
+                            .filter(|ip| **ip != primary_ip && is_private_or_tailnet_ipv4(**ip))
+                            .map(|ip| format!("https://{ip}:{tp}"))
+                            .collect();
+                        let plain_primary = format!("http://{primary_ip}:{port}");
+                        if !alts.contains(&plain_primary) {
+                            alts.push(plain_primary);
+                        }
+                        for ip in ipv4s
+                            .into_iter()
+                            .filter(|ip| *ip != primary_ip && is_private_or_tailnet_ipv4(*ip))
+                        {
+                            let plain = format!("http://{ip}:{port}");
+                            if !alts.contains(&plain) {
+                                alts.push(plain);
+                            }
+                        }
+                        (primary_https, Some(primary_wss), Some(fp), alts)
+                    } else {
+                        let alts: Vec<String> = ipv4s
+                            .into_iter()
+                            .filter(|ip| *ip != primary_ip && is_private_or_tailnet_ipv4(*ip))
+                            .map(|ip| format!("http://{ip}:{port}"))
+                            .collect();
+                        (
+                            format!("http://{primary_ip}:{port}"),
+                            Some(format!("ws://{primary_ip}:{port}")),
+                            None,
+                            alts,
+                        )
+                    };
                 let tailscale_https_url = resolved
                     .get_property_val_str("ts_https")
                     .map(str::trim)
@@ -277,6 +434,8 @@ async fn browse_mdns_lan(timeout: Duration) -> Vec<DiscoveredDevice> {
                         label,
                         source: "lan".to_owned(),
                         http_base_url,
+                        ws_base_url,
+                        tls_fingerprint,
                         alternate_urls,
                         tailscale_https_url,
                         os,
@@ -367,6 +526,8 @@ async fn probe_single_tailscale_peer(
                 label,
                 source: "tailscale".to_owned(),
                 http_base_url: https_url.clone(),
+                ws_base_url: Some(https_url.replacen("https://", "wss://", 1)),
+                tls_fingerprint: None,
                 alternate_urls,
                 tailscale_https_url: Some(https_url),
                 os: os.or(peer.os),
@@ -388,7 +549,9 @@ async fn probe_single_tailscale_peer(
         environment_id,
         label,
         source: "tailscale".to_owned(),
-        http_base_url: http_url,
+        http_base_url: http_url.clone(),
+        ws_base_url: Some(http_url.replacen("http://", "ws://", 1)),
+        tls_fingerprint: None,
         alternate_urls: Vec::new(),
         tailscale_https_url: None,
         os: os.or(peer.os),
@@ -482,6 +645,8 @@ pub fn merge_discovered_devices(
                 if existing.http_base_url != *ts_https {
                     let prev_primary =
                         std::mem::replace(&mut existing.http_base_url, ts_https.clone());
+                    existing.ws_base_url = Some(ts_https.replacen("https://", "wss://", 1));
+                    existing.tls_fingerprint = None;
                     if !existing.alternate_urls.contains(&prev_primary) {
                         existing.alternate_urls.insert(0, prev_primary);
                     }
@@ -538,6 +703,8 @@ mod tests {
                 label: "This Mac".into(),
                 source: "lan".into(),
                 http_base_url: "http://192.168.1.10:3773".into(),
+                ws_base_url: None,
+                tls_fingerprint: None,
                 alternate_urls: vec![],
                 tailscale_https_url: None,
                 os: Some("darwin".into()),
@@ -549,6 +716,8 @@ mod tests {
                 label: "ZHY".into(),
                 source: "lan".into(),
                 http_base_url: "http://192.168.1.25:3773".into(),
+                ws_base_url: None,
+                tls_fingerprint: None,
                 alternate_urls: vec![],
                 tailscale_https_url: None,
                 os: Some("windows".into()),
@@ -560,6 +729,8 @@ mod tests {
                 label: "Office Mini".into(),
                 source: "lan".into(),
                 http_base_url: "http://192.168.1.30:3773".into(),
+                ws_base_url: None,
+                tls_fingerprint: None,
                 alternate_urls: vec![],
                 tailscale_https_url: None,
                 os: Some("darwin".into()),
@@ -573,6 +744,8 @@ mod tests {
                 label: "ZHY".into(),
                 source: "tailscale".into(),
                 http_base_url: "https://zhy.tail1234.ts.net".into(),
+                ws_base_url: None,
+                tls_fingerprint: None,
                 alternate_urls: vec!["http://100.64.0.20:3773".into()],
                 tailscale_https_url: Some("https://zhy.tail1234.ts.net".into()),
                 os: Some("windows".into()),
@@ -584,6 +757,8 @@ mod tests {
                 label: "Home PC".into(),
                 source: "tailscale".into(),
                 http_base_url: "http://100.64.0.99:3773".into(),
+                ws_base_url: None,
+                tls_fingerprint: None,
                 alternate_urls: vec![],
                 tailscale_https_url: None,
                 os: Some("linux".into()),
@@ -633,5 +808,36 @@ mod tests {
             Ipv4Addr::LOCALHOST,
         ]);
         assert_eq!(chosen, Some(Ipv4Addr::new(192, 168, 1, 42)));
+    }
+
+    #[test]
+    fn pick_best_lan_ipv4_prefers_same_subnet_and_192_168_over_vpn_and_virtual_bridges() {
+        // Without local subnet hint: 192.168.x.x beats 10.x VPN and 172.27.x WSL/Docker.
+        let chosen = pick_best_lan_ipv4(&[
+            Ipv4Addr::new(10, 0, 0, 8),
+            Ipv4Addr::new(172, 27, 16, 1),
+            Ipv4Addr::new(192, 168, 1, 42),
+            Ipv4Addr::new(100, 64, 1, 5),
+        ]);
+        assert_eq!(chosen, Some(Ipv4Addr::new(192, 168, 1, 42)));
+
+        // Without 192.168: 10.x beats 172.16.x which beats 172.17..31 virtual bridge.
+        let no_192 = pick_best_lan_ipv4(&[
+            Ipv4Addr::new(172, 20, 10, 1),
+            Ipv4Addr::new(172, 16, 5, 2),
+            Ipv4Addr::new(10, 10, 0, 9),
+        ]);
+        assert_eq!(no_192, Some(Ipv4Addr::new(10, 10, 0, 9)));
+
+        // With a local physical interface on 10.88.1.0/24: matching /24 beats unrelated 192.168!
+        let same_subnet = pick_best_lan_ipv4_for_local(
+            &[
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(10, 88, 1, 25),
+                Ipv4Addr::new(172, 27, 16, 1),
+            ],
+            &[Ipv4Addr::new(10, 88, 1, 10)],
+        );
+        assert_eq!(same_subnet, Some(Ipv4Addr::new(10, 88, 1, 25)));
     }
 }

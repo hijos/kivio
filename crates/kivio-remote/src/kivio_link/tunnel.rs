@@ -611,9 +611,13 @@ pub struct PendingHostRequestInfo {
 #[serde(default, rename_all = "camelCase")]
 pub struct StoredCloudLinkConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub user_disabled: bool,
     pub relay_url: String,
     pub relay_issuer: Option<String>,
     pub cloud_user_id: Option<String>,
+    #[serde(default)]
+    pub linked_email: Option<String>,
     pub cloud_mint_public_key: Option<String>,
     pub environment_credential: Option<String>,
     pub tunnel_connect_url: Option<String>,
@@ -628,9 +632,11 @@ impl Default for StoredCloudLinkConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            user_disabled: false,
             relay_url: DEFAULT_KIVIO_LINK_URL.into(),
             relay_issuer: None,
             cloud_user_id: None,
+            linked_email: None,
             cloud_mint_public_key: None,
             environment_credential: None,
             tunnel_connect_url: None,
@@ -648,6 +654,8 @@ impl Default for StoredCloudLinkConfig {
 #[ts(rename_all = "camelCase")]
 pub struct KivioLinkHostConfigView {
     pub enabled: bool,
+    #[serde(default)]
+    pub user_disabled: bool,
     pub relay_url: String,
     pub require_connect_device_approval: bool,
     pub hold_webhooks_while_offline: bool,
@@ -695,6 +703,10 @@ pub struct KivioLinkHostUpdateInput {
     pub hold_webhooks_while_offline: Option<bool>,
     pub notifications_enabled: Option<bool>,
     pub cloud_token: Option<String>,
+    #[serde(default)]
+    pub cloud_email: Option<String>,
+    #[serde(default)]
+    pub expected_cloud_user_id: Option<String>,
     pub for_email: Option<String>,
     pub unlink: Option<bool>,
 }
@@ -981,6 +993,8 @@ pub struct CloudLinkProofRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayHealthRequestClaims {
+    #[serde(default)]
+    sub: Option<String>,
     environment_id: String,
     nonce: String,
 }
@@ -988,12 +1002,31 @@ struct RelayHealthRequestClaims {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayMintRequestClaims {
+    #[serde(default)]
+    sub: Option<String>,
     environment_id: String,
     #[serde(default)]
     client_proof_key_thumbprint: Option<String>,
     #[serde(default)]
     cnf: Option<Value>,
     nonce: String,
+}
+
+enum TunnelSessionError {
+    AuthRejected(u16, String),
+    Transient(String),
+}
+
+impl From<String> for TunnelSessionError {
+    fn from(msg: String) -> Self {
+        Self::Transient(msg)
+    }
+}
+
+impl From<&str> for TunnelSessionError {
+    fn from(msg: &str) -> Self {
+        Self::Transient(msg.to_owned())
+    }
 }
 
 #[derive(Default)]
@@ -1022,11 +1055,14 @@ struct ConnectorRuntime {
     tunnel_connected: bool,
     tunnel_generation: Option<i64>,
     last_error: Option<String>,
-    local_ws_port: Option<u16>,
+    local_bound_addr: Option<SocketAddr>,
     local_router: Option<Router>,
     worker_cancel: Option<CancellationToken>,
     internal_ws_secret: String,
 }
+
+pub type SessionRevokedListener = Arc<dyn Fn(&[Uuid], &'static str) + Send + Sync>;
+pub type IdleListenerStopper = Arc<dyn Fn() + Send + Sync>;
 
 pub struct KivioLinkHostConnector {
     app_data_dir: PathBuf,
@@ -1036,9 +1072,14 @@ pub struct KivioLinkHostConnector {
     #[allow(dead_code)]
     ledger: RelayClientLedger,
     config: Mutex<StoredCloudLinkConfig>,
+    update_lock: tokio::sync::Mutex<()>,
     runtime: Mutex<ConnectorRuntime>,
+    mobile_push_local_client: Mutex<Option<reqwest::Client>>,
+    mobile_push_remote_client: Mutex<Option<reqwest::Client>>,
     reconcile_tx: watch::Sender<u64>,
     snapshot_listener: Mutex<Option<Arc<dyn Fn(KivioLinkHostSnapshot) + Send + Sync>>>,
+    session_revoked_listener: Mutex<Option<SessionRevokedListener>>,
+    idle_listener_stopper: Mutex<Option<IdleListenerStopper>>,
 }
 
 impl KivioLinkHostConnector {
@@ -1063,12 +1104,17 @@ impl KivioLinkHostConnector {
             auth_store,
             ledger,
             config: Mutex::new(config),
+            update_lock: tokio::sync::Mutex::new(()),
             runtime: Mutex::new(ConnectorRuntime {
                 internal_ws_secret,
                 ..Default::default()
             }),
+            mobile_push_local_client: Mutex::new(None),
+            mobile_push_remote_client: Mutex::new(None),
             reconcile_tx,
             snapshot_listener: Mutex::new(None),
+            session_revoked_listener: Mutex::new(None),
+            idle_listener_stopper: Mutex::new(None),
         });
         Ok(svc)
     }
@@ -1078,6 +1124,37 @@ impl KivioLinkHostConnector {
         listener: Arc<dyn Fn(KivioLinkHostSnapshot) + Send + Sync>,
     ) {
         *self.snapshot_listener.lock() = Some(listener);
+    }
+
+    pub fn set_session_revoked_listener(&self, listener: SessionRevokedListener) {
+        *self.session_revoked_listener.lock() = Some(listener);
+    }
+
+    pub fn set_idle_listener_stopper(&self, stopper: IdleListenerStopper) {
+        *self.idle_listener_stopper.lock() = Some(stopper);
+    }
+
+    fn stop_idle_listener_if_needed(&self) {
+        if let Some(stopper) = self.idle_listener_stopper.lock().clone() {
+            stopper();
+        }
+    }
+
+    fn revoke_cloud_sessions(&self, reason: &'static str) {
+        if let Ok(revoked_ids) = self.auth_store.revoke_cloud_connect_sessions() {
+            if let Some(listener) = self.session_revoked_listener.lock().clone() {
+                listener(&revoked_ids, reason);
+            }
+        }
+    }
+
+    pub fn configured_label(&self) -> Option<String> {
+        self.config
+            .lock()
+            .label
+            .clone()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
     }
 
     fn notify_snapshot_changed(&self) {
@@ -1099,11 +1176,19 @@ impl KivioLinkHostConnector {
         self.runtime.lock().internal_ws_secret.clone()
     }
 
-    pub fn attach_local_server(self: &Arc<Self>, router: Router, local_ws_port: Option<u16>) {
+    pub fn set_local_bound_addr(&self, local_bound_addr: Option<SocketAddr>) {
+        self.runtime.lock().local_bound_addr = local_bound_addr;
+    }
+
+    pub fn attach_local_server(
+        self: &Arc<Self>,
+        router: Router,
+        local_bound_addr: Option<SocketAddr>,
+    ) {
         let should_spawn = {
             let mut rt = self.runtime.lock();
             rt.local_router = Some(router);
-            rt.local_ws_port = local_ws_port;
+            rt.local_bound_addr = local_bound_addr;
             if rt.worker_cancel.is_none() {
                 let cancel = CancellationToken::new();
                 rt.worker_cancel = Some(cancel);
@@ -1150,7 +1235,7 @@ impl KivioLinkHostConnector {
         let effective_label = custom_label
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Kivio Host".to_owned());
+            .unwrap_or_else(|| self.descriptor_service.default_label().to_owned());
         KivioLinkHostSnapshot {
             environment_id: self.descriptor_service.environment_id().to_owned(),
             host_key_thumbprint: self.signing_key.host_key_thumbprint().to_owned(),
@@ -1160,12 +1245,13 @@ impl KivioLinkHostConnector {
             tunnel_generation,
             relay_url: cfg.relay_url.clone(),
             cloud_user_id: cfg.cloud_user_id.clone(),
-            linked_email: cfg.cloud_user_id,
+            linked_email: cfg.linked_email.clone(),
             endpoint: cfg.endpoint.clone(),
             tunnel_endpoint: cfg.endpoint,
             label: effective_label,
             config: KivioLinkHostConfigView {
                 enabled: cfg.enabled,
+                user_disabled: cfg.user_disabled,
                 relay_url: cfg.relay_url,
                 require_connect_device_approval: req_approval,
                 hold_webhooks_while_offline: cfg.hold_webhooks_while_offline,
@@ -1189,7 +1275,25 @@ impl KivioLinkHostConnector {
         challenge: Option<&str>,
         nonce: Option<&str>,
     ) -> Result<String, String> {
-        let descriptor = self.descriptor_service.descriptor(None).await;
+        let configured = self.configured_label();
+        self.generate_link_proof_with_label(relay_issuer, challenge, nonce, configured.as_deref())
+            .await
+    }
+
+    async fn generate_link_proof_with_label(
+        &self,
+        relay_issuer: &str,
+        challenge: Option<&str>,
+        nonce: Option<&str>,
+        custom_label: Option<&str>,
+    ) -> Result<String, String> {
+        let bound = self.runtime.lock().local_bound_addr;
+        let mut descriptor = self.descriptor_service.descriptor(bound).await;
+        descriptor.label = custom_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.descriptor_service.default_label().to_owned());
         let now = Utc::now().timestamp();
         let env_id = descriptor.environment_id.clone();
         let nonce_val = nonce
@@ -1218,8 +1322,11 @@ impl KivioLinkHostConnector {
         &self,
         body: CloudSignedProofBody,
     ) -> Result<Value, (u16, String)> {
-        let (pub_key, relay_issuer) = {
+        let (pub_key, relay_issuer, bound_cloud_user_id) = {
             let cfg = self.config.lock();
+            if !cfg.enabled {
+                return Err((403, "Kivio Link is disabled on this host".into()));
+            }
             let Some(pk) = cfg.cloud_mint_public_key.clone() else {
                 return Err((401, "Environment is not linked to Kivio Link".into()));
             };
@@ -1227,7 +1334,7 @@ impl KivioLinkHostConnector {
                 .relay_issuer
                 .clone()
                 .unwrap_or_else(|| normalize_relay_issuer(&cfg.relay_url));
-            (pk, iss)
+            (pk, iss, cfg.cloud_user_id.clone())
         };
 
         let env_id = self.descriptor_service.environment_id().to_owned();
@@ -1250,6 +1357,20 @@ impl KivioLinkHostConnector {
                 "Environment ID mismatch in cloud health request".into(),
             ));
         }
+        if let Some(expected_uid) = bound_cloud_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let token_sub = claims
+                .sub
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if token_sub != Some(expected_uid) {
+                return Err((403, "Cloud account mismatch in cloud health request".into()));
+            }
+        }
         if !self
             .auth_store
             .consume_cloud_replay_guard("health", &claims.nonce, &jti, now_ms)
@@ -1260,11 +1381,7 @@ impl KivioLinkHostConnector {
             ));
         }
 
-        let bound = self
-            .runtime
-            .lock()
-            .local_ws_port
-            .map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
+        let bound = self.runtime.lock().local_bound_addr;
         let descriptor = self.descriptor_service.descriptor(bound).await;
         let checked_at = Utc::now().to_rfc3339();
         let resp_claims = json!({
@@ -1298,8 +1415,11 @@ impl KivioLinkHostConnector {
         &self,
         body: CloudSignedProofBody,
     ) -> Result<Value, (u16, String)> {
-        let (pub_key, relay_issuer) = {
+        let (pub_key, relay_issuer, bound_cloud_user_id) = {
             let cfg = self.config.lock();
+            if !cfg.enabled {
+                return Err((403, "Kivio Link is disabled on this host".into()));
+            }
             let Some(pk) = cfg.cloud_mint_public_key.clone() else {
                 return Err((401, "Environment is not linked to Kivio Link".into()));
             };
@@ -1307,7 +1427,7 @@ impl KivioLinkHostConnector {
                 .relay_issuer
                 .clone()
                 .unwrap_or_else(|| normalize_relay_issuer(&cfg.relay_url));
-            (pk, iss)
+            (pk, iss, cfg.cloud_user_id.clone())
         };
 
         let env_id = self.descriptor_service.environment_id().to_owned();
@@ -1328,6 +1448,20 @@ impl KivioLinkHostConnector {
 
         if claims.environment_id != env_id {
             return Err((401, "Environment ID mismatch in cloud mint request".into()));
+        }
+        if let Some(expected_uid) = bound_cloud_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let token_sub = claims
+                .sub
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if token_sub != Some(expected_uid) {
+                return Err((403, "Cloud account mismatch in cloud mint request".into()));
+            }
         }
         let client_thumbprint = claims
             .client_proof_key_thumbprint
@@ -1391,6 +1525,7 @@ impl KivioLinkHostConnector {
         self: &Arc<Self>,
         input: KivioLinkHostUpdateInput,
     ) -> Result<KivioLinkHostSnapshot, String> {
+        let _update_guard = self.update_lock.lock().await;
         if let Some(req_approval) = input.require_connect_device_approval {
             self.auth_store
                 .set_require_connect_device_approval(req_approval)?;
@@ -1398,25 +1533,64 @@ impl KivioLinkHostConnector {
 
         if input.unlink == Some(true) {
             let prev = self.config.lock().clone();
-            if let (Some(token), Some(env_id)) = (
-                input.cloud_token.as_deref(),
-                Some(self.descriptor_service.environment_id()),
-            ) {
-                let client = build_relay_http_client(&prev.relay_url, Duration::from_secs(10)).ok();
-                if let Some(client) = client {
-                    let _ = client
-                        .delete(format!(
-                            "{}/api/v1/environments/{}",
-                            prev.relay_url.trim_end_matches('/'),
-                            env_id
-                        ))
-                        .bearer_auth(token)
-                        .send()
-                        .await;
+            if let Some(expected) = input
+                .expected_cloud_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let actual = prev
+                    .cloud_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let is_linked =
+                    prev.environment_credential.is_some() && prev.cloud_mint_public_key.is_some();
+                if actual.is_some_and(|uid| uid != expected)
+                    || (!is_linked && actual != Some(expected))
+                {
+                    return Ok(self.snapshot());
                 }
             }
+            let env_id = self.descriptor_service.environment_id();
+            if let Ok(client) = build_relay_http_client(&prev.relay_url, Duration::from_secs(10)) {
+                let delete_url = format!(
+                    "{}/api/v1/environments/{}",
+                    prev.relay_url.trim_end_matches('/'),
+                    env_id
+                );
+                let mut unlinked_remote = false;
+                if let Some(token) = input
+                    .cloud_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(resp) = client.delete(&delete_url).bearer_auth(token).send().await {
+                        if resp.status().is_success() || resp.status().as_u16() == 404 {
+                            unlinked_remote = true;
+                        }
+                    }
+                }
+                if !unlinked_remote {
+                    if let Some(env_cred) = prev
+                        .environment_credential
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = client
+                            .delete(&delete_url)
+                            .bearer_auth(env_cred)
+                            .send()
+                            .await;
+                    }
+                }
+            }
+            self.revoke_cloud_sessions("environment_unlinked");
             let next = StoredCloudLinkConfig {
                 enabled: false,
+                user_disabled: false,
                 relay_url: prev.relay_url,
                 label: prev.label,
                 ..Default::default()
@@ -1424,10 +1598,12 @@ impl KivioLinkHostConnector {
             self.save_config(next)?;
             self.runtime.lock().last_error = None;
             self.bump_reconcile();
+            self.notify_snapshot_changed();
             return Ok(self.snapshot());
         }
 
-        let mut cfg = self.config.lock().clone();
+        let prev = self.config.lock().clone();
+        let mut cfg = prev.clone();
         if let Some(relay_url) = input
             .relay_url
             .as_deref()
@@ -1436,6 +1612,7 @@ impl KivioLinkHostConnector {
         {
             cfg.relay_url = normalize_relay_issuer(relay_url);
         }
+        let label_cleared = input.label.as_ref().is_some_and(|s| s.trim().is_empty());
         if let Some(ref label) = input.label {
             let trimmed = label.trim();
             cfg.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -1448,11 +1625,17 @@ impl KivioLinkHostConnector {
         }
         if let Some(enabled) = input.enabled {
             cfg.enabled = enabled;
+            cfg.user_disabled = !enabled;
+            if enabled {
+                self.runtime.lock().last_error = None;
+            }
         }
 
         let prefs_dirty = input.label.is_some()
             || input.hold_webhooks_while_offline.is_some()
             || input.notifications_enabled.is_some();
+
+        let mut post_prefs_target: Option<(String, String, Option<String>, bool, bool)> = None;
 
         // Direct link with user's Kivio Link account token!
         if let Some(cloud_token) = input
@@ -1462,10 +1645,25 @@ impl KivioLinkHostConnector {
             .filter(|s| !s.is_empty())
         {
             let linked = self
-                .perform_direct_link(&cfg.relay_url, cloud_token, &cfg)
+                .perform_direct_link(
+                    &cfg.relay_url,
+                    cloud_token,
+                    input.cloud_email.as_deref(),
+                    &cfg,
+                )
                 .await?;
+            let account_changed = linked
+                .cloud_user_id
+                .as_deref()
+                .is_some_and(|new_uid| prev.cloud_user_id.as_deref() != Some(new_uid));
+            if account_changed {
+                self.revoke_cloud_sessions("account_switched");
+            }
             cfg = linked;
-            cfg.enabled = input.enabled.unwrap_or(true);
+            let next_enabled = input.enabled.unwrap_or(true);
+            cfg.enabled = next_enabled;
+            cfg.user_disabled = !next_enabled;
+            self.runtime.lock().last_error = None;
         } else if let Some(email) = input
             .for_email
             .as_deref()
@@ -1473,32 +1671,74 @@ impl KivioLinkHostConnector {
             .filter(|s| !s.is_empty())
         {
             let pending = self
-                .create_unattended_host_request(&cfg.relay_url, email)
+                .create_unattended_host_request(&cfg.relay_url, email, cfg.label.as_deref())
                 .await?;
+            if cfg.environment_credential.is_some() || cfg.cloud_mint_public_key.is_some() {
+                self.revoke_cloud_sessions("environment_unlinked");
+                cfg.environment_credential = None;
+                cfg.endpoint = None;
+                cfg.tunnel_connect_url = None;
+                cfg.relay_issuer = None;
+                cfg.cloud_user_id = None;
+                cfg.linked_email = None;
+                cfg.cloud_mint_public_key = None;
+            }
             cfg.pending_host_request = Some(pending);
-            cfg.enabled = input.enabled.unwrap_or(true);
+            let next_enabled = input.enabled.unwrap_or(true);
+            cfg.enabled = next_enabled;
+            cfg.user_disabled = !next_enabled;
+            self.runtime.lock().last_error = None;
         } else if prefs_dirty {
-            if let Some(cred) = cfg.environment_credential.as_deref() {
-                let env_id = self.descriptor_service.environment_id();
-                if let Ok(client) = build_relay_http_client(&cfg.relay_url, Duration::from_secs(10))
-                {
-                    let base = normalize_relay_issuer(&cfg.relay_url);
-                    let _ = client
-                        .post(format!("{base}/api/v1/environments/{env_id}/preferences"))
-                        .bearer_auth(cred)
-                        .json(&json!({
-                            "label": cfg.label,
-                            "holdWebhooksWhileOffline": cfg.hold_webhooks_while_offline,
-                            "notificationsEnabled": cfg.notifications_enabled,
-                        }))
-                        .send()
-                        .await;
-                }
+            if let Some(cred) = cfg.environment_credential.clone() {
+                let pref_label: Option<String> = if cfg.label.is_some() {
+                    cfg.label.clone()
+                } else if label_cleared {
+                    Some(self.descriptor_service.default_label().to_owned())
+                } else {
+                    None
+                };
+                post_prefs_target = Some((
+                    cfg.relay_url.clone(),
+                    cred,
+                    pref_label,
+                    cfg.hold_webhooks_while_offline,
+                    cfg.notifications_enabled,
+                ));
             }
         }
 
+        let tunnel_affecting_changed = cfg.enabled != prev.enabled
+            || cfg.relay_url != prev.relay_url
+            || cfg.environment_credential != prev.environment_credential
+            || cfg.tunnel_connect_url != prev.tunnel_connect_url
+            || cfg.pending_host_request != prev.pending_host_request;
+
+        // Persist cloud_link.json BEFORE syncing `/preferences` so concurrent `/api/v1/descriptor`
+        // or `/api/v1/cloud/health` probes during the HTTP RTT immediately observe the new label/prefs.
         self.save_config(cfg)?;
-        self.bump_reconcile();
+        if tunnel_affecting_changed {
+            self.bump_reconcile();
+        }
+        self.notify_snapshot_changed();
+
+        if let Some((relay_url, cred, pref_label, hold_webhooks, notifications)) = post_prefs_target
+        {
+            let env_id = self.descriptor_service.environment_id();
+            if let Ok(client) = build_relay_http_client(&relay_url, Duration::from_secs(10)) {
+                let base = normalize_relay_issuer(&relay_url);
+                let _ = client
+                    .post(format!("{base}/api/v1/environments/{env_id}/preferences"))
+                    .bearer_auth(cred)
+                    .json(&json!({
+                        "label": pref_label,
+                        "holdWebhooksWhileOffline": hold_webhooks,
+                        "notificationsEnabled": notifications,
+                    }))
+                    .send()
+                    .await;
+            }
+        }
+
         Ok(self.snapshot())
     }
 
@@ -1506,6 +1746,7 @@ impl KivioLinkHostConnector {
         &self,
         relay_url: &str,
         cloud_token: &str,
+        cloud_email_fallback: Option<&str>,
         base_cfg: &StoredCloudLinkConfig,
     ) -> Result<StoredCloudLinkConfig, String> {
         let client = build_relay_http_client(relay_url, Duration::from_secs(15))?;
@@ -1537,29 +1778,68 @@ impl KivioLinkHostConnector {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        // Optional link-challenge if endpoint exists
-        let challenge = match client
-            .post(format!("{base}/api/v1/environments/link-challenge"))
+        // Best-effort fetch `/api/v1/auth/me` to populate `linked_email` (non-fatal if offline/404).
+        let fetched_email = match client
+            .get(format!("{base}/api/v1/auth/me"))
             .bearer_auth(cloud_token)
-            .json(&json!({}))
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => {
                 resp.json::<Value>().await.ok().and_then(|v| {
-                    v.get("challenge")
+                    v.get("user")
+                        .and_then(|u| u.get("email"))
+                        .or_else(|| v.get("email"))
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 })
             }
             _ => None,
         };
+        let resolved_email = fetched_email.or_else(|| {
+            cloud_email_fallback
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
+        let fetch_challenge = |client: &reqwest::Client, base: &str, token: &str| {
+            let client = client.clone();
+            let url = format!("{base}/api/v1/environments/link-challenge");
+            let token = token.to_owned();
+            async move {
+                match client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json::<Value>().await.ok().and_then(|v| {
+                            v.get("challenge")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        let challenge = fetch_challenge(&client, &base, cloud_token).await;
         let proof = self
-            .generate_link_proof(&relay_issuer, challenge.as_deref(), None)
+            .generate_link_proof_with_label(
+                &relay_issuer,
+                challenge.as_deref(),
+                None,
+                base_cfg.label.as_deref(),
+            )
             .await?;
 
-        let link_resp = client
+        let mut link_resp = client
             .post(format!("{base}/api/v1/environments/link"))
             .bearer_auth(cloud_token)
             .json(&json!({
@@ -1572,6 +1852,56 @@ impl KivioLinkHostConnector {
             .send()
             .await
             .map_err(|e| format!("link environment with Kivio Link: {e}"))?;
+
+        // Backward-compatibility fallback for relays returning 409 account_mismatch:
+        // self-unlink with the host's previous environment credential on the same relay and retry once!
+        if link_resp.status().as_u16() == 409 {
+            let same_relay = normalize_relay_issuer(&base_cfg.relay_url) == base;
+            if let (true, Some(old_cred)) = (
+                same_relay,
+                base_cfg
+                    .environment_credential
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let env_id = self.descriptor_service.environment_id();
+                let unlinked = match client
+                    .delete(format!("{base}/api/v1/environments/{env_id}"))
+                    .bearer_auth(old_cred)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.status().is_success() || resp.status().as_u16() == 404,
+                    Err(_) => false,
+                };
+                if unlinked {
+                    let retry_challenge = fetch_challenge(&client, &base, cloud_token).await;
+                    let retry_proof = self
+                        .generate_link_proof_with_label(
+                            &relay_issuer,
+                            retry_challenge.as_deref(),
+                            None,
+                            base_cfg.label.as_deref(),
+                        )
+                        .await?;
+                    link_resp = client
+                        .post(format!("{base}/api/v1/environments/link"))
+                        .bearer_auth(cloud_token)
+                        .json(&json!({
+                            "proof": retry_proof,
+                            "label": base_cfg.label,
+                            "managedTunnelsEnabled": true,
+                            "notificationsEnabled": base_cfg.notifications_enabled,
+                            "holdWebhooksWhileOffline": base_cfg.hold_webhooks_while_offline,
+                        }))
+                        .send()
+                        .await
+                        .map_err(|e| format!("retry link environment with Kivio Link: {e}"))?;
+                }
+            }
+        }
+
         if !link_resp.status().is_success() {
             let status = link_resp.status();
             let text = link_resp.text().await.unwrap_or_default();
@@ -1589,6 +1919,7 @@ impl KivioLinkHostConnector {
             &base,
             &relay_issuer,
             health_mint_pk,
+            resolved_email,
             &body,
         ))
     }
@@ -1597,10 +1928,17 @@ impl KivioLinkHostConnector {
         &self,
         relay_url: &str,
         email: &str,
+        custom_label: Option<&str>,
     ) -> Result<PendingHostRequestInfo, String> {
         let client = build_relay_http_client(relay_url, Duration::from_secs(15))?;
         let base = normalize_relay_issuer(relay_url);
-        let descriptor = self.descriptor_service.descriptor(None).await;
+        let bound = self.runtime.lock().local_bound_addr;
+        let mut descriptor = self.descriptor_service.descriptor(bound).await;
+        descriptor.label = custom_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.descriptor_service.default_label().to_owned());
         let env_id = descriptor.environment_id.clone();
         let now = Utc::now().timestamp();
         let address_digest = host_request_email_digest(email);
@@ -1677,6 +2015,29 @@ impl KivioLinkHostConnector {
         })
     }
 
+    fn mobile_push_http_client(&self, local: bool) -> Option<reqwest::Client> {
+        let slot = if local {
+            &self.mobile_push_local_client
+        } else {
+            &self.mobile_push_remote_client
+        };
+        let mut guard = slot.lock();
+        if let Some(client) = guard.as_ref() {
+            return Some(client.clone());
+        }
+        let builder = if local {
+            reqwest::Client::builder().no_proxy()
+        } else {
+            crate::network::http_client_builder()
+        }
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+        let client = builder.build().ok()?;
+        *guard = Some(client.clone());
+        Some(client)
+    }
+
     /// Issue only a short-lived proof for an existing durable inbox delivery.
     /// The phone never chooses the network destination.
     pub(crate) fn mobile_notification(
@@ -1715,18 +2076,8 @@ impl KivioLinkHostConnector {
         if !local && target.scheme() != "https" {
             return None;
         }
-        let builder = if local {
-            reqwest::Client::builder().no_proxy()
-        } else {
-            crate::network::http_client_builder()
-        }
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
         Some(
-            builder
-                .build()
-                .ok()?
+            self.mobile_push_http_client(local)?
                 .post(target)
                 .bearer_auth(cfg.environment_credential?)
                 .json(&json!({"proof":proof})),
@@ -1762,7 +2113,11 @@ impl KivioLinkHostConnector {
         };
 
         let env_id = self.descriptor_service.environment_id().to_owned();
-        let host_label = cfg.label.clone().unwrap_or_else(|| "Kivio Host".into());
+        let host_label = cfg
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.descriptor_service.default_label().to_owned());
         let (thread_id, state_val): (String, Option<Value>) = match event {
             kivio_host_core::chat_protocol::ChatProtocolEvent::Run(env) => {
                 use kivio_host_core::chat_protocol::ChatRunEvent;
@@ -1919,10 +2274,48 @@ impl KivioLinkHostConnector {
             // 1. If waiting on `--for <email>` host request approval, poll and claim!
             if cfg.environment_credential.is_none() {
                 if let Some(pending) = &cfg.pending_host_request {
-                    match self.poll_and_claim_host_request(&cfg, pending).await {
-                        Ok(Some(linked_cfg)) => {
-                            let _ = self.save_config(linked_cfg);
-                            self.notify_snapshot_changed();
+                    match self.poll_and_claim_host_request(pending).await {
+                        Ok(Some((base, claim_body))) => {
+                            let saved = {
+                                let _guard = self.update_lock.lock().await;
+                                let latest = self.config.lock().clone();
+                                if latest.environment_credential.is_none()
+                                    && latest
+                                        .pending_host_request
+                                        .as_ref()
+                                        .map(|p| p.request_id.as_str())
+                                        == Some(pending.request_id.as_str())
+                                {
+                                    let mut linked_cfg = apply_link_response(
+                                        &latest,
+                                        &base,
+                                        &base,
+                                        None,
+                                        Some(pending.email.clone()),
+                                        &claim_body,
+                                    );
+                                    linked_cfg.enabled = latest.enabled;
+                                    linked_cfg.user_disabled = latest.user_disabled;
+                                    linked_cfg.pending_host_request = None;
+                                    let account_changed = linked_cfg
+                                        .cloud_user_id
+                                        .as_deref()
+                                        .is_some_and(|new_uid| {
+                                            latest.cloud_user_id.as_deref() != Some(new_uid)
+                                        });
+                                    if account_changed {
+                                        self.revoke_cloud_sessions("account_switched");
+                                    }
+                                    let _ = self.save_config(linked_cfg);
+                                    self.runtime.lock().last_error = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if saved {
+                                self.notify_snapshot_changed();
+                            }
                             retry = TunnelRetry::default();
                             continue;
                         }
@@ -1954,22 +2347,71 @@ impl KivioLinkHostConnector {
                 _ = rx.changed() => Ok(()),
                 result = self.run_single_tunnel_session(&cfg, &mut retry) => result,
             };
-            let failed = result.is_err();
-            {
-                let mut rt = self.runtime.lock();
-                rt.tunnel_connected = false;
-                rt.tunnel_generation = None;
-                rt.last_error = result.err();
-            }
-            self.notify_snapshot_changed();
-            if !failed {
-                retry = TunnelRetry::default();
-                continue;
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = rx.changed() => retry = TunnelRetry::default(),
-                _ = tokio::time::sleep(retry.next_delay()) => {}
+            match result {
+                Ok(()) => {
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.tunnel_connected = false;
+                        rt.tunnel_generation = None;
+                        rt.last_error = None;
+                    }
+                    self.notify_snapshot_changed();
+                    retry = TunnelRetry::default();
+                    continue;
+                }
+                Err(TunnelSessionError::AuthRejected(_status, _detail)) => {
+                    // The relay explicitly rejected this environment_credential (401 invalid_bearer).
+                    // Serialize under `update_lock`, clear the stale binding only if it hasn't been
+                    // replaced concurrently, revoke cloud-connect sessions, and disable auto-relink.
+                    let disabled_host = {
+                        let _guard = self.update_lock.lock().await;
+                        let mut current = self.config.lock().clone();
+                        if current.environment_credential == cfg.environment_credential {
+                            self.revoke_cloud_sessions("environment_unlinked");
+                            current.enabled = false;
+                            current.user_disabled = true;
+                            current.environment_credential = None;
+                            current.endpoint = None;
+                            current.tunnel_connect_url = None;
+                            current.relay_issuer = None;
+                            current.pending_host_request = None;
+                            current.cloud_user_id = None;
+                            current.linked_email = None;
+                            current.cloud_mint_public_key = None;
+                            let _ = self.save_config(current);
+                            let mut rt = self.runtime.lock();
+                            rt.tunnel_connected = false;
+                            rt.tunnel_generation = None;
+                            rt.last_error = Some("environment_unlinked".into());
+                            true
+                        } else {
+                            let mut rt = self.runtime.lock();
+                            rt.tunnel_connected = false;
+                            rt.tunnel_generation = None;
+                            false
+                        }
+                    };
+                    self.notify_snapshot_changed();
+                    if disabled_host {
+                        self.stop_idle_listener_if_needed();
+                    }
+                    retry = TunnelRetry::default();
+                    continue;
+                }
+                Err(TunnelSessionError::Transient(err)) => {
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.tunnel_connected = false;
+                        rt.tunnel_generation = None;
+                        rt.last_error = Some(err);
+                    }
+                    self.notify_snapshot_changed();
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = rx.changed() => retry = TunnelRetry::default(),
+                        _ = tokio::time::sleep(retry.next_delay()) => {}
+                    }
+                }
             }
         }
         self.runtime.lock().tunnel_connected = false;
@@ -1978,9 +2420,8 @@ impl KivioLinkHostConnector {
 
     async fn poll_and_claim_host_request(
         &self,
-        cfg: &StoredCloudLinkConfig,
         pending: &PendingHostRequestInfo,
-    ) -> Result<Option<StoredCloudLinkConfig>, String> {
+    ) -> Result<Option<(String, Value)>, String> {
         let client = build_relay_http_client(&pending.relay_url, Duration::from_secs(10))?;
         let base = normalize_relay_issuer(&pending.relay_url);
         let env_id = self.descriptor_service.environment_id().to_owned();
@@ -2039,16 +2480,14 @@ impl KivioLinkHostConnector {
             ));
         }
         let claim_body: Value = claim_resp.json().await.map_err(|e| e.to_string())?;
-        let mut next = apply_link_response(cfg, &base, &base, None, &claim_body);
-        next.pending_host_request = None;
-        Ok(Some(next))
+        Ok(Some((base, claim_body)))
     }
 
     async fn run_single_tunnel_session(
         &self,
         cfg: &StoredCloudLinkConfig,
         retry: &mut TunnelRetry,
-    ) -> Result<(), String> {
+    ) -> Result<(), TunnelSessionError> {
         let Some(cred) = cfg.environment_credential.as_deref() else {
             return Ok(());
         };
@@ -2077,28 +2516,51 @@ impl KivioLinkHostConnector {
             }),
         )?;
 
-        let mut request = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| format!("invalid tunnel URL {ws_url}: {e}"))?;
+        let mut request = ws_url.as_str().into_client_request().map_err(|e| {
+            TunnelSessionError::Transient(format!("invalid tunnel URL {ws_url}: {e}"))
+        })?;
         request.headers_mut().insert(
             "authorization",
-            HeaderValue::from_str(&format!("Bearer {cred}"))
-                .map_err(|_| "invalid environment credential header".to_owned())?,
+            HeaderValue::from_str(&format!("Bearer {cred}")).map_err(|_| {
+                TunnelSessionError::Transient("invalid environment credential header".to_owned())
+            })?,
         );
         request.headers_mut().insert(
             "x-kivio-tunnel-proof",
-            HeaderValue::from_str(&tunnel_proof)
-                .map_err(|_| "invalid tunnel proof header".to_owned())?,
+            HeaderValue::from_str(&tunnel_proof).map_err(|_| {
+                TunnelSessionError::Transient("invalid tunnel proof header".to_owned())
+            })?,
         );
 
         // The HTTP upgrade alone does not prove that this relay has accepted
         // the correct environment or negotiated the response window.
         let (ws_sink, mut ws_source, generation, initial) =
             tokio::time::timeout(TUNNEL_HANDSHAKE_LIMIT, async {
-                let (socket, _) = crate::network::connect_websocket(request)
-                    .await
-                    .map_err(|err| format!("tunnel connect failed: {err}"))?;
+                let (socket, _) = match crate::network::connect_websocket(request).await {
+                    Ok(pair) => pair,
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        let status = resp.status().as_u16();
+                        let body_bytes = resp.body().as_deref();
+                        if is_revoked_bearer_rejection(status, body_bytes) {
+                            return Err(TunnelSessionError::AuthRejected(
+                                status,
+                                format!("tunnel connect rejected with HTTP {status}"),
+                            ));
+                        }
+                        let detail = body_bytes
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("tunnel connect failed with HTTP {status}: {s}"))
+                            .unwrap_or_else(|| format!("tunnel connect failed with HTTP {status}"));
+                        return Err(TunnelSessionError::Transient(detail));
+                    }
+                    Err(err) => {
+                        return Err(TunnelSessionError::Transient(format!(
+                            "tunnel connect failed: {err}"
+                        )));
+                    }
+                };
                 let (mut sink, mut source) = socket.split();
                 send_tunnel_frame(
                     &mut sink,
@@ -2119,16 +2581,22 @@ impl KivioLinkHostConnector {
                     response_flow_control,
                 } = read_tunnel_frame(&mut source).await?
                 else {
-                    return Err("expected tunnel hello".to_string());
+                    return Err(TunnelSessionError::Transient(
+                        "expected tunnel hello".to_string(),
+                    ));
                 };
                 if environment_id != env_id {
-                    return Err("unexpected tunnel environment".to_string());
+                    return Err(TunnelSessionError::Transient(
+                        "unexpected tunnel environment".to_string(),
+                    ));
                 }
                 let initial = response_flow_control.then_some(initial_stream_window.max(1));
                 Ok((sink, source, generation, initial))
             })
             .await
-            .map_err(|_| "tunnel handshake timed out".to_string())??;
+            .map_err(|_| {
+                TunnelSessionError::Transient("tunnel handshake timed out".to_string())
+            })??;
         let connected_at = Instant::now();
 
         let (router, local_ws_port, internal_ws_secret) = {
@@ -2138,12 +2606,14 @@ impl KivioLinkHostConnector {
             rt.last_error = None;
             (
                 rt.local_router.clone(),
-                rt.local_ws_port,
+                rt.local_bound_addr.map(|a| a.port()),
                 rt.internal_ws_secret.clone(),
             )
         };
         let Some(router) = router else {
-            return Err("local host router not attached yet".into());
+            return Err(TunnelSessionError::Transient(
+                "local host router not attached yet".into(),
+            ));
         };
         self.notify_snapshot_changed();
 
@@ -2315,7 +2785,9 @@ impl KivioLinkHostConnector {
             }
         };
         tokio::select! {
-            result = write_tunnel_frames(ws_sink, out_rx, ctrl_rx, &responses, &liveness) => result,
+            result = write_tunnel_frames(ws_sink, out_rx, ctrl_rx, &responses, &liveness) => {
+                result.map_err(TunnelSessionError::Transient)
+            }
             result = reader => result,
         }
     }
@@ -2813,6 +3285,38 @@ fn build_relay_http_client(base_url: &str, timeout: Duration) -> Result<reqwest:
         .map_err(|e| format!("build HTTP client: {e}"))
 }
 
+/// Returns `true` ONLY when a `/api/v1/tunnel/connect` HTTP rejection explicitly proves
+/// the host's environment Bearer credential is invalid or revoked (HTTP 401 with JSON error
+/// payload indicating `invalid_bearer` or non-transient `auth_invalid`). Clock skew, expired
+/// proofs, replayed nonces, non-JSON 401s, and proxy/WAF 403s must retry safely as transient.
+fn is_revoked_bearer_rejection(status: u16, body: Option<&[u8]>) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let Some(bytes) = body.filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let code = json.get("code").and_then(Value::as_str);
+    let error = json.get("error").and_then(Value::as_str);
+    let reason = json.get("reason").and_then(Value::as_str);
+
+    if reason == Some("invalid_bearer") || error == Some("invalid_bearer") {
+        return true;
+    }
+    if code == Some("tunnel_proof_invalid")
+        || matches!(
+            reason.or(error),
+            Some("clock_skew" | "token_expired" | "replayed_nonce" | "tunnel_proof_invalid")
+        )
+    {
+        return false;
+    }
+    code == Some("auth_invalid")
+}
+
 fn derive_ws_url(http_base: &str, suffix_path: &str) -> String {
     let trimmed = http_base.trim().trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -2830,6 +3334,7 @@ fn apply_link_response(
     relay_url: &str,
     default_issuer: &str,
     fallback_mint_pk: Option<String>,
+    resolved_email: Option<String>,
     body: &Value,
 ) -> StoredCloudLinkConfig {
     let endpoint = body.get("endpoint").and_then(|ep| {
@@ -2850,18 +3355,32 @@ fn apply_link_response(
             provider_kind: kind,
         })
     });
+    let next_cloud_user_id = body
+        .get("cloudUserId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let same_user = next_cloud_user_id.is_some() && next_cloud_user_id == base_cfg.cloud_user_id;
+    let linked_email = body
+        .get("linkedEmail")
+        .or_else(|| body.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(resolved_email)
+        .or_else(|| same_user.then(|| base_cfg.linked_email.clone()).flatten());
+
     StoredCloudLinkConfig {
         enabled: true,
+        user_disabled: false,
         relay_url: relay_url.to_owned(),
         relay_issuer: body
             .get("relayIssuer")
             .and_then(Value::as_str)
             .map(normalize_relay_issuer)
             .or_else(|| Some(normalize_relay_issuer(default_issuer))),
-        cloud_user_id: body
-            .get("cloudUserId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        cloud_user_id: next_cloud_user_id,
+        linked_email,
         cloud_mint_public_key: body
             .get("cloudMintPublicKey")
             .and_then(Value::as_str)
@@ -2877,11 +3396,7 @@ fn apply_link_response(
             .map(str::to_owned)
             .or_else(|| Some(derive_ws_url(relay_url, "/api/v1/tunnel/connect"))),
         endpoint,
-        label: body
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| base_cfg.label.clone()),
+        label: base_cfg.label.clone(),
         hold_webhooks_while_offline: base_cfg.hold_webhooks_while_offline,
         notifications_enabled: base_cfg.notifications_enabled,
         pending_host_request: None,
@@ -3301,5 +3816,754 @@ mod tests {
             liveness.poll_action(3_672_000),
             TunnelLivenessAction::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_health_and_mint_enforce_enabled_sub_match_and_exact_loopback_bound_addr() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "SubCheck Host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector = KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, auth).unwrap();
+        let relay_key = EnvironmentSigningKey::generate().unwrap();
+        let relay_url = "https://link.example.test";
+        let env_id = connector.snapshot().environment_id;
+
+        // Attach loopback bound addr (127.0.0.1:4567) — must NOT fabricate 0.0.0.0 LAN endpoints!
+        connector.attach_local_server(Router::new(), Some("127.0.0.1:4567".parse().unwrap()));
+
+        connector
+            .save_config(StoredCloudLinkConfig {
+                enabled: true,
+                user_disabled: false,
+                relay_url: relay_url.into(),
+                relay_issuer: Some(relay_url.into()),
+                cloud_user_id: Some("user_alice".into()),
+                linked_email: Some("alice@example.com".into()),
+                cloud_mint_public_key: Some(relay_key.public_key_pem().into()),
+                environment_credential: Some("kvl_env_1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let snap = connector.snapshot();
+        assert_eq!(snap.cloud_user_id.as_deref(), Some("user_alice"));
+        assert_eq!(snap.linked_email.as_deref(), Some("alice@example.com"));
+        assert!(!snap.config.user_disabled);
+
+        let now_sec = Utc::now().timestamp();
+        let sign_health = |sub: &str, nonce: &str| {
+            relay_key
+                .sign_jwt(
+                    HEALTH_REQUEST_TYP,
+                    &json!({
+                        "iss": relay_url,
+                        "aud": env_issuer(&env_id),
+                        "sub": sub,
+                        "jti": Uuid::new_v4().to_string(),
+                        "iat": now_sec,
+                        "exp": now_sec + 120,
+                        "environmentId": env_id,
+                        "nonce": nonce,
+                    }),
+                )
+                .unwrap()
+        };
+        let sign_mint = |sub: &str, nonce: &str| {
+            relay_key
+                .sign_jwt(
+                    MINT_REQUEST_TYP,
+                    &json!({
+                        "iss": relay_url,
+                        "aud": env_issuer(&env_id),
+                        "sub": sub,
+                        "jti": Uuid::new_v4().to_string(),
+                        "iat": now_sec,
+                        "exp": now_sec + 120,
+                        "environmentId": env_id,
+                        "clientProofKeyThumbprint": "thumbprint_abc",
+                        "nonce": nonce,
+                    }),
+                )
+                .unwrap()
+        };
+
+        // 1. Mismatched or missing/empty `sub` MUST be rejected fail-closed with 403!
+        let bad_health = connector
+            .handle_cloud_health(CloudSignedProofBody {
+                proof: sign_health("user_bob", "n-bad-h"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_health.0, 403);
+        let empty_sub_health = connector
+            .handle_cloud_health(CloudSignedProofBody {
+                proof: sign_health("   ", "n-empty-h"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_sub_health.0, 403);
+        let missing_sub_health_proof = relay_key
+            .sign_jwt(
+                HEALTH_REQUEST_TYP,
+                &json!({
+                    "iss": relay_url,
+                    "aud": env_issuer(&env_id),
+                    "jti": Uuid::new_v4().to_string(),
+                    "iat": now_sec,
+                    "exp": now_sec + 120,
+                    "environmentId": env_id,
+                    "nonce": "n-missing-h",
+                }),
+            )
+            .unwrap();
+        let missing_sub_health = connector
+            .handle_cloud_health(CloudSignedProofBody {
+                proof: missing_sub_health_proof,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_sub_health.0, 403);
+
+        let bad_mint = connector
+            .handle_cloud_mint(CloudSignedProofBody {
+                proof: sign_mint("user_bob", "n-bad-m"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_mint.0, 403);
+        let empty_sub_mint = connector
+            .handle_cloud_mint(CloudSignedProofBody {
+                proof: sign_mint("", "n-empty-m"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_sub_mint.0, 403);
+
+        // 2. Matching `sub` ("user_alice") succeeds and does NOT advertise LAN directEndpoints on loopback!
+        let ok_health = connector
+            .handle_cloud_health(CloudSignedProofBody {
+                proof: sign_health("user_alice", "n-ok-h"),
+            })
+            .await
+            .unwrap();
+        let direct_eps = ok_health["descriptor"]["directEndpoints"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !direct_eps.iter().any(|ep| ep["kind"] == "lan"),
+            "loopback bound_addr must never advertise fake LAN directEndpoints: {direct_eps:?}"
+        );
+        let ok_mint = connector
+            .handle_cloud_mint(CloudSignedProofBody {
+                proof: sign_mint("user_alice", "n-ok-m"),
+            })
+            .await
+            .unwrap();
+        assert!(ok_mint["credential"].as_str().unwrap().starts_with("kvc_"));
+
+        // 3. Disabling Kivio Link sets `user_disabled = true` and rejects health & mint with 403!
+        let disabled_snap = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!disabled_snap.enabled);
+        assert!(disabled_snap.config.user_disabled);
+        let dis_health = connector
+            .handle_cloud_health(CloudSignedProofBody {
+                proof: sign_health("user_alice", "n-dis-h"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dis_health.0, 403);
+        let dis_mint = connector
+            .handle_cloud_mint(CloudSignedProofBody {
+                proof: sign_mint("user_alice", "n-dis-m"),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dis_mint.0, 403);
+
+        connector.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tunnel_401_clears_stale_credential_sets_unlinked_error_and_stops_reconnecting() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/api/v1/tunnel/connect",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "code": "auth_invalid",
+                            "error": "invalid_bearer",
+                            "reason": "invalid_bearer",
+                            "message": "Invalid or revoked environment credential.",
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Revoked Host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector =
+            KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, Arc::clone(&auth))
+                .unwrap();
+        let revoked_events = Arc::new(Mutex::new(Vec::<(Vec<Uuid>, &'static str)>::new()));
+        let revoked_clone = Arc::clone(&revoked_events);
+        connector.set_session_revoked_listener(Arc::new(move |ids, reason| {
+            revoked_clone.lock().push((ids.to_vec(), reason));
+        }));
+        let idle_stops = Arc::new(AtomicUsize::new(0));
+        let idle_stops_clone = Arc::clone(&idle_stops);
+        connector.set_idle_listener_stopper(Arc::new(move || {
+            idle_stops_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Seed an active cloud-connect DPoP session that must be revoked on 401.
+        let now = Utc::now();
+        let dpop = super::super::crypto::DpopClientKeyPair::generate().unwrap();
+        let (boot, _) = auth.issue_cloud_connect_credential(dpop.thumbprint(), now);
+        let tok_url = "https://link.example.test/t/env/oauth/token";
+        let proof = dpop
+            .sign_proof("POST", tok_url, now.timestamp(), None, None)
+            .unwrap();
+        let cloud_sess = auth
+            .exchange_or_renew_oauth_token(
+                &super::super::auth::OAuthTokenRequest {
+                    grant_type: super::super::auth::GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(boot),
+                    subject_token_type: Some(super::super::auth::TOKEN_TYPE_BOOTSTRAP.into()),
+                    requested_token_type: None,
+                    client_label: Some("Revoked Phone".into()),
+                    client_device_type: None,
+                    client_os: None,
+                    scope: None,
+                },
+                Some(&proof),
+                None,
+                tok_url,
+                None,
+                |_, _| false,
+                now,
+            )
+            .unwrap();
+        assert!(auth.session_is_valid(cloud_sess.session_id, now.timestamp_millis()));
+
+        connector
+            .save_config(StoredCloudLinkConfig {
+                enabled: true,
+                user_disabled: false,
+                relay_url: format!("http://{addr}"),
+                relay_issuer: Some(format!("http://{addr}")),
+                tunnel_connect_url: Some(format!("ws://{addr}/api/v1/tunnel/connect")),
+                cloud_user_id: Some("user_alice".into()),
+                linked_email: Some("alice@example.com".into()),
+                cloud_mint_public_key: Some("pk".into()),
+                environment_credential: Some("kvl_env_revoked".into()),
+                endpoint: Some(CloudEndpointUrls {
+                    http_base_url: format!("http://{addr}/t/env/"),
+                    ws_base_url: format!("ws://{addr}/t/env/"),
+                    provider_kind: "kivio_tunnel".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        connector.attach_local_server(Router::new(), Some("127.0.0.1:3773".parse().unwrap()));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = connector.snapshot();
+                if !snap.linked && snap.last_error.as_deref() == Some("environment_unlinked") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("401 invalid_bearer must clear stale credential and emit environment_unlinked");
+
+        let snap = connector.snapshot();
+        assert!(
+            !snap.enabled,
+            "enabled must be cleared on 401 invalid_bearer"
+        );
+        assert!(
+            snap.config.user_disabled,
+            "user_disabled must be set on 401 invalid_bearer to block auto-relink"
+        );
+        assert!(!snap.linked);
+        assert!(snap.endpoint.is_none());
+        assert!(snap.cloud_user_id.is_none());
+        assert!(snap.linked_email.is_none());
+        assert!(snap.pending_host_request.is_none());
+        {
+            let persisted = connector.config.lock().clone();
+            assert!(persisted.tunnel_connect_url.is_none());
+            assert!(persisted.relay_issuer.is_none());
+            assert!(persisted.pending_host_request.is_none());
+        }
+        assert!(!auth.session_is_valid(cloud_sess.session_id, now.timestamp_millis()));
+        assert!(revoked_events
+            .lock()
+            .iter()
+            .any(|(ids, reason)| *reason == "environment_unlinked"
+                && ids.contains(&cloud_sess.session_id)));
+        assert_eq!(idle_stops.load(Ordering::SeqCst), 1);
+        // Wait briefly to confirm it stopped hammering `/api/v1/tunnel/connect`!
+        let count_after = hits.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            count_after,
+            "connector must stop reconnecting after 401 invalid_bearer clears credential"
+        );
+        connector.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tunnel_401_clock_skew_retries_as_transient_and_preserves_credential() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Unit assertions for HTTP status/body classification.
+        assert!(is_revoked_bearer_rejection(
+            401,
+            Some(br#"{"code":"auth_invalid","error":"invalid_bearer","reason":"invalid_bearer"}"#)
+        ));
+        assert!(!is_revoked_bearer_rejection(
+            401,
+            Some(br#"{"code":"tunnel_proof_invalid","error":"clock_skew","reason":"clock_skew"}"#)
+        ));
+        assert!(!is_revoked_bearer_rejection(
+            401,
+            Some(br#"{"code":"tunnel_proof_invalid","error":"token_expired","reason":"token_expired"}"#)
+        ));
+        assert!(!is_revoked_bearer_rejection(
+            401,
+            Some(br#"{"code":"auth_invalid","error":"replayed_nonce","reason":"replayed_nonce"}"#)
+        ));
+        assert!(!is_revoked_bearer_rejection(401, Some(b"Unauthorized")));
+        assert!(!is_revoked_bearer_rejection(401, None));
+        assert!(!is_revoked_bearer_rejection(
+            403,
+            Some(br#"{"code":"auth_invalid","error":"invalid_bearer","reason":"invalid_bearer"}"#)
+        ));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/api/v1/tunnel/connect",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "code": "tunnel_proof_invalid",
+                            "error": "clock_skew",
+                            "reason": "clock_skew",
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Skew Host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector = KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, auth).unwrap();
+        connector
+            .save_config(StoredCloudLinkConfig {
+                enabled: true,
+                user_disabled: false,
+                relay_url: format!("http://{addr}"),
+                cloud_user_id: Some("user_alice".into()),
+                cloud_mint_public_key: Some("pk".into()),
+                environment_credential: Some("kvl_env_valid".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        connector.attach_local_server(Router::new(), Some("127.0.0.1:3773".parse().unwrap()));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if hits.load(Ordering::SeqCst) >= 1 && connector.snapshot().last_error.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("connector should attempt tunnel connect and record transient error");
+
+        let snap = connector.snapshot();
+        assert!(snap.enabled, "clock_skew must NOT disable Kivio Link");
+        assert!(
+            snap.linked,
+            "clock_skew must preserve environment_credential"
+        );
+        assert!(!snap.config.user_disabled);
+        assert_ne!(snap.last_error.as_deref(), Some("environment_unlinked"));
+        assert!(snap
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("clock_skew")));
+        connector.shutdown();
+    }
+
+    #[tokio::test]
+    async fn direct_link_fetches_email_switches_accounts_with_409_fallback_and_revokes_cloud_sessions(
+    ) {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::{delete, get, post},
+            Json, Router,
+        };
+        use tokio::sync::Mutex as AsyncMutex;
+
+        #[derive(Default)]
+        struct MockState {
+            owner: Option<String>,
+            deleted_with_bearer: Vec<String>,
+            relay_pub_pem: String,
+        }
+
+        let relay_key = EnvironmentSigningKey::generate().unwrap();
+        let st = Arc::new(AsyncMutex::new(MockState {
+            relay_pub_pem: relay_key.public_key_pem().to_owned(),
+            ..Default::default()
+        }));
+
+        let app = Router::new()
+            .route(
+                "/api/v1/health",
+                get(|State(st): State<Arc<AsyncMutex<MockState>>>| async move {
+                    let pk = st.lock().await.relay_pub_pem.clone();
+                    Json(json!({ "ok": true, "cloudMintPublicKey": pk }))
+                }),
+            )
+            .route(
+                "/api/v1/auth/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer tok_alice" {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "user": { "userId": "user_alice", "email": "alice@example.com" } })),
+                        )
+                    } else {
+                        // Simulate /auth/me 404 for Bob so `cloud_email` fallback is exercised!
+                        (StatusCode::NOT_FOUND, Json(json!({ "ok": false })))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/environments/link",
+                post(
+                    |State(st): State<Arc<AsyncMutex<MockState>>>,
+                     headers: HeaderMap,
+                     Json(_body): Json<Value>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let mut guard = st.lock().await;
+                        let (uid, cred) = if auth == "Bearer tok_alice" {
+                            ("user_alice", "kvl_env_alice")
+                        } else {
+                            ("user_bob", "kvl_env_bob")
+                        };
+                        if guard.owner.as_deref().is_some_and(|o| o != uid) {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "code": "account_mismatch" })),
+                            );
+                        }
+                        guard.owner = Some(uid.into());
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "cloudUserId": uid,
+                                "environmentCredential": cred,
+                                "cloudMintPublicKey": guard.relay_pub_pem,
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/environments/{env_id}",
+                delete(
+                    |State(st): State<Arc<AsyncMutex<MockState>>>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let mut guard = st.lock().await;
+                        guard.deleted_with_bearer.push(auth);
+                        guard.owner = None;
+                        (StatusCode::OK, Json(json!({ "ok": true })))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&st));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Switch Host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector =
+            KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, Arc::clone(&auth))
+                .unwrap();
+
+        let revoked_events = Arc::new(Mutex::new(Vec::<(Vec<Uuid>, &'static str)>::new()));
+        let revoked_clone = Arc::clone(&revoked_events);
+        connector.set_session_revoked_listener(Arc::new(move |ids, reason| {
+            revoked_clone.lock().push((ids.to_vec(), reason));
+        }));
+
+        // 1. Link as Alice -> `/auth/me` populates `linked_email = alice@example.com`.
+        let snap_a = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                relay_url: Some(relay_url.clone()),
+                cloud_token: Some("tok_alice".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap_a.cloud_user_id.as_deref(), Some("user_alice"));
+        assert_eq!(snap_a.linked_email.as_deref(), Some("alice@example.com"));
+
+        // Seed an active cloud-connect DPoP session under Alice.
+        let now = Utc::now();
+        let dpop = super::super::crypto::DpopClientKeyPair::generate().unwrap();
+        let (boot, _) = auth.issue_cloud_connect_credential(dpop.thumbprint(), now);
+        let tok_url = "https://link.example.test/t/env/oauth/token";
+        let proof = dpop
+            .sign_proof("POST", tok_url, now.timestamp(), None, None)
+            .unwrap();
+        let alice_sess = auth
+            .exchange_or_renew_oauth_token(
+                &super::super::auth::OAuthTokenRequest {
+                    grant_type: super::super::auth::GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(boot),
+                    subject_token_type: Some(super::super::auth::TOKEN_TYPE_BOOTSTRAP.into()),
+                    requested_token_type: None,
+                    client_label: Some("Alice Phone".into()),
+                    client_device_type: None,
+                    client_os: None,
+                    scope: None,
+                },
+                Some(&proof),
+                None,
+                tok_url,
+                None,
+                |_, _| false,
+                now,
+            )
+            .unwrap();
+        assert!(auth.session_is_valid(alice_sess.session_id, now.timestamp_millis()));
+
+        // 2. Link as Bob (server returns 409 first -> host self-unlinks with Alice's env cred & retries!).
+        let snap_b = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                relay_url: Some(relay_url.clone()),
+                cloud_token: Some("tok_bob".into()),
+                cloud_email: Some("bob@example.com".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap_b.cloud_user_id.as_deref(), Some("user_bob"));
+        assert_eq!(snap_b.linked_email.as_deref(), Some("bob@example.com"));
+        assert!(!auth.session_is_valid(alice_sess.session_id, now.timestamp_millis()));
+        assert!(revoked_events
+            .lock()
+            .iter()
+            .any(|(ids, reason)| *reason == "account_switched"
+                && ids.contains(&alice_sess.session_id)));
+        assert!(st
+            .lock()
+            .await
+            .deleted_with_bearer
+            .contains(&"Bearer kvl_env_alice".to_owned()));
+
+        // 3. Unlink WITHOUT cloud_token -> falls back to self-unlink with `Bearer kvl_env_bob`!
+        let snap_unlinked = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                unlink: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!snap_unlinked.linked);
+        assert!(!snap_unlinked.enabled);
+        assert!(!snap_unlinked.config.user_disabled);
+        assert!(snap_unlinked.linked_email.is_none());
+        assert!(st
+            .lock()
+            .await
+            .deleted_with_bearer
+            .contains(&"Bearer kvl_env_bob".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn late_unlink_with_mismatched_expected_cloud_user_id_is_ignored_and_label_clear_resets_to_os_hostname(
+    ) {
+        use axum::{extract::State, routing::post, Json, Router};
+        use tokio::sync::Mutex as AsyncMutex;
+
+        let pushed_prefs = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
+        let pushed_clone = Arc::clone(&pushed_prefs);
+        let app =
+            Router::new()
+                .route(
+                    "/api/v1/environments/{env_id}/preferences",
+                    post(
+                        |State(log): State<Arc<AsyncMutex<Vec<Value>>>>,
+                         Json(body): Json<Value>| async move {
+                            log.lock().await.push(body);
+                            Json(json!({ "ok": true }))
+                        },
+                    ),
+                )
+                .with_state(pushed_clone);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "My-MacBook".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector = KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, auth).unwrap();
+        connector
+            .save_config(StoredCloudLinkConfig {
+                enabled: true,
+                relay_url: format!("http://{addr}"),
+                cloud_user_id: Some("user_bob".into()),
+                cloud_mint_public_key: Some("pk".into()),
+                environment_credential: Some("kvl_env_bob".into()),
+                label: Some("Custom Studio".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Late unlink from Alice must NOT unlink Bob's active binding.
+        let still_bob = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                unlink: Some(true),
+                expected_cloud_user_id: Some("user_alice".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(still_bob.linked);
+        assert_eq!(still_bob.cloud_user_id.as_deref(), Some("user_bob"));
+
+        // 2. Clearing custom label resets snapshot label to OS hostname, sends it to `/preferences`,
+        // saves cloud_link.json BEFORE the POST, notifies listeners, and does NOT bump reconcile!
+        let reconcile_before = *connector.reconcile_tx.borrow();
+        let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notified_clone = Arc::clone(&notified);
+        connector.set_snapshot_listener(Arc::new(move |snap| {
+            notified_clone.lock().push(snap.label);
+        }));
+        let cleared = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                label: Some("   ".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.label, "My-MacBook");
+        assert!(cleared.config.custom_label.is_none());
+        assert_eq!(
+            *connector.reconcile_tx.borrow(),
+            reconcile_before,
+            "non-tunnel label edit must NOT drop the live tunnel"
+        );
+        assert_eq!(notified.lock().as_slice(), &["My-MacBook".to_owned()]);
+        let prefs = pushed_prefs.lock().await;
+        assert_eq!(prefs.last().unwrap()["label"], "My-MacBook");
+
+        // 3. Matching `expected_cloud_user_id` proceeds with unlink.
+        let unlinked = connector
+            .update_host_config(KivioLinkHostUpdateInput {
+                unlink: Some(true),
+                expected_cloud_user_id: Some("user_bob".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!unlinked.linked);
+        assert!(unlinked.cloud_user_id.is_none());
+
+        // 4. `apply_link_response` never copies server-echoed label into `custom_label` when uncustomized.
+        let base_cfg = StoredCloudLinkConfig::default();
+        let applied = apply_link_response(
+            &base_cfg,
+            &format!("http://{addr}"),
+            &format!("http://{addr}"),
+            None,
+            None,
+            &json!({ "label": "My-MacBook", "environmentCredential": "kvl_env_x" }),
+        );
+        assert!(applied.label.is_none());
     }
 }

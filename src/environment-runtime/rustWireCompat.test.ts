@@ -89,6 +89,12 @@ describe('Rust Host-Core & Peer-Handoff Wire Compatibility Normalizers', () => {
     expect(normalized.config.requireConnectDeviceApproval).toBe(true)
     expect(normalized.config.holdWebhooksWhileOffline).toBe(true)
     expect(normalized.config.relayUrl).toBe('https://link.kivio-desktop.xyz')
+    expect(normalized.config.customLabel).toBeNull()
+    expect(normalized.label).toBe('Studio Mac')
+    expect(
+      normalizeKivioLinkHostSnapshot({ ...flatRustHostSnap, customLabel: 'My Custom Mac' }).config
+        .customLabel,
+    ).toBe('My Custom Mac')
     expect(normalized.tunnelEndpoint?.httpBaseUrl).toContain('/t/env-host-1/')
     expect(normalized.approvedDevices[0]?.proofKeyThumbprint).toBe('tp-approved-1')
     expect(normalized.pendingDevices[0]?.proofKeyThumbprint).toBe('tp-pending-2')

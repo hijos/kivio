@@ -65,6 +65,10 @@ pub struct RemoteWebNetworkInfo {
     pub ssh_command: String,
     pub local_url: String,
     pub lan_urls: Vec<String>,
+    #[serde(default)]
+    pub lan_tls_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 /// Returned only when issuing a code. The expiry is Unix milliseconds.

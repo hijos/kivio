@@ -174,9 +174,23 @@ impl AuthStore {
         base_url: &str,
         now: DateTime<Utc>,
     ) -> Result<RemoteWebPairingInfo, AuthError> {
+        self.create_pairing_with_fp(base_url, None, now)
+    }
+
+    pub fn create_pairing_with_fp(
+        &mut self,
+        base_url: &str,
+        tls_fingerprint: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RemoteWebPairingInfo, AuthError> {
         let code = URL_SAFE_NO_PAD.encode(random_bytes::<12>());
         let expires_at = now + PAIRING_TTL;
-        let pairing_url = format!("{}/#pair={code}", base_url.trim_end_matches('/'));
+        let pairing_url = match tls_fingerprint {
+            Some(fp) if !fp.is_empty() => {
+                format!("{}/#pair={code}&fp={fp}", base_url.trim_end_matches('/'))
+            }
+            _ => format!("{}/#pair={code}", base_url.trim_end_matches('/')),
+        };
         let qr_svg = QrCode::new(pairing_url.as_bytes())
             .map_err(|_| AuthError::PairingQr)?
             .render::<svg::Color<'_>>()
@@ -607,7 +621,7 @@ fn secret_eq(left: &[u8], right: &[u8]) -> bool {
             == 0
 }
 
-pub(super) fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     local_hostname()
         .or_else(|| env::var("HOSTNAME").ok().filter(|name| !name.is_empty()))
         .or_else(|| {
@@ -621,6 +635,14 @@ pub(super) fn hostname() -> String {
 pub fn detect_network_info(
     config: &RemoteWebConfig,
     active_port: Option<u16>,
+) -> RemoteWebNetworkInfo {
+    detect_network_info_with_tls(config, active_port, None)
+}
+
+pub fn detect_network_info_with_tls(
+    config: &RemoteWebConfig,
+    active_port: Option<u16>,
+    tls_endpoint: Option<(u16, &str)>,
 ) -> RemoteWebNetworkInfo {
     let username = ["USER", "USERNAME"]
         .into_iter()
@@ -669,6 +691,17 @@ pub fn detect_network_info(
         // Copy the destination as a single literal shell argument.
         format!("'{}'", target.replace('\'', "'\\''"))
     };
+    let (lan_tls_urls, tls_fingerprint) = match tls_endpoint {
+        Some((tls_port, fp)) if tls_port > 0 && !fp.is_empty() => (
+            lan_ips
+                .iter()
+                .chain(&tailscale_ips)
+                .map(|ip| format!("https://{ip}:{tls_port}"))
+                .collect(),
+            Some(fp.to_owned()),
+        ),
+        _ => (Vec::new(), None),
+    };
     RemoteWebNetworkInfo {
         username,
         hostname,
@@ -677,6 +710,8 @@ pub fn detect_network_info(
             .chain(&tailscale_ips)
             .map(|ip| format!("http://{ip}:{port}"))
             .collect(),
+        lan_tls_urls,
+        tls_fingerprint,
         lan_ips,
         tailscale_ips,
         ssh_command: format!("ssh -N -L {port}:127.0.0.1:{port} {end_options}{target_arg}"),

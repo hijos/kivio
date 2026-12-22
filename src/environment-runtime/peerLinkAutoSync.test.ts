@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { hostKivioLinkApi, normalizeKivioLinkHostSnapshot, type KivioLinkHostSnapshot } from '../api/environmentContracts'
 import { bindEmbeddedHost } from './embeddedHost'
 import {
+  getPeerLinkAutoSyncSnapshot,
   hasHealthyFullAccessLink,
   isPeerEnvironmentSyncPaused,
   markPeerEnvironmentUnlinked,
+  resetPeerLinkAutoSyncForAccountChange,
   resetPeerLinkAutoSyncForTest,
   selectValidPeerUrls,
   startPeerLinkAutoSync,
@@ -226,21 +229,129 @@ describe('peerLinkAutoSync', () => {
       }),
     })
 
-    // Remote linked to Local prioritizing non-loopback HTTPS URL first with loopback fallback
+    // Remote linked to Local using ONLY non-loopback HTTPS URL (loopback 127.0.0.1 excluded!)
+    expect(remoteInvokeRpc).toHaveBeenCalledWith(
+      'kivio_peer_settings',
+      {
+        action: {
+          action: 'link',
+          url: 'https://relay.example.com/kivio-link/t/local',
+          pairing_code: 'CODE-LOCAL',
+          access: 'full_access',
+          expected_environment_id: primaryId,
+          expected_label: 'ZHY-Dev',
+        },
+      },
+      expect.objectContaining({ commandId: expect.any(String) }),
+    )
+  })
+
+  it('excludes loopback hosts from Direction B, defers cleanly until tunnel connects, and resets on account change', async () => {
+    expect(
+      selectValidPeerUrls(
+        [
+          'http://127.0.0.1:3773',
+          'http://localhost:3773',
+          'http://[::1]:3773',
+          'https://relay.example.com/t/local/',
+          'http://100.64.0.9:3773',
+        ],
+        { excludeLoopback: true },
+      ),
+    ).toEqual(['https://relay.example.com/t/local', 'http://100.64.0.9:3773'])
+
+    let emitHostChanged: (snap: KivioLinkHostSnapshot) => void = () => {}
+    vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockImplementation(async (handler) => {
+      emitHostChanged = handler
+      return () => { emitHostChanged = () => {} }
+    })
+
+    let localHasTunnel = false
+    const remoteInvokeRpc = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (args.action.action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (args.action.action === 'invite') {
+        return { id: 'inv-r', invitation: 'CODE-R', label: 'Host-B', urls: ['https://relay.example.com/t/remote'] }
+      }
+      if (args.action.action === 'link') return { link: {}, alreadyLinked: false }
+      throw new Error(`Unexpected remote action ${args.action.action}`)
+    })
+    const { registry, primaryId, remoteId } = createMockRegistry({
+      remoteTier: 'owner_full_device',
+      remoteHttpBaseUrl: 'https://relay.example.com/t/remote',
+      remoteInvokeRpc,
+    })
+    let localLinkedToRemote = false
+    const localInvoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const action = (args?.action as { action?: string } | undefined)?.action
+      if (action === 'list') {
+        return {
+          incoming: [],
+          requests: [],
+          outgoing: localLinkedToRemote
+            ? [{ environmentId: remoteId, label: 'Host-B', urls: ['https://relay.example.com/t/remote'], access: 'full_access', status: 'reachable', linkedAt: Date.now(), expiresAt: Date.now() + 3600_000 }]
+            : [],
+        }
+      }
+      if (action === 'invite') {
+        return {
+          id: 'inv-l',
+          invitation: 'CODE-L',
+          label: 'ZHY-Dev',
+          urls: localHasTunnel
+            ? ['http://127.0.0.1:3773', 'https://relay.example.com/t/local']
+            : ['http://127.0.0.1:3773', 'http://localhost:3773'],
+        }
+      }
+      if (action === 'link') {
+        localLinkedToRemote = true
+        return { link: {}, alreadyLinked: false }
+      }
+      throw new Error(`Unexpected local action ${String(action)}`)
+    })
+    unbindEmbedded = bindEmbeddedHost(registry, localInvoke)
+
+    const stop = startPeerLinkAutoSync(registry, { isDesktopRuntime: () => true })
+    await vi.waitFor(() => {
+      expect(localLinkedToRemote).toBe(true)
+    })
+    // Direction B was deferred cleanly: remote NEVER received a loopback link call and status is idle (not error)
+    const remoteLinkCalls = remoteInvokeRpc.mock.calls.filter(([, a]) => a.action.action === 'link')
+    expect(remoteLinkCalls).toHaveLength(0)
+    expect(getPeerLinkAutoSyncSnapshot()[remoteId]).toEqual({ phase: 'idle', attempts: 0 })
+
+    // Once local host tunnel connects, Direction B automatically runs with the non-loopback tunnel URL!
+    localHasTunnel = true
+    emitHostChanged(
+      normalizeKivioLinkHostSnapshot({
+        environmentId: primaryId,
+        label: 'ZHY-Dev',
+        enabled: true,
+        linked: true,
+        tunnelConnected: true,
+      }),
+    )
+    await vi.waitFor(() => {
+      expect(getPeerLinkAutoSyncSnapshot()[remoteId]?.phase).toBe('synced')
+    })
     expect(remoteInvokeRpc).toHaveBeenCalledWith(
       'kivio_peer_settings',
       {
         action: expect.objectContaining({
           action: 'link',
-          url: 'https://relay.example.com/kivio-link/t/local',
-          alternate_urls: ['http://127.0.0.1:3773'],
-          pairing_code: 'CODE-LOCAL',
-          access: 'full_access',
+          url: 'https://relay.example.com/t/local',
           expected_environment_id: primaryId,
         }),
       },
-      expect.objectContaining({ commandId: expect.any(String) }),
+      expect.anything(),
     )
+
+    // Account change resets paused flags and statuses cleanly
+    markPeerEnvironmentUnlinked(remoteId)
+    expect(isPeerEnvironmentSyncPaused(remoteId)).toBe(true)
+    resetPeerLinkAutoSyncForAccountChange()
+    expect(isPeerEnvironmentSyncPaused(remoteId)).toBe(false)
+    expect(getPeerLinkAutoSyncSnapshot()).toEqual({})
+    stop()
   })
 
   it.each(['session_basic', 'scoped', undefined] as const)(
@@ -310,5 +421,182 @@ describe('peerLinkAutoSync', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(remoteInvokeRpc).toHaveBeenCalledTimes(2)
     stop()
+  })
+
+  it('prefers non-loopback URLs in Direction A and retries failed peers when host tunnel reconnects', async () => {
+    let emitHostChanged: (snap: KivioLinkHostSnapshot) => void = () => {}
+    vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockImplementation(async (handler) => {
+      emitHostChanged = handler
+      return () => { emitHostChanged = () => {} }
+    })
+
+    let failRemote = true
+    const remoteInvokeRpc = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (failRemote) throw new Error('temporary network drop')
+      if (args.action.action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (args.action.action === 'invite') {
+        return {
+          id: 'inv-r',
+          invitation: 'CODE-R',
+          label: 'Host-B',
+          urls: ['http://127.0.0.1:4773', 'https://relay.example.com/t/remote'],
+        }
+      }
+      if (args.action.action === 'link') return { link: {}, alreadyLinked: false }
+      throw new Error(`Unexpected remote action ${args.action.action}`)
+    })
+    const { registry, primaryId, remoteId } = createMockRegistry({
+      remoteTier: 'owner_full_device',
+      remoteHttpBaseUrl: 'http://127.0.0.1:4773',
+      remoteInvokeRpc,
+    })
+    const localInvoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const action = (args?.action as { action?: string } | undefined)?.action
+      if (action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (action === 'invite') {
+        return {
+          id: 'inv-l',
+          invitation: 'CODE-L',
+          label: 'ZHY-Dev',
+          urls: ['https://relay.example.com/t/local'],
+        }
+      }
+      if (action === 'link') return { link: {}, alreadyLinked: false }
+      throw new Error(`Unexpected local action ${String(action)}`)
+    })
+    unbindEmbedded = bindEmbeddedHost(registry, localInvoke)
+
+    // Exhaust backoff on initial failure so status stays in phase === 'error'
+    const stop = startPeerLinkAutoSync(registry, {
+      isDesktopRuntime: () => true,
+      backoffMs: [10],
+    })
+    await vi.waitFor(() => {
+      expect(getPeerLinkAutoSyncSnapshot()[remoteId]?.phase).toBe('error')
+    })
+
+    // Tunnel transitions false -> true: resets failedAttempts and retries immediately
+    failRemote = false
+    emitHostChanged(
+      normalizeKivioLinkHostSnapshot({
+        environmentId: primaryId,
+        label: 'ZHY-Dev',
+        enabled: true,
+        linked: true,
+        tunnelConnected: true,
+      }),
+    )
+    await vi.waitFor(() => {
+      expect(getPeerLinkAutoSyncSnapshot()[remoteId]?.phase).toBe('synced')
+    })
+    // Direction A chose the non-loopback HTTPS URL over 127.0.0.1!
+    expect(localInvoke).toHaveBeenCalledWith('kivio_peer_settings', {
+      action: expect.objectContaining({
+        action: 'link',
+        url: 'https://relay.example.com/t/remote',
+        alternate_urls: ['http://127.0.0.1:4773'],
+      }),
+    })
+    stop()
+  })
+
+  it('aborts mid-flight sync on markUnlinked or account reset without calling link or leaking retry timers', async () => {
+    vi.useFakeTimers()
+    let resolveInvite!: (v: unknown) => void
+    const remoteInvokeRpc = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (args.action.action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (args.action.action === 'invite') {
+        return new Promise((resolve) => {
+          resolveInvite = resolve
+        })
+      }
+      if (args.action.action === 'link') return { link: {} }
+      throw new Error('unexpected')
+    })
+    const { registry, remoteId } = createMockRegistry({
+      remoteTier: 'owner_full_device',
+      remoteInvokeRpc,
+    })
+    const localInvoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const action = (args?.action as { action?: string } | undefined)?.action
+      if (action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (action === 'link') return { link: {} }
+      return {}
+    })
+    unbindEmbedded = bindEmbeddedHost(registry, localInvoke)
+
+    const inFlight = syncPeerLinkForEnvironment(remoteId, {
+      registry,
+      isDesktopRuntime: () => true,
+      backoffMs: [100, 200],
+    })
+    await vi.waitFor(() => expect(resolveInvite).toBeDefined())
+
+    // User manually unlinks while invite RPC is still in-flight
+    markPeerEnvironmentUnlinked(remoteId)
+    resolveInvite({ id: 'inv-1', invitation: 'CODE', label: 'Host-B', urls: ['https://b.test'] })
+    const res = await inFlight
+    expect(res.phase).toBe('paused')
+    expect(getPeerLinkAutoSyncSnapshot()[remoteId]?.phase).toBe('paused')
+    // Must NEVER call link after markUnlinked!
+    const localLinkCalls = localInvoke.mock.calls.filter(
+      ([, a]) => (a as { action?: { action?: string } })?.action?.action === 'link',
+    )
+    expect(localLinkCalls).toHaveLength(0)
+
+    // No leaked retry timer fires
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(localLinkCalls).toHaveLength(0)
+  })
+
+  it('runs a fresh forced sync when force: true arrives during a non-forced deferred or failing flight', async () => {
+    let resolveRemoteList!: (v: unknown) => void
+    let listCalls = 0
+    const remoteInvokeRpc = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (args.action.action === 'list') {
+        listCalls += 1
+        if (listCalls === 1) {
+          return new Promise((resolve) => {
+            resolveRemoteList = resolve
+          })
+        }
+        return { incoming: [], requests: [], outgoing: [] }
+      }
+      if (args.action.action === 'invite') {
+        return { id: 'inv-r', invitation: 'CODE-R', label: 'Host-B', urls: ['https://b.test'] }
+      }
+      return { link: {} }
+    })
+    const { registry, remoteId } = createMockRegistry({
+      remoteTier: 'owner_full_device',
+      remoteHttpBaseUrl: 'https://b.test',
+      remoteInvokeRpc,
+    })
+    const localInvoke = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => {
+      const action = (args?.action as { action?: string } | undefined)?.action
+      if (action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      // Only loopback URL available -> non-forced defers cleanly (idle), forced MUST throw!
+      if (action === 'invite') return { id: 'inv-l', invitation: 'CODE-L', label: 'Local', urls: ['http://127.0.0.1:3773'] }
+      return { link: {} }
+    })
+    unbindEmbedded = bindEmbeddedHost(registry, localInvoke)
+
+    const nonForced = syncPeerLinkForEnvironment(remoteId, {
+      registry,
+      isDesktopRuntime: () => true,
+      force: false,
+    })
+    await vi.waitFor(() => expect(resolveRemoteList).toBeDefined())
+
+    // User clicks "Sync now" (force: true) while non-forced sync is mid-flight
+    const forced = syncPeerLinkForEnvironment(remoteId, {
+      registry,
+      isDesktopRuntime: () => true,
+      force: true,
+    })
+    resolveRemoteList({ incoming: [], requests: [], outgoing: [] })
+
+    await expect(nonForced).resolves.toMatchObject({ phase: 'idle' })
+    await expect(forced).rejects.toThrow('No reachable non-loopback peer URL for primary local host yet')
   })
 })

@@ -860,12 +860,10 @@ impl TunnelHub {
         upgrade: PendingUpgrade,
         ws: WebSocket,
         on_ready: impl FnOnce(Arc<TunnelSession>),
-    ) {
+    ) -> Option<Arc<TunnelSession>> {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Queued<TunnelFrame>>(512);
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
-        let Some(session) = self.activate(&db, upgrade, outbound_tx, shutdown_tx) else {
-            return;
-        };
+        let session = self.activate(&db, upgrade, outbound_tx, shutdown_tx)?;
         on_ready(Arc::clone(&session));
 
         let (ws_sink, ws_stream) = ws.split();
@@ -881,7 +879,7 @@ impl TunnelHub {
             {
                 guard.remove(&session.environment_id);
             } else {
-                return;
+                return None;
             }
         }
         let _ = db.mark_tunnel_disconnected_if_generation(
@@ -889,6 +887,7 @@ impl TunnelHub {
             &session.environment_id,
             session.generation,
         );
+        Some(session)
     }
 
     /// Sends an internal JSON POST request (e.g., `/api/v1/cloud/mint` or `/api/v1/cloud/health`)
@@ -1358,7 +1357,7 @@ mod tests {
 
     fn link(db: &LinkDatabase, id: &str) -> VerifiedEnvironmentCredential {
         let url = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
-        let token = db
+        let (token, _) = db
             .upsert_environment_link_and_credential(
                 "user",
                 id,
@@ -1370,6 +1369,7 @@ mod tests {
                 false,
                 &serde_json::json!({"label":id}),
                 None,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -1459,7 +1459,10 @@ mod tests {
         for dead in ["b", "c", "d"] {
             let row = items.iter().find(|r| r.environment_id == dead).unwrap();
             assert_eq!(row.status, "offline", "host {dead} should report offline");
-            assert!(hub.get(dead).is_none(), "dead tunnel {dead} must be evicted");
+            assert!(
+                hub.get(dead).is_none(),
+                "dead tunnel {dead} must be evicted"
+            );
         }
         let c_row = items.iter().find(|r| r.environment_id == "c").unwrap();
         assert_eq!(c_row.endpoint_failure.as_deref(), Some("timeout"));
@@ -1501,7 +1504,11 @@ mod tests {
         // `e` and `f` only ran for 0.5s before the 3.0s shared deadline and stay online.
         for dead in ["a", "b", "c", "d"] {
             assert_eq!(
-                items.iter().find(|r| r.environment_id == dead).unwrap().status,
+                items
+                    .iter()
+                    .find(|r| r.environment_id == dead)
+                    .unwrap()
+                    .status,
                 "offline"
             );
             assert!(hub.get(dead).is_none());
@@ -1515,7 +1522,9 @@ mod tests {
                     .status,
                 "online"
             );
-            assert!(hub.get(unprobed).is_some_and(|s| s.streams.lock().is_empty()));
+            assert!(hub
+                .get(unprobed)
+                .is_some_and(|s| s.streams.lock().is_empty()));
         }
     }
 

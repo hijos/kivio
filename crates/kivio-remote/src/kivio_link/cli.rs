@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::remote_web::types::{RemoteWebBindMode, RemoteWebConfig};
 
@@ -491,6 +492,16 @@ async fn exec_pair(
     Ok(())
 }
 
+fn default_host_label() -> String {
+    let host = crate::remote_web::auth::hostname();
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed == "host" {
+        "Kivio Host".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 async fn exec_status(
     opts: StatusOptions,
     default_data_dir: &dyn Fn() -> Option<PathBuf>,
@@ -520,7 +531,7 @@ async fn exec_status(
         let auth = Arc::new(EnvironmentAuthStore::load_or_init(&data_dir)?);
         let desc = Arc::new(EnvironmentDescriptorService::new(
             data_dir.clone(),
-            "Kivio Host".into(),
+            default_host_label(),
         )?);
         let connector = KivioLinkHostConnector::load(data_dir.clone(), desc, auth)?;
         serde_json::to_value(connector.snapshot()).ok()
@@ -818,6 +829,7 @@ async fn exec_link(
             "refreshToken": outcome.refresh_token,
             "relayUrl": outcome.relay_url,
             "expiresAt": expires_at_ms,
+            "loginId": Uuid::new_v4().to_string(),
         });
         super::storage::client_store_write(
             &data_dir,
@@ -899,6 +911,8 @@ async fn exec_link(
             cloud_token: opts
                 .cloud_token
                 .or_else(|| std::env::var("KIVIO_LINK_TOKEN").ok()),
+            cloud_email: None,
+            expected_cloud_user_id: None,
             for_email: opts.for_email,
             unlink: opts.unlink.then_some(true),
         };
@@ -915,7 +929,7 @@ async fn exec_link(
             let auth = Arc::new(EnvironmentAuthStore::load_or_init(&data_dir)?);
             let desc = Arc::new(EnvironmentDescriptorService::new(
                 data_dir.clone(),
-                "Kivio Host".into(),
+                default_host_label(),
             )?);
             let connector = KivioLinkHostConnector::load(data_dir, desc, auth)?;
             let updated = connector.update_host_config(update).await?;
@@ -929,7 +943,7 @@ async fn exec_link(
         let auth = Arc::new(EnvironmentAuthStore::load_or_init(&data_dir)?);
         let desc = Arc::new(EnvironmentDescriptorService::new(
             data_dir.clone(),
-            "Kivio Host".into(),
+            default_host_label(),
         )?);
         let connector = KivioLinkHostConnector::load(data_dir, desc, auth)?;
         serde_json::to_value(connector.snapshot()).map_err(|e| e.to_string())?

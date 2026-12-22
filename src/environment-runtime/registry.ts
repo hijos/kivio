@@ -6,18 +6,23 @@ import {
   desktopSshEnvironmentApi,
   fetchHostResourcesViaRpc,
   getPrimaryLocalBootstrap,
+  hostKivioLinkApi,
   kivioLinkCloudApi,
+  KivioLinkHttpError,
+  normalizeTlsFingerprint,
   safeIsTauriRuntime,
   type DesktopSshEnvironmentTarget,
   type HostResourcesSnapshot,
   type KivioLinkCloudEnvironment,
   type KivioLinkCloudUser,
+  type KivioLinkHostSnapshot,
 } from '../api/environmentContracts'
 import { normalizeSettingsSnapshot, type Settings, type SettingsSnapshot, type SettingsVersion } from '../api/tauri'
 import { LinkSession, parseLinkSession, sameLogin, withLinkLock, type LinkCredentials } from './cloudSession'
 import { invokeEmbedded } from './embeddedHost'
 import {
   EnvironmentAuthorizationService,
+  pinnedTlsProxyCacheKey,
   type CloudSessionIdentity,
 } from './authorization'
 import { createPersistentCredentialVault, serializeWrites, type CredentialVault } from './clientStore'
@@ -44,6 +49,7 @@ import {
   mergeLearnedRoutes,
   routesAfterRemoving,
   routesAfterSignOut,
+  routeTlsFingerprint,
   upsertRoute,
 } from './routes'
 import {
@@ -82,6 +88,19 @@ interface PersistedCatalogPayload {
   readonly removedRelayEnvironmentIds: string[]
 }
 
+function normalizeRelayUrl(url: string | null | undefined): string {
+  return (url || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim().replace(/\/+$/, '')
+}
+
+const globalCloudAccountResetHooks = new Set<() => void>()
+
+export function registerCloudAccountResetHook(hook: () => void): () => void {
+  globalCloudAccountResetHooks.add(hook)
+  return () => {
+    globalCloudAccountResetHooks.delete(hook)
+  }
+}
+
 export interface EnvironmentRuntimeSnapshot {
   readonly defaultEnvironmentId: EnvironmentId
   readonly primaryLocalEnvironmentId: EnvironmentId | null
@@ -91,6 +110,8 @@ export interface EnvironmentRuntimeSnapshot {
   readonly cloudUser: KivioLinkCloudUser | null
   readonly cloudRelayUrl: string
   readonly cloudEnvironments: ReadonlyArray<KivioLinkCloudEnvironment>
+  readonly removedRelayEnvironmentIds: ReadonlyArray<EnvironmentId>
+  readonly hiddenCloudEnvironments: ReadonlyArray<KivioLinkCloudEnvironment>
   readonly weights: Readonly<Record<EnvironmentId, number>>
   readonly resources: Readonly<
     Record<EnvironmentId, { snapshot: HostResourcesSnapshot; receivedAt: number }>
@@ -99,12 +120,20 @@ export interface EnvironmentRuntimeSnapshot {
   readonly autoBalanceDrafts: boolean
 }
 
+export const CLOUD_DISCOVERY_POLL_FOREGROUND_MS = 15_000
+export const CLOUD_DISCOVERY_POLL_BACKGROUND_MS = 60_000
+export const CLOUD_DISCOVERY_SSE_FALLBACK_FOREGROUND_MS = 120_000
+export const CLOUD_DISCOVERY_SSE_FALLBACK_BACKGROUND_MS = 180_000
+export const CLOUD_EVENTS_DEBOUNCE_MS = 150
+const CLOUD_EVENTS_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const
+
 export interface EnvironmentRegistryOptions {
   readonly vault?: CredentialVault
   readonly auth?: EnvironmentAuthorizationService
   readonly driver?: ConnectionDriver
   readonly envCache?: EnvironmentAuxiliaryCacheStorage
   readonly allowInsecureLearnedRoutes?: () => boolean
+  readonly allowPinnedTlsRoutes?: () => boolean
 }
 
 export class EnvironmentRegistry {
@@ -113,6 +142,7 @@ export class EnvironmentRegistry {
   readonly driver: ConnectionDriver
   private readonly envCache: EnvironmentAuxiliaryCacheStorage
   private readonly allowInsecureLearnedRoutes: () => boolean
+  private readonly allowPinnedTlsRoutes: () => boolean
 
   private readonly entries = new Map<EnvironmentId, ConnectionCatalogEntry>()
   private readonly supervisors = new Map<EnvironmentId, EnvironmentSupervisor>()
@@ -143,6 +173,13 @@ export class EnvironmentRegistry {
   private discoveryTimer?: ReturnType<typeof setTimeout>
   private discovering = false
   private discoveryFailed = false
+  private discoveryPendingAfterInFlight = false
+  private cloudEventsAbort: AbortController | null = null
+  private cloudEventsRetryTimer?: ReturnType<typeof setTimeout>
+  private cloudEventsDebounceTimer?: ReturnType<typeof setTimeout>
+  private cloudEventsConnected = false
+  private cloudEventsUnsupported = false
+  private cloudEventsFailures = 0
   private lastForegroundProbe = -Infinity
 
   private get cloudSession() {
@@ -157,6 +194,24 @@ export class EnvironmentRegistry {
   private snapshotCache: EnvironmentRuntimeSnapshot | null = null
   private readonly listeners = new Set<() => void>()
   private readonly browserSignOutListeners = new Set<() => void>()
+  private readonly cloudAccountChangeListeners = new Set<
+    (info: { readonly removedEnvironmentIds: ReadonlyArray<EnvironmentId> }) => void
+  >()
+  private unsubHostKivioLink?: () => void
+  private hostBindingQueue: Promise<void> = Promise.resolve()
+  private hostReconcileInFlight: {
+    readonly generation: number
+    readonly session: LinkCredentials
+    readonly forced: boolean
+    readonly promise: Promise<void>
+  } | null = null
+  private hostReconcileFailures = 0
+  private hostReconcileBackoffUntil = 0
+  private hostUnlinking = false
+  private readonly lastCloudPresence = new Map<
+    EnvironmentId,
+    { readonly status: 'online' | 'offline'; readonly generation?: number | null; readonly endpointUrl?: string }
+  >()
 
   constructor(options: EnvironmentRegistryOptions = {}) {
     this.vault = options.vault ?? createPersistentCredentialVault()
@@ -179,6 +234,22 @@ export class EnvironmentRegistry {
     this.allowInsecureLearnedRoutes =
       options.allowInsecureLearnedRoutes ??
       (() => typeof window === 'undefined' || window.location?.protocol !== 'https:')
+    this.allowPinnedTlsRoutes =
+      options.allowPinnedTlsRoutes ?? (() => safeIsTauriRuntime())
+  }
+
+  private collectActivePinnedTlsKeys(): Set<string> {
+    const active = new Set<string>()
+    for (const entry of this.entries.values()) {
+      for (const route of connectionRoutes(entry)) {
+        if (route.profile?.kind !== 'DirectProfile') continue
+        const fp = routeTlsFingerprint(route)
+        if (!fp) continue
+        const key = pinnedTlsProxyCacheKey(route.profile.httpBaseUrl, fp)
+        if (key) active.add(key)
+      }
+    }
+    return active
   }
 
   private getCloudSessionIdentity(): CloudSessionIdentity | null {
@@ -235,6 +306,14 @@ export class EnvironmentRegistry {
     for (const [id, res] of this.resources) resourcesObj[id] = res
     const serverConfigsObj: Record<EnvironmentId, CachedServerConfig> = {}
     for (const [id, cfg] of this.serverConfigs) serverConfigsObj[id] = cfg
+    const removedRelayEnvironmentIds = Array.from(this.removedRelayIds)
+    const hiddenCloudEnvironments = this.cloudEnvironments.filter(
+      (env) =>
+        env.environmentId !== this.primaryLocalEnvironmentId &&
+        !this.platformManagedIds.has(env.environmentId) &&
+        this.removedRelayIds.has(env.environmentId) &&
+        !this.entries.has(env.environmentId),
+    )
 
     this.snapshotCache = {
       // The launch host is derived from the catalog. Opening an entity never writes it.
@@ -248,12 +327,18 @@ export class EnvironmentRegistry {
         : this.discoveryFailed ? 'unavailable' : 'ready',
       cloudRelayUrl: this.cloudSession?.relayUrl ?? DEFAULT_KIVIO_LINK_PUBLIC_URL,
       cloudEnvironments: this.cloudEnvironments,
+      removedRelayEnvironmentIds,
+      hiddenCloudEnvironments,
       weights: weightsObj,
       resources: resourcesObj,
       serverConfigs: serverConfigsObj,
       autoBalanceDrafts: this.autoBalanceDrafts,
     }
     return this.snapshotCache
+  }
+
+  private isDesktopEmbeddedHost(): boolean {
+    return safeIsTauriRuntime() && !this.reusedPrimaryDaemon
   }
 
   isEmbeddedPrimaryLocal(environmentId: EnvironmentId): boolean {
@@ -290,6 +375,9 @@ export class EnvironmentRegistry {
       this.primaryLocalEnvironmentId = envId
       this.reusedPrimaryDaemon = localBootstrap.reusedDaemon
       this.platformManagedIds.add(envId)
+      if (label?.trim()) {
+        this.auth.setClientLabel(label)
+      }
 
       const primaryEntry: ConnectionCatalogEntry = {
         target: {
@@ -355,7 +443,41 @@ export class EnvironmentRegistry {
       if (stored) {
         this.replaceAccount(stored)
         this.discover()
+        void this.reconcileLocalHostCloudBinding()
       }
+    }
+
+    if (safeIsTauriRuntime() && !this.unsubHostKivioLink) {
+      void hostKivioLinkApi
+        .subscribeChanged((snap) => {
+          if (this.disposed) return
+          const nextLabel = snap.label?.trim()
+          if (nextLabel) {
+            this.syncPrimaryLocalLabel(nextLabel)
+          }
+          if (
+            !this.isDesktopEmbeddedHost() ||
+            this.hostUnlinking ||
+            !this.cloudSession ||
+            this.account?.expired
+          ) {
+            return
+          }
+          if (snap.config.userDisabled) return
+          const needsReconcile =
+            !snap.linked ||
+            snap.cloudUserId !== this.cloudSession.user.id ||
+            !snap.config.enabled ||
+            normalizeRelayUrl(snap.config.relayUrl) !== normalizeRelayUrl(this.cloudSession.relayUrl)
+          if (needsReconcile) {
+            void this.reconcileLocalHostCloudBinding()
+          }
+        })
+        .then((unsub) => {
+          if (this.disposed) unsub()
+          else this.unsubHostKivioLink = unsub
+        })
+        .catch(() => {})
     }
 
     if (this.serverConfigHydrations.size > 0) {
@@ -378,6 +500,13 @@ export class EnvironmentRegistry {
   onBrowserSignOut(listener: () => void): () => void {
     this.browserSignOutListeners.add(listener)
     return () => { this.browserSignOutListeners.delete(listener) }
+  }
+
+  onCloudAccountChanged(
+    listener: (info: { readonly removedEnvironmentIds: ReadonlyArray<EnvironmentId> }) => void,
+  ): () => void {
+    this.cloudAccountChangeListeners.add(listener)
+    return () => { this.cloudAccountChangeListeners.delete(listener) }
   }
 
   // The writer already changed credentials and the catalog. Other tabs must
@@ -443,14 +572,27 @@ export class EnvironmentRegistry {
       if (now >= this.lastForegroundProbe && now - this.lastForegroundProbe < 5_000) return
       this.lastForegroundProbe = now
       this.discover()
+      this.ensureCloudEventStream()
+      if (this.networkStatus === 'online') {
+        void this.reconcileLocalHostCloudBinding()
+      }
       this.broadcastWakeup('application-active-probe')
+    } else {
+      this.scheduleDiscoveryTimer()
     }
   }
 
   private handleBrowserNetwork(status: NetworkStatus): void {
     this.networkStatus = status
-    if (status === 'online') this.discover()
-    else clearTimeout(this.discoveryTimer)
+    if (status === 'online') {
+      this.ensureCloudEventStream()
+      this.discover()
+      void this.reconcileLocalHostCloudBinding()
+    } else {
+      clearTimeout(this.discoveryTimer)
+      this.discoveryTimer = undefined
+      this.stopCloudEventStream(false)
+    }
     this.notify()
     for (const sup of this.supervisors.values()) {
       sup.setNetworkStatus(status)
@@ -494,10 +636,12 @@ export class EnvironmentRegistry {
           activeRoute,
           reported,
           allowInsecure: this.allowInsecureLearnedRoutes(),
+          allowPinnedTls: this.allowPinnedTlsRoutes(),
         })
         if (!merged) return null
         const nextEntry = entryWithRoutes(current, merged)
         this.entries.set(envId, nextEntry)
+        void this.auth.releaseUnusedPinnedTlsProxies(this.collectActivePinnedTlsKeys()).catch(() => {})
         this.notify()
         await this.persistCatalog()
         return supervisor === this.supervisors.get(envId) ? this.entries.get(envId) ?? null : null
@@ -709,6 +853,7 @@ export class EnvironmentRegistry {
   async pairDirectEnvironment(input: {
     readonly httpBaseUrl: string
     readonly pairingCode: string
+    readonly tlsFingerprint?: string
     readonly clientLabel?: string
     readonly expectedEnvironmentId?: EnvironmentId
     readonly pairedOverKivioLink?: {
@@ -719,9 +864,11 @@ export class EnvironmentRegistry {
     const expected = input.expectedEnvironmentId && this.supervisors.get(input.expectedEnvironmentId)
     const base = normalizeBaseUrl(input.httpBaseUrl)
     const wsBase = toWebSocketBaseUrl(base)
+    const tlsFingerprint = normalizeTlsFingerprint(input.tlsFingerprint)
     const exchanged = await this.auth.exchangeDirectPairingCode({
       httpBaseUrl: base,
       pairingCode: input.pairingCode,
+      ...(tlsFingerprint ? { tlsFingerprint } : {}),
       clientLabel: input.clientLabel,
       expectedEnvironmentId: input.expectedEnvironmentId,
     })
@@ -743,6 +890,7 @@ export class EnvironmentRegistry {
         label,
         httpBaseUrl: base,
         wsBaseUrl: wsBase,
+        ...(tlsFingerprint ? { tlsFingerprint } : {}),
         ...(input.pairedOverKivioLink ? { pairedOver: 'kivio-link' } : {}),
       },
     }
@@ -877,9 +1025,11 @@ export class EnvironmentRegistry {
     if (session !== this.supervisors.get(environmentId)?.getSession() || currentGen !== this.relayGeneration) {
       throw new DOMException('Pairing target changed', 'AbortError')
     }
+    const tlsFingerprint = routeTlsFingerprint(route)
     return this.pairDirectEnvironment({
       httpBaseUrl: route.profile.httpBaseUrl,
       pairingCode: pairing.code,
+      ...(tlsFingerprint ? { tlsFingerprint } : {}),
       expectedEnvironmentId: environmentId,
       pairedOverKivioLink: {
         generation: currentGen,
@@ -965,6 +1115,7 @@ export class EnvironmentRegistry {
       this.ensureSupervisor(next)
     } else {
       this.entries.delete(id)
+      this.lastCloudPresence.delete(id)
       const supervisor = this.supervisors.get(id)
       this.supervisors.delete(id)
       this.states.delete(id)
@@ -974,16 +1125,30 @@ export class EnvironmentRegistry {
       supervisor?.dispose()
     }
 
-    if (!persistRemoval) return []
+    const removedRoutes = connectionRoutes(entry).filter(
+      (route) => !remaining.some((kept) => kept.target === route.target),
+    )
+    const removedHadPinnedTls = removedRoutes.some((route) => routeTlsFingerprint(route) !== undefined)
+
+    if (!persistRemoval) {
+      if (removedHadPinnedTls) {
+        void this.auth.releaseUnusedPinnedTlsProxies(this.collectActivePinnedTlsKeys()).catch(() => {})
+      }
+      return []
+    }
     const pending: Promise<void>[] = []
-    for (const { target } of connectionRoutes(entry)) {
-      if (remaining.some(route => route.target === target)) continue
+    for (const { target } of removedRoutes) {
       if (target.kind === 'Ssh') {
         pending.push(desktopSshEnvironmentApi.disconnect(target.connectionId).then(() => {}, () => {}))
       }
       if (target.kind === 'Direct' || target.kind === 'Ssh') {
         pending.push(this.vault.removeDirect(target.connectionId))
       }
+    }
+    if (removedHadPinnedTls) {
+      pending.push(
+        this.auth.releaseUnusedPinnedTlsProxies(this.collectActivePinnedTlsKeys()).catch(() => {}),
+      )
     }
     if (!remaining.some(route => route.target.kind === 'KivioLink')) {
       pending.push(this.vault.removeRelayToken(id))
@@ -1034,18 +1199,214 @@ export class EnvironmentRegistry {
 
   // ---- Kivio Link Cloud Account & Auto-Adoption ----
 
+  private discoveryPollIntervalMs(): number {
+    const background = typeof document !== 'undefined' && document.hidden
+    if (this.cloudEventsConnected) {
+      return background
+        ? CLOUD_DISCOVERY_SSE_FALLBACK_BACKGROUND_MS
+        : CLOUD_DISCOVERY_SSE_FALLBACK_FOREGROUND_MS
+    }
+    return background
+      ? CLOUD_DISCOVERY_POLL_BACKGROUND_MS
+      : CLOUD_DISCOVERY_POLL_FOREGROUND_MS
+  }
+
+  private scheduleDiscoveryTimer(): void {
+    clearTimeout(this.discoveryTimer)
+    this.discoveryTimer = undefined
+    if (
+      this.disposed ||
+      !this.account ||
+      this.account.expired ||
+      this.networkStatus === 'offline' ||
+      this.discovering
+    ) {
+      return
+    }
+    this.discoveryTimer = setTimeout(this.discover, this.discoveryPollIntervalMs())
+  }
+
+  private stopCloudEventStream(resetUnsupported = false): void {
+    clearTimeout(this.cloudEventsRetryTimer)
+    this.cloudEventsRetryTimer = undefined
+    clearTimeout(this.cloudEventsDebounceTimer)
+    this.cloudEventsDebounceTimer = undefined
+    this.discoveryPendingAfterInFlight = false
+    if (this.cloudEventsAbort) {
+      this.cloudEventsAbort.abort()
+      this.cloudEventsAbort = null
+    }
+    this.cloudEventsConnected = false
+    this.cloudEventsFailures = 0
+    if (resetUnsupported) {
+      this.cloudEventsUnsupported = false
+    }
+  }
+
+  private scheduleCoalescedDiscovery(): void {
+    if (
+      this.disposed ||
+      !this.account ||
+      this.account.expired ||
+      this.networkStatus === 'offline'
+    ) {
+      return
+    }
+    clearTimeout(this.cloudEventsDebounceTimer)
+    this.cloudEventsDebounceTimer = setTimeout(() => {
+      this.cloudEventsDebounceTimer = undefined
+      if (
+        this.disposed ||
+        !this.account ||
+        this.account.expired ||
+        this.networkStatus === 'offline'
+      ) {
+        return
+      }
+      if (this.discovering) {
+        this.discoveryPendingAfterInFlight = true
+        return
+      }
+      this.discover()
+    }, CLOUD_EVENTS_DEBOUNCE_MS)
+  }
+
+  private scheduleCloudEventsReconnect(
+    generation: number,
+    session: LinkCredentials,
+    minDelayMs?: number,
+  ): void {
+    if (
+      this.disposed ||
+      this.cloudEventsUnsupported ||
+      generation !== this.relayGeneration ||
+      session !== this.cloudSession ||
+      this.networkStatus === 'offline' ||
+      this.account?.expired
+    ) {
+      return
+    }
+    const stepIndex = Math.min(this.cloudEventsFailures, CLOUD_EVENTS_BACKOFF_STEPS_MS.length - 1)
+    const baseDelayMs = CLOUD_EVENTS_BACKOFF_STEPS_MS[stepIndex]!
+    this.cloudEventsFailures += 1
+    const jitteredDelayMs = Math.round(baseDelayMs * (0.8 + Math.random() * 0.4))
+    const delayMs =
+      minDelayMs !== undefined && Number.isFinite(minDelayMs) && minDelayMs > 0
+        ? Math.max(jitteredDelayMs, Math.round(minDelayMs))
+        : jitteredDelayMs
+    clearTimeout(this.cloudEventsRetryTimer)
+    this.cloudEventsRetryTimer = setTimeout(() => {
+      this.cloudEventsRetryTimer = undefined
+      if (
+        this.disposed ||
+        generation !== this.relayGeneration ||
+        session !== this.cloudSession ||
+        this.networkStatus === 'offline' ||
+        this.account?.expired
+      ) {
+        return
+      }
+      this.ensureCloudEventStream()
+    }, delayMs)
+  }
+
+  private ensureCloudEventStream(): void {
+    if (
+      this.disposed ||
+      !this.account ||
+      this.account.expired ||
+      this.networkStatus === 'offline' ||
+      this.cloudEventsUnsupported ||
+      this.cloudEventsAbort !== null ||
+      this.cloudEventsRetryTimer !== undefined
+    ) {
+      return
+    }
+    const generation = this.relayGeneration
+    const session = this.cloudSession
+    if (!session?.accessToken) return
+
+    const abort = new AbortController()
+    this.cloudEventsAbort = abort
+    const isStillCurrent = () =>
+      !this.disposed &&
+      !abort.signal.aborted &&
+      generation === this.relayGeneration &&
+      session === this.cloudSession &&
+      this.networkStatus !== 'offline' &&
+      !this.account?.expired
+
+    void (async () => {
+      try {
+        await this.withCloudAccess((accessToken) =>
+          kivioLinkCloudApi.watchEnvironmentEvents(
+            {
+              relayUrl: session.relayUrl,
+              accessToken,
+              onEvent: (event) => {
+                if (!isStillCurrent()) return
+                if (event.type === 'connected') {
+                  this.cloudEventsConnected = true
+                  this.cloudEventsFailures = 0
+                  this.scheduleDiscoveryTimer()
+                } else if (event.type === 'directory_changed') {
+                  this.scheduleCoalescedDiscovery()
+                }
+              },
+            },
+            abort.signal,
+          ),
+        )
+        if (this.cloudEventsAbort === abort) {
+          this.cloudEventsAbort = null
+        }
+        if (!isStillCurrent()) return
+        const wasConnected = this.cloudEventsConnected
+        this.cloudEventsConnected = false
+        if (wasConnected) this.scheduleDiscoveryTimer()
+        this.scheduleCloudEventsReconnect(generation, session)
+      } catch (error) {
+        if (this.cloudEventsAbort === abort) {
+          this.cloudEventsAbort = null
+        }
+        if (!isStillCurrent()) return
+        const wasConnected = this.cloudEventsConnected
+        this.cloudEventsConnected = false
+        if (
+          error instanceof KivioLinkHttpError &&
+          (error.status === 404 || error.status === 405 || error.status === 501)
+        ) {
+          // Legacy v0.1.0 relay without SSE endpoint: keep standard polling with zero retries.
+          this.cloudEventsUnsupported = true
+          if (wasConnected) this.scheduleDiscoveryTimer()
+          return
+        }
+        if (wasConnected) this.scheduleDiscoveryTimer()
+        const retryAfterMs = error instanceof KivioLinkHttpError ? error.retryAfterMs : undefined
+        this.scheduleCloudEventsReconnect(generation, session, retryAfterMs)
+      }
+    })()
+  }
+
   private replaceAccount(credentials: LinkCredentials | null) {
     clearTimeout(this.discoveryTimer)
+    this.discoveryTimer = undefined
     this.discovering = false
     this.discoveryFailed = false
+    this.stopCloudEventStream(true)
     const generation = this.relayGeneration
     this.account = credentials ? new LinkSession(credentials,
       () => generation === this.relayGeneration && !this.disposed,
       () => {
         clearTimeout(this.discoveryTimer)
+        this.discoveryTimer = undefined
+        this.stopCloudEventStream(false)
         this.notify()
       },
     ) : null
+    if (this.account && !this.disposed && this.networkStatus !== 'offline') {
+      this.ensureCloudEventStream()
+    }
   }
 
   withCloudAccess<T>(operation: (token: string) => Promise<T>): Promise<T> {
@@ -1059,6 +1420,135 @@ export class EnvironmentRegistry {
     void this.refreshCloudEnvironments().catch(() => {})
   }
 
+  syncPrimaryLocalLabel(label: string | null | undefined): void {
+    const nextLabel = label?.trim()
+    if (!nextLabel || this.disposed) return
+    this.auth.setClientLabel(nextLabel)
+    if (!this.primaryLocalEnvironmentId) return
+    const primary = this.entries.get(this.primaryLocalEnvironmentId)
+    if (primary && primary.target.label !== nextLabel) {
+      const updated = entryWithLabel(primary, nextLabel)
+      this.entries.set(this.primaryLocalEnvironmentId, updated)
+      this.supervisors.get(this.primaryLocalEnvironmentId)?.updateEntry(updated)
+      this.notify()
+    }
+  }
+
+  private enqueueHostBinding<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.hostBindingQueue.then(task, task)
+    this.hostBindingQueue = run.then(
+      () => {},
+      () => {},
+    )
+    return run
+  }
+
+  reconcileLocalHostCloudBinding(options?: { readonly force?: boolean }): Promise<void> {
+    if (
+      this.disposed ||
+      !this.isDesktopEmbeddedHost() ||
+      !this.cloudSession?.accessToken ||
+      this.account?.expired
+    ) {
+      return Promise.resolve()
+    }
+    const generation = this.relayGeneration
+    const session = this.cloudSession
+    const force = options?.force === true
+    if (
+      this.hostReconcileInFlight &&
+      this.hostReconcileInFlight.generation === generation &&
+      this.hostReconcileInFlight.session === session &&
+      (!force || this.hostReconcileInFlight.forced)
+    ) {
+      return this.hostReconcileInFlight.promise
+    }
+    if (!force && Date.now() < this.hostReconcileBackoffUntil) {
+      return Promise.resolve()
+    }
+    const run = this.enqueueHostBinding(async () => {
+      if (
+        this.disposed ||
+        generation !== this.relayGeneration ||
+        this.cloudSession !== session ||
+        this.account?.expired
+      ) {
+        return
+      }
+      if (!force && Date.now() < this.hostReconcileBackoffUntil) {
+        return
+      }
+      let hostSnap
+      try {
+        hostSnap = await hostKivioLinkApi.snapshot()
+      } catch {
+        return
+      }
+      if (
+        this.disposed ||
+        generation !== this.relayGeneration ||
+        this.cloudSession !== session ||
+        this.account?.expired
+      ) {
+        return
+      }
+      if (hostSnap.config.userDisabled) {
+        this.hostReconcileFailures = 0
+        this.hostReconcileBackoffUntil = 0
+        return
+      }
+      const needsReconcile =
+        !hostSnap.linked ||
+        hostSnap.cloudUserId !== session.user.id ||
+        !hostSnap.config.enabled ||
+        normalizeRelayUrl(hostSnap.config.relayUrl) !== normalizeRelayUrl(session.relayUrl)
+      if (!needsReconcile) {
+        this.hostReconcileFailures = 0
+        this.hostReconcileBackoffUntil = 0
+        return
+      }
+      try {
+        await this.withCloudAccess((token) =>
+          hostKivioLinkApi.update({
+            enabled: true,
+            relayUrl: session.relayUrl,
+            cloudToken: token,
+            cloudEmail: session.user.email,
+          }),
+        )
+        this.hostReconcileFailures = 0
+        this.hostReconcileBackoffUntil = 0
+        if (
+          !this.disposed &&
+          generation === this.relayGeneration &&
+          this.cloudSession === session
+        ) {
+          void this.refreshCloudEnvironments().catch(() => {})
+        }
+      } catch (err) {
+        if (generation !== this.relayGeneration || this.cloudSession !== session) return
+        const msg = err instanceof Error ? err.message : String(err)
+        const isMismatch =
+          (err instanceof KivioLinkHttpError &&
+            (err.status === 409 ||
+              err.code === 'account_mismatch' ||
+              err.reason === 'account_mismatch')) ||
+          /409|account_mismatch/i.test(msg)
+        this.hostReconcileFailures += 1
+        const delayMs = isMismatch
+          ? 300_000
+          : Math.min(300_000, 15_000 * 2 ** (this.hostReconcileFailures - 1))
+        this.hostReconcileBackoffUntil = Date.now() + delayMs
+      }
+    }).finally(() => {
+      if (this.hostReconcileInFlight?.promise === run) {
+        this.hostReconcileInFlight = null
+      }
+    })
+    this.hostReconcileInFlight = { generation, session, forced: force, promise: run }
+    return run
+  }
+
   async setCloudSession(input: {
     readonly user: KivioLinkCloudUser
     readonly accessToken: string
@@ -1070,9 +1560,51 @@ export class EnvironmentRegistry {
     if (this.disposed) throw new DOMException('Registry disposed', 'AbortError')
     const previous = this.cloudSession
     const generation = ++this.relayGeneration
-    const cleanup = previous && (previous.user.id !== input.user.id || previous.relayUrl !== relayUrl)
-      ? this.detachCloud()
-      : []
+    const accountChanged = Boolean(
+      previous &&
+        (previous.user.id !== input.user.id ||
+          normalizeRelayUrl(previous.relayUrl) !== normalizeRelayUrl(relayUrl)),
+    )
+    const coldSignIn = !previous
+
+    if (accountChanged && previous && this.isDesktopEmbeddedHost()) {
+      await this.enqueueHostBinding(async () => {
+        this.hostUnlinking = true
+        try {
+          const hostSnap = await hostKivioLinkApi.snapshot()
+          if (
+            !this.disposed &&
+            generation === this.relayGeneration &&
+            hostSnap.linked &&
+            (!hostSnap.cloudUserId || hostSnap.cloudUserId === previous.user.id)
+          ) {
+            await hostKivioLinkApi
+              .update({
+                unlink: true,
+                cloudToken: previous.accessToken,
+                expectedCloudUserId: previous.user.id,
+              })
+              .catch(() => {})
+          }
+        } catch {
+          // Offline or expired previous token must never block switching accounts.
+        } finally {
+          this.hostUnlinking = false
+        }
+      })
+      if (this.disposed || generation !== this.relayGeneration) {
+        throw new DOMException('Account changed', 'AbortError')
+      }
+    }
+
+    let cleanup: Promise<void>[] = []
+    if (accountChanged) {
+      cleanup = this.detachCloud()
+    } else if (coldSignIn && this.removedRelayIds.size > 0) {
+      this.removedRelayIds.clear()
+      cleanup.push(this.persistCatalog())
+    }
+
     const next = {
       user: input.user,
       loginId: crypto.randomUUID(),
@@ -1086,11 +1618,74 @@ export class EnvironmentRegistry {
       this.writeCloud(() => clientPrivateStoreWrite('cloud_session', JSON.stringify(next))),
     ])
     if (generation !== this.relayGeneration) throw new DOMException('Account changed', 'AbortError')
+    this.hostReconcileFailures = 0
+    this.hostReconcileBackoffUntil = 0
     this.replaceAccount(next)
     this.notify()
     this.broadcastWakeup('credentials-changed')
-    await this.refreshCloudEnvironments()
+    try {
+      await this.refreshCloudEnvironments()
+    } catch {
+      // Transient discovery errors set cloudStatus = 'unavailable' and retry on the 15s timer
+      // without surfacing a false sign-in failure after cloud_session has already succeeded.
+    }
+    if (this.disposed || generation !== this.relayGeneration) {
+      throw new DOMException('Account changed', 'AbortError')
+    }
+    await this.reconcileLocalHostCloudBinding({ force: true })
     return input.user
+  }
+
+  async switchLocalHostToCurrentAccount(): Promise<KivioLinkHostSnapshot | null> {
+    if (
+      this.disposed ||
+      !this.isDesktopEmbeddedHost() ||
+      !this.cloudSession ||
+      this.account?.expired
+    ) {
+      return null
+    }
+    const generation = this.relayGeneration
+    const session = this.cloudSession
+    const updated = await this.enqueueHostBinding(async () => {
+      if (
+        this.disposed ||
+        generation !== this.relayGeneration ||
+        this.cloudSession !== session ||
+        this.account?.expired
+      ) {
+        return null
+      }
+      this.hostUnlinking = true
+      try {
+        await hostKivioLinkApi.update({ unlink: true, cloudToken: null })
+        if (
+          this.disposed ||
+          generation !== this.relayGeneration ||
+          this.cloudSession !== session ||
+          this.account?.expired
+        ) {
+          return null
+        }
+        const nextSnap = await this.withCloudAccess((token) =>
+          hostKivioLinkApi.update({
+            enabled: true,
+            relayUrl: session.relayUrl,
+            cloudToken: token,
+            cloudEmail: session.user.email,
+          }),
+        )
+        this.hostReconcileFailures = 0
+        this.hostReconcileBackoffUntil = 0
+        return nextSnap
+      } finally {
+        this.hostUnlinking = false
+      }
+    })
+    if (updated && !this.disposed && generation === this.relayGeneration && this.cloudSession === session) {
+      await this.refreshCloudEnvironments().catch(() => {})
+    }
+    return updated
   }
 
   async signInKivioLink(input: {
@@ -1120,6 +1715,7 @@ export class EnvironmentRegistry {
     return this.setCloudSession({
       user: authRes.user,
       accessToken: authRes.accessToken,
+      ...(authRes.refreshToken ? { refreshToken: authRes.refreshToken } : {}),
       relayUrl,
       expiresAt: authRes.expiresAt,
     })
@@ -1128,14 +1724,44 @@ export class EnvironmentRegistry {
   private detachCloud(): Promise<void>[] {
     this.replaceAccount(null)
     this.cloudEnvironments = []
+    this.lastCloudPresence.clear()
     this.removedRelayIds.clear()
+    this.hostReconcileFailures = 0
+    this.hostReconcileBackoffUntil = 0
     const cleanup: Promise<void>[] = []
+    const removedKivioLinkIds: EnvironmentId[] = []
     for (const [id, entry] of this.entries) {
       if (this.platformManagedIds.has(id)) continue
       const routes = connectionRoutes(entry)
       const remaining = routesAfterSignOut(routes)
       if (remaining.length !== routes.length) {
+        removedKivioLinkIds.push(id)
         cleanup.push(...this.detachRoutes(entry, remaining))
+      }
+    }
+    for (const hook of globalCloudAccountResetHooks) {
+      try {
+        hook()
+      } catch {
+        // Never allow a subscriber error to interrupt account detach
+      }
+    }
+    for (const listener of this.cloudAccountChangeListeners) {
+      try {
+        listener({ removedEnvironmentIds: removedKivioLinkIds })
+      } catch {
+        // Never allow a subscriber error to interrupt account detach
+      }
+    }
+    if (this.isDesktopEmbeddedHost() && removedKivioLinkIds.length > 0) {
+      for (const envId of removedKivioLinkIds) {
+        cleanup.push(
+          invokeEmbedded(this, 'kivio_peer_settings', {
+            action: { action: 'unlink', environment_id: envId },
+          })
+            .then(() => {})
+            .catch(() => {}),
+        )
       }
     }
     this.notify()
@@ -1144,10 +1770,40 @@ export class EnvironmentRegistry {
   }
 
   async signOutKivioLink(): Promise<void> {
+    const previous = this.cloudSession
     this.relayGeneration++
+    const hostUnlinkTask =
+      previous && this.isDesktopEmbeddedHost()
+        ? this.enqueueHostBinding(async () => {
+            this.hostUnlinking = true
+            try {
+              const hostSnap = await hostKivioLinkApi.snapshot()
+              if (
+                hostSnap.linked &&
+                (!hostSnap.cloudUserId || hostSnap.cloudUserId === previous.user.id)
+              ) {
+                await hostKivioLinkApi
+                  .update({
+                    unlink: true,
+                    cloudToken: previous.accessToken,
+                    expectedCloudUserId: previous.user.id,
+                  })
+                  .catch(() => {})
+              }
+            } catch {
+              // Best-effort local host unlink on sign-out
+            } finally {
+              this.hostUnlinking = false
+            }
+          })
+        : Promise.resolve()
     const cleanup = this.detachCloud()
     this.broadcastWakeup('credentials-changed')
-    await Promise.all([...cleanup, this.writeCloud(() => clientPrivateStoreWrite('cloud_session', null))])
+    await Promise.all([
+      hostUnlinkTask,
+      ...cleanup,
+      this.writeCloud(() => clientPrivateStoreWrite('cloud_session', null)),
+    ])
   }
 
   /** End this browser's Remote Web sessions. Local removal and server
@@ -1194,7 +1850,9 @@ export class EnvironmentRegistry {
     const current = () =>
       generation === this.relayGeneration && session === this.cloudSession && refresh === this.cloudRefresh
     clearTimeout(this.discoveryTimer)
+    this.discoveryTimer = undefined
     this.discovering = true
+    this.discoveryPendingAfterInFlight = false
     let listed
     try {
       listed = await this.withCloudAccess(accessToken => kivioLinkCloudApi.listEnvironments({
@@ -1209,14 +1867,17 @@ export class EnvironmentRegistry {
     } finally {
       if (current()) {
         this.discovering = false
-        if (this.networkStatus !== 'offline' && !this.account?.expired) {
-          const background = typeof document !== 'undefined' && document.hidden
-          this.discoveryTimer = setTimeout(this.discover, background ? 60_000 : 15_000)
+        if (this.discoveryPendingAfterInFlight) {
+          this.discoveryPendingAfterInFlight = false
+          if (this.networkStatus !== 'offline' && !this.account?.expired && !this.disposed) {
+            queueMicrotask(this.discover)
+          }
+        } else {
+          this.scheduleDiscoveryTimer()
         }
       }
     }
     if (!current()) return []
-    const offlineHosts = new Set(this.cloudEnvironments.filter(env => env.status === 'offline').map(env => env.environmentId))
     this.cloudEnvironments = listed
 
     let changed = false
@@ -1232,39 +1893,68 @@ export class EnvironmentRegistry {
       cleanup.push(...this.detachRoutes(entry, remaining))
       changed = true
     }
+    for (const id of [...this.lastCloudPresence.keys()]) {
+      if (!registered.has(id)) this.lastCloudPresence.delete(id)
+    }
     for (const cloudEnv of listed) {
       if (this.platformManagedIds.has(cloudEnv.environmentId)) continue
       if (this.removedRelayIds.has(cloudEnv.environmentId)) continue
+      const prevPresence = this.lastCloudPresence.get(cloudEnv.environmentId)
+      const endpointUrl = cloudEnv.endpoint?.httpBaseUrl
+      const envGeneration = cloudEnv.generation ?? null
+      this.lastCloudPresence.set(cloudEnv.environmentId, {
+        status: cloudEnv.status,
+        generation: envGeneration,
+        endpointUrl,
+      })
       if (this.entries.has(cloudEnv.environmentId)) {
         const existing = this.entries.get(cloudEnv.environmentId)!
         const supervisor = this.supervisors.get(cloudEnv.environmentId)
-        if (existing.enabled && cloudEnv.status === 'online' && offlineHosts.has(cloudEnv.environmentId) &&
-          supervisor?.getState().phase === 'backoff' && connectionRoutes(existing).some(r => r.target.kind === 'KivioLink')) {
-          supervisor.retryNow()
+        const presenceAdvanced =
+          cloudEnv.status === 'online' &&
+          (prevPresence?.status !== 'online' ||
+            (envGeneration != null &&
+              prevPresence?.generation != null &&
+              envGeneration !== prevPresence.generation) ||
+            (Boolean(endpointUrl) &&
+              Boolean(prevPresence?.endpointUrl) &&
+              endpointUrl !== prevPresence.endpointUrl))
+        const supState = supervisor?.getState()
+        const canWake =
+          supState?.phase === 'backoff' ||
+          (supState?.phase === 'blocked' &&
+            supState.lastFailure?._tag === 'ConnectionBlockedError' &&
+            supState.lastFailure.failureCause === 'not_linked')
+        if (
+          existing.enabled &&
+          presenceAdvanced &&
+          canWake &&
+          connectionRoutes(existing).some(r => r.target.kind === 'KivioLink')
+        ) {
+          supervisor?.retryNow()
         }
         const machine = cloudEnv.descriptor?.platform?.machine || existing.machine
         const alwaysOn = cloudEnv.descriptor?.alwaysOn === undefined
           ? existing.alwaysOn : cloudEnv.descriptor.alwaysOn ?? undefined
-        if (existing.alwaysOn !== alwaysOn || existing.machine !== machine) {
-          this.entries.set(cloudEnv.environmentId, { ...existing, machine, alwaysOn })
+        const nextLabel =
+          hasKivioLinkRoute(existing) && cloudEnv.label?.trim()
+            ? cloudEnv.label.trim()
+            : existing.target.label
+        if (
+          existing.alwaysOn !== alwaysOn ||
+          existing.machine !== machine ||
+          existing.target.label !== nextLabel
+        ) {
+          const updated = { ...entryWithLabel(existing, nextLabel), machine, alwaysOn }
+          this.entries.set(cloudEnv.environmentId, updated)
+          supervisor?.updateEntry(updated)
           changed = true
         }
         continue
       }
-      const adopted: ConnectionCatalogEntry = {
-        target: {
-          kind: 'KivioLink',
-          environmentId: cloudEnv.environmentId,
-          label: cloudEnv.label || cloudEnv.environmentId,
-        },
-        profile: null,
-        enabled: true,
-        machine: cloudEnv.descriptor?.platform?.machine ?? undefined,
-        alwaysOn: cloudEnv.descriptor?.alwaysOn ?? undefined,
+      if (this.adoptCloudEnvironmentFromMemory(cloudEnv)) {
+        changed = true
       }
-      this.entries.set(cloudEnv.environmentId, adopted)
-      this.ensureSupervisor(adopted)
-      changed = true
     }
 
     this.notify()
@@ -1272,9 +1962,52 @@ export class EnvironmentRegistry {
     return current() ? listed : []
   }
 
+  private adoptCloudEnvironmentFromMemory(cloudEnv: KivioLinkCloudEnvironment): boolean {
+    if (this.platformManagedIds.has(cloudEnv.environmentId) || this.entries.has(cloudEnv.environmentId)) {
+      return false
+    }
+    const adopted: ConnectionCatalogEntry = {
+      target: {
+        kind: 'KivioLink',
+        environmentId: cloudEnv.environmentId,
+        label: cloudEnv.label || cloudEnv.environmentId,
+      },
+      profile: null,
+      enabled: true,
+      machine: cloudEnv.descriptor?.platform?.machine ?? undefined,
+      alwaysOn: cloudEnv.descriptor?.alwaysOn ?? undefined,
+    }
+    this.entries.set(cloudEnv.environmentId, adopted)
+    this.ensureSupervisor(adopted)
+    return true
+  }
+
   async adoptRemovedCloudEnvironment(environmentId: EnvironmentId): Promise<void> {
-    this.removedRelayIds.delete(environmentId)
-    await this.refreshCloudEnvironments()
+    const wasRemoved = this.removedRelayIds.delete(environmentId)
+    const cached = this.cloudEnvironments.find((env) => env.environmentId === environmentId)
+    let changed = wasRemoved
+    if (cached && this.adoptCloudEnvironmentFromMemory(cached)) {
+      changed = true
+    }
+    if (changed) {
+      await this.persistCatalog()
+    }
+    this.notify()
+    await this.refreshCloudEnvironments().catch(() => {})
+  }
+
+  async adoptAllRemovedCloudEnvironments(): Promise<void> {
+    if (this.removedRelayIds.size === 0) return
+    const restoredIds = new Set(this.removedRelayIds)
+    this.removedRelayIds.clear()
+    for (const env of this.cloudEnvironments) {
+      if (restoredIds.has(env.environmentId)) {
+        this.adoptCloudEnvironmentFromMemory(env)
+      }
+    }
+    await this.persistCatalog()
+    this.notify()
+    await this.refreshCloudEnvironments().catch(() => {})
   }
 
   async addCloudRoute(environmentId: EnvironmentId): Promise<void> {
@@ -1364,7 +2097,9 @@ export class EnvironmentRegistry {
     this.disposed = true
     this.relayGeneration++
     this.replaceAccount(null)
+    void this.auth.releaseAllPinnedTlsProxies().catch(() => {})
     this.cloudEnvironments = []
+    this.lastCloudPresence.clear()
     this.entries.clear()
     this.resources.clear()
     if (forgetCache) {
@@ -1395,6 +2130,9 @@ export class EnvironmentRegistry {
     this.states.clear()
     this.listeners.clear()
     this.browserSignOutListeners.clear()
+    this.cloudAccountChangeListeners.clear()
+    this.unsubHostKivioLink?.()
+    this.unsubHostKivioLink = undefined
   }
 }
 

@@ -1269,7 +1269,9 @@ mod tests {
         assert!(!windows_uses_native_dwm_frame_for_build(
             WINDOWS_11_MIN_BUILD - 1
         ));
-        assert!(windows_uses_native_dwm_frame_for_build(WINDOWS_11_MIN_BUILD));
+        assert!(windows_uses_native_dwm_frame_for_build(
+            WINDOWS_11_MIN_BUILD
+        ));
         assert!(windows_uses_native_dwm_frame_for_build(26100));
         // Real host query via RtlGetVersion should succeed with a non-zero build number.
         assert!(windows_build_number() > 0);

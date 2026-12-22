@@ -7,7 +7,8 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State,
+    ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path as AxumPath, Query, Request,
+    State,
 };
 use axum::http::{
     header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
@@ -83,15 +84,33 @@ const SANDBOX_ASSET_CSP: &str = concat!(
 const FALLBACK_PAGE: &str = "<!doctype html><html><head><title>Kivio Remote Access</title></head>\
     <body><p>The Kivio frontend is unavailable on the host. Build the frontend before compiling the server.</p></body></html>";
 
+/// Marker extension injected on requests entering through the companion
+/// zero-config LAN Pinned-TLS listener (`0.0.0.0:<tls_port>`).
+#[derive(Clone, Copy, Debug)]
+pub struct DirectTlsConnection;
+
 struct ServerState {
     gateway: Arc<RemoteWebGateway>,
     backend: Arc<dyn RemoteBackend>,
     static_root: Option<PathBuf>,
     local_addr: Option<SocketAddr>,
+    is_direct_tls: bool,
     host_name: String,
     shutdown: CancellationToken,
     sockets: TaskTracker,
     vite: Option<(DevViteConfig, reqwest::Client)>,
+}
+
+impl ServerState {
+    /// Returns the HTTP listener's bound address (never the companion TLS listener's address)
+    /// for descriptor endpoint resolution and Tailscale Serve port probing.
+    fn http_bound_addr(&self) -> Option<SocketAddr> {
+        if self.is_direct_tls {
+            self.gateway.bound_addr()
+        } else {
+            self.gateway.bound_addr().or(self.local_addr)
+        }
+    }
 }
 
 fn router(state: Arc<ServerState>) -> Router {
@@ -154,13 +173,18 @@ fn router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(
-    listener: TcpListener,
+pub(crate) struct PreparedServer {
+    router: Router,
+    sockets: TaskTracker,
+}
+
+pub(crate) fn prepare_server(
     gateway: Arc<RemoteWebGateway>,
     backend: Arc<dyn RemoteBackend>,
     static_root: Option<PathBuf>,
+    local_addr: Option<SocketAddr>,
     shutdown: CancellationToken,
-) {
+) -> PreparedServer {
     let sockets = TaskTracker::new();
     let vite = backend.dev_vite_config().and_then(|cfg| {
         let client = reqwest::Client::builder()
@@ -172,7 +196,6 @@ pub async fn serve(
             .ok()?;
         Some((cfg, client))
     });
-    let local_addr = listener.local_addr().ok();
     let host_name = super::auth::hostname().trim().to_ascii_lowercase();
     let gateway_for_tunnel = Arc::clone(&gateway);
     let built_router = router(Arc::new(ServerState {
@@ -180,22 +203,101 @@ pub async fn serve(
         backend,
         static_root,
         local_addr,
+        is_direct_tls: false,
         host_name,
-        shutdown: shutdown.clone(),
+        shutdown,
         sockets: sockets.clone(),
         vite,
     }));
 
-    // Attach this Axum router + bound port to KivioLinkHostConnector so reverse-tunnelled
-    // HTTP & WS traffic routes directly into this host!
+    // Attach this Axum router + exact bound address to KivioLinkHostConnector synchronously
+    // so reverse-tunnelled HTTP & WS traffic routes directly into this host immediately and
+    // loopback bindings never fabricate LAN IPs.
+    gateway_for_tunnel.install_connector_session_revoker();
     gateway_for_tunnel
         .kivio_link()
         .connector()
-        .attach_local_server(built_router.clone(), local_addr.map(|a| a.port()));
+        .attach_local_server(built_router.clone(), local_addr);
 
+    PreparedServer {
+        router: built_router,
+        sockets,
+    }
+}
+
+pub(crate) fn prepare_tls_server(
+    gateway: Arc<RemoteWebGateway>,
+    backend: Arc<dyn RemoteBackend>,
+    static_root: Option<PathBuf>,
+    local_addr: Option<SocketAddr>,
+    shutdown: CancellationToken,
+) -> PreparedServer {
+    let sockets = TaskTracker::new();
+    let vite = backend.dev_vite_config().and_then(|cfg| {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(250))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .ok()?;
+        Some((cfg, client))
+    });
+    let host_name = super::auth::hostname().trim().to_ascii_lowercase();
+    let built_router = router(Arc::new(ServerState {
+        gateway,
+        backend,
+        static_root,
+        local_addr,
+        is_direct_tls: true,
+        host_name,
+        shutdown,
+        sockets: sockets.clone(),
+        vite,
+    }))
+    .layer(Extension(DirectTlsConnection));
+
+    PreparedServer {
+        router: built_router,
+        sockets,
+    }
+}
+
+pub(crate) async fn serve_prepared_tls(
+    listener: std::net::TcpListener,
+    rustls_config: axum_server::tls_rustls::RustlsConfig,
+    handle: axum_server::Handle,
+    prepared: PreparedServer,
+    shutdown: CancellationToken,
+) {
+    let PreparedServer { router, sockets } = prepared;
+    let shutdown_handle = handle.clone();
+    let shutdown_watch = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_watch.cancelled().await;
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
+    });
+    if let Err(error) = axum_server::from_tcp_rustls(listener, rustls_config)
+        .handle(handle)
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+    {
+        eprintln!("Remote Web LAN TLS listener stopped: {error}");
+    }
+    shutdown.cancel();
+    sockets.close();
+    sockets.wait().await;
+}
+
+pub(crate) async fn serve_prepared(
+    listener: TcpListener,
+    prepared: PreparedServer,
+    shutdown: CancellationToken,
+) {
+    let PreparedServer { router, sockets } = prepared;
     if let Err(error) = axum::serve(
         listener,
-        built_router.into_make_service_with_connect_info::<SocketAddr>(),
+        router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown.clone().cancelled_owned())
     .await
@@ -206,6 +308,18 @@ pub async fn serve(
     shutdown.cancel();
     sockets.close();
     sockets.wait().await;
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    gateway: Arc<RemoteWebGateway>,
+    backend: Arc<dyn RemoteBackend>,
+    static_root: Option<PathBuf>,
+    shutdown: CancellationToken,
+) {
+    let local_addr = listener.local_addr().ok();
+    let prepared = prepare_server(gateway, backend, static_root, local_addr, shutdown.clone());
+    serve_prepared(listener, prepared, shutdown).await;
 }
 
 impl IntoResponse for ApiError {
@@ -303,6 +417,18 @@ fn oauth_error_response(err: OAuthExchangeError) -> Response {
     }
 }
 
+fn is_direct_tls_parts(parts: &Parts) -> bool {
+    parts.extensions.get::<DirectTlsConnection>().is_some()
+}
+
+fn is_direct_tls_req(req: &Request) -> bool {
+    req.extensions().get::<DirectTlsConnection>().is_some()
+}
+
+fn direct_tls_cookie_web_blocked(is_direct_tls: bool, state: &ServerState) -> bool {
+    is_direct_tls && !state.gateway.lan_cookie_web_allowed()
+}
+
 fn is_trusted_tunnel_parts(parts: &Parts, state: &ServerState) -> bool {
     if parts.extensions.get::<TrustedTunnelExtension>().is_some() {
         return true;
@@ -366,11 +492,22 @@ fn reconstruct_external_url(parts: &Parts, state: &ServerState) -> String {
         return format!("{proto}://{host}{prefix}{request_path}");
     }
 
-    let proto = if parts.uri.scheme_str() == Some("https")
-        || parts
-            .headers
-            .get("x-forwarded-proto")
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
+    let remote_addr = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let trusted_loopback_proxy = remote_addr.is_none_or(|a| a.ip().is_loopback());
+
+    let proto = if is_direct_tls_parts(parts)
+        || parts.uri.scheme_str() == Some("https")
+        || (trusted_loopback_proxy
+            && parts
+                .headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https")))
     {
         "https"
     } else {
@@ -379,12 +516,44 @@ fn reconstruct_external_url(parts: &Parts, state: &ServerState) -> String {
     let default_host = state
         .local_addr
         .map_or_else(|| "127.0.0.1:3773".to_owned(), |a| a.to_string());
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
+    let forwarded_host = trusted_loopback_proxy
+        .then(|| {
+            parts
+                .headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .map(str::trim)
+                .filter(|h| is_valid_syntactic_host_value(h))
+        })
+        .flatten();
+    let host = forwarded_host
+        .or_else(|| {
+            parts
+                .headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+        })
         .unwrap_or(&default_host);
-    format!("{proto}://{host}{request_path}")
+    let prefix = trusted_loopback_proxy
+        .then(|| {
+            parts
+                .headers
+                .get("x-forwarded-prefix")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .and_then(sanitize_forwarded_prefix)
+        })
+        .flatten()
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            request_path != *p
+                && !request_path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .unwrap_or("");
+    format!("{proto}://{host}{prefix}{request_path}")
 }
 
 fn has_explicit_token_auth(headers: &HeaderMap) -> bool {
@@ -412,6 +581,33 @@ fn is_cross_origin_capable_route(path: &str, headers: &HeaderMap, uri: &Uri) -> 
                 .is_some_and(|q| q.split('&').any(|kv| kv.starts_with("ticket="))))
 }
 
+fn is_valid_syntactic_host_value(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('@')
+        && !raw.bytes().any(|b| b.is_ascii_whitespace())
+        && raw.parse::<axum::http::uri::Authority>().is_ok()
+}
+
+fn sanitize_forwarded_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Some("");
+    }
+    if !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn valid_syntactic_host(headers: &HeaderMap) -> bool {
     let mut hosts = headers.get_all(header::HOST).iter();
     let Some(host_header) = hosts.next() else {
@@ -423,14 +619,12 @@ fn valid_syntactic_host(headers: &HeaderMap) -> bool {
     let Ok(raw) = host_header.to_str() else {
         return false;
     };
-    !raw.is_empty()
-        && !raw.contains('@')
-        && !raw.bytes().any(|b| b.is_ascii_whitespace())
-        && raw.parse::<axum::http::uri::Authority>().is_ok()
+    is_valid_syntactic_host_value(raw)
 }
 
-fn secure_cookie(headers: &HeaderMap, uri: &Uri) -> bool {
-    uri.scheme_str() == Some("https")
+fn secure_cookie(headers: &HeaderMap, uri: &Uri, is_direct_tls: bool) -> bool {
+    is_direct_tls
+        || uri.scheme_str() == Some("https")
         || headers
             .get("x-forwarded-proto")
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"https"))
@@ -590,6 +784,23 @@ async fn validate_host_and_cors(
             || path == "/peer/v1"
             || path.starts_with("/peer/v1/")
             || path.starts_with("/hooks/"));
+    let is_direct_tls = is_direct_tls_req(&request);
+    if direct_tls_cookie_web_blocked(is_direct_tls, &state) && !is_options {
+        let allowed_on_kivio_link_tls = path == "/api/v1/health"
+            || path == "/api/v1/descriptor"
+            || path == "/oauth/token"
+            || path == "/api/v1/oauth/token"
+            || path == "/peer/v1"
+            || path.starts_with("/peer/v1/")
+            || path == "/ws/v1"
+            || (path.starts_with("/api/v1/") && path != "/api/v1/auth/login");
+        if !allowed_on_kivio_link_tls {
+            return ApiError::policy_denied(
+                "Browser web console is disabled on the LAN TLS endpoint unless Remote Web LAN mode is enabled",
+            )
+            .into_response();
+        }
+    }
     let trusted_tunnel = is_trusted_tunnel_req(&request, &state);
     let cross_origin_ok = trusted_tunnel
         || is_options
@@ -742,6 +953,13 @@ impl FromRequestParts<Arc<ServerState>> for UnifiedAuth {
                 .map_err(oauth_error_response);
         }
 
+        if direct_tls_cookie_web_blocked(is_direct_tls_parts(parts), state) {
+            return Err(ApiError::policy_denied(
+                "Cookie authentication is disabled on the LAN TLS endpoint unless Remote Web LAN mode is enabled",
+            )
+            .into_response());
+        }
+
         match CookieSession::from_request_parts(parts, state).await {
             Ok(CookieSession(session_id)) => Ok(Self(AuthenticatedEnvironmentSession {
                 session_id,
@@ -783,7 +1001,7 @@ async fn descriptor(State(state): State<Arc<ServerState>>) -> impl IntoResponse 
         .gateway
         .kivio_link()
         .descriptor_service()
-        .descriptor(state.local_addr)
+        .descriptor(state.http_bound_addr())
         .await;
     ([(header::CACHE_CONTROL, "no-store")], Json(desc))
 }
@@ -902,10 +1120,17 @@ struct Login {
 async fn login(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    direct_tls: Option<Extension<DirectTlsConnection>>,
     uri: Uri,
     headers: HeaderMap,
     Json(body): Json<Login>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let is_direct_tls = direct_tls.is_some();
+    if direct_tls_cookie_web_blocked(is_direct_tls, &state) {
+        return Err(ApiError::policy_denied(
+            "Browser cookie login is disabled on the LAN TLS endpoint unless Remote Web LAN mode is enabled",
+        ));
+    }
     let label: String = body
         .device_label
         .as_deref()
@@ -934,7 +1159,7 @@ async fn login(
             session_cookie(
                 &token,
                 SESSION_TTL.num_seconds(),
-                secure_cookie(&headers, &uri),
+                secure_cookie(&headers, &uri, is_direct_tls),
             ),
         )],
         Json(json!({ "ok": true })),
@@ -944,6 +1169,7 @@ async fn login(
 async fn logout(
     State(state): State<Arc<ServerState>>,
     UnifiedAuth(session): UnifiedAuth,
+    direct_tls: Option<Extension<DirectTlsConnection>>,
     uri: Uri,
     headers: HeaderMap,
     _body: Bytes,
@@ -958,7 +1184,7 @@ async fn logout(
     Ok((
         [(
             header::SET_COOKIE,
-            session_cookie("", 0, secure_cookie(&headers, &uri)),
+            session_cookie("", 0, secure_cookie(&headers, &uri, direct_tls.is_some())),
         )],
         Json(json!({ "ok": true })),
     ))
@@ -1797,6 +2023,12 @@ async fn upgrade(
         Err(err) => return oauth_error_response(err),
         Ok(None) => {
             // 2. Fall back to legacy cookie-originated WS ticket (enforces same-origin check).
+            if direct_tls_cookie_web_blocked(is_direct_tls_parts(&parts), &state) {
+                return ApiError::policy_denied(
+                    "Cookie WebSocket tickets are disabled on the LAN TLS endpoint unless Remote Web LAN mode is enabled",
+                )
+                .into_response();
+            }
             if !is_trusted_tunnel_parts(&parts, &state) && !origin_matches_host(&parts.headers) {
                 return forbidden().into_response();
             }
@@ -2240,7 +2472,9 @@ async fn relay(
 ) -> Result<(), ()> {
     let now_ms = Utc::now().timestamp_millis();
     let desc_svc = state.gateway.kivio_link().descriptor_service();
-    let direct_endpoints = desc_svc.resolve_direct_endpoints(state.local_addr).await;
+    let direct_endpoints = desc_svc
+        .resolve_direct_endpoints(state.http_bound_addr())
+        .await;
     send_frame(
         socket,
         ServerFrame::Hello {
@@ -2920,10 +3154,12 @@ mod tests {
     };
     use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+    type MockEventListener = (String, Arc<dyn Fn(Value) + Send + Sync>);
+
     #[derive(Default)]
     struct MockEventBus {
         next_id: u64,
-        listeners: HashMap<u64, (String, Arc<dyn Fn(Value) + Send + Sync>)>,
+        listeners: HashMap<u64, MockEventListener>,
     }
 
     impl MockEventBus {
@@ -4612,5 +4848,480 @@ mod tests {
             .stale_running_conversation_ids()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn reconstruct_external_url_honors_sanitized_forwarded_headers_only_from_loopback_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway =
+            Arc::new(RemoteWebGateway::load_isolated(dir.path().join("remote_web")).unwrap());
+        let backend: Arc<dyn RemoteBackend> = Arc::new(MockRemoteBackend {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(MockEventBus::default())),
+            workspace_watch: false,
+            allowed_roots: Arc::new(Mutex::new(Vec::new())),
+        });
+        let state = ServerState {
+            gateway,
+            backend,
+            static_root: None,
+            local_addr: Some("127.0.0.1:3773".parse().unwrap()),
+            is_direct_tls: false,
+            host_name: "test-host".into(),
+            shutdown: CancellationToken::new(),
+            sockets: TaskTracker::new(),
+            vite: None,
+        };
+
+        let make_parts = |uri: &str,
+                          peer: SocketAddr,
+                          host: &str,
+                          xf_proto: Option<&str>,
+                          xf_host: Option<&str>,
+                          xf_prefix: Option<&str>| {
+            let mut builder = Request::builder().uri(uri).header(header::HOST, host);
+            if let Some(p) = xf_proto {
+                builder = builder.header("x-forwarded-proto", p);
+            }
+            if let Some(h) = xf_host {
+                builder = builder.header("x-forwarded-host", h);
+            }
+            if let Some(pr) = xf_prefix {
+                builder = builder.header("x-forwarded-prefix", pr);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req.into_parts().0
+        };
+
+        let loopback: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let lan_peer: SocketAddr = "192.168.1.42:51234".parse().unwrap();
+
+        // 1. Trusted loopback subpath reverse proxy -> honors x-forwarded-host & x-forwarded-prefix.
+        let parts = make_parts(
+            "/api/v1/rpc",
+            loopback,
+            "127.0.0.1:3773",
+            Some("https"),
+            Some("host.example"),
+            Some("/kivio/"),
+        );
+        assert_eq!(
+            reconstruct_external_url(&parts, &state),
+            "https://host.example/kivio/api/v1/rpc"
+        );
+
+        // 2. Avoid double-prefixing if request path already starts with the forwarded prefix.
+        let already_prefixed = make_parts(
+            "/kivio/api/v1/rpc",
+            loopback,
+            "127.0.0.1:3773",
+            Some("https"),
+            Some("host.example"),
+            Some("/kivio"),
+        );
+        assert_eq!(
+            reconstruct_external_url(&already_prefixed, &state),
+            "https://host.example/kivio/api/v1/rpc"
+        );
+
+        // 3. Rejects unsafe x-forwarded-prefix (traversal/double-slash/query/whitespace) and invalid host.
+        let bad_prefix = make_parts(
+            "/api/v1/rpc",
+            loopback,
+            "127.0.0.1:3773",
+            Some("https"),
+            Some("evil@host.example"),
+            Some("/kivio/../admin"),
+        );
+        assert_eq!(
+            reconstruct_external_url(&bad_prefix, &state),
+            "https://127.0.0.1:3773/api/v1/rpc"
+        );
+
+        // 4. Non-loopback peer cannot spoof x-forwarded-proto, x-forwarded-host, or x-forwarded-prefix.
+        let spoofed_lan = make_parts(
+            "/api/v1/rpc",
+            lan_peer,
+            "192.168.1.10:3773",
+            Some("https"),
+            Some("spoofed.example"),
+            Some("/kivio"),
+        );
+        assert_eq!(
+            reconstruct_external_url(&spoofed_lan, &state),
+            "http://192.168.1.10:3773/api/v1/rpc"
+        );
+
+        // 5. Chained loopback proxies: take the first entry of x-forwarded-proto & x-forwarded-prefix.
+        let chained = make_parts(
+            "/api/v1/rpc",
+            loopback,
+            "127.0.0.1:3773",
+            Some("HTTPS, http"),
+            Some("edge.example, internal.local"),
+            Some("/kivio/, /inner"),
+        );
+        assert_eq!(
+            reconstruct_external_url(&chained, &state),
+            "https://edge.example/kivio/api/v1/rpc"
+        );
+
+        // 6. DirectTlsConnection forces https:// scheme even from a non-loopback peer without X-Forwarded-Proto.
+        let mut direct_tls_req = Request::builder()
+            .uri("/api/v1/rpc")
+            .header(header::HOST, "192.168.1.10:3774")
+            .body(Body::empty())
+            .unwrap();
+        direct_tls_req
+            .extensions_mut()
+            .insert(ConnectInfo(lan_peer));
+        direct_tls_req.extensions_mut().insert(DirectTlsConnection);
+        let direct_tls_parts = direct_tls_req.into_parts().0;
+        assert_eq!(
+            reconstruct_external_url(&direct_tls_parts, &state),
+            "https://192.168.1.10:3774/api/v1/rpc"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_tls_companion_listener_enforces_cookie_boundary_dpop_https_htu_and_pinned_proxy(
+    ) {
+        use crate::kivio_link::crypto::DpopClientKeyPair;
+        use crate::kivio_link::lan_tls::PinnedTlsProxyManager;
+        use crate::kivio_link::ownership::ServerOwnershipGuard;
+        use crate::remote_web::types::{RemoteWebBindMode, RemoteWebConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let gateway = Arc::new(RemoteWebGateway::load_owned(owner, "desktop").unwrap());
+        let backend: Arc<dyn RemoteBackend> = Arc::new(MockRemoteBackend {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(MockEventBus::default())),
+            workspace_watch: false,
+            allowed_roots: Arc::new(Mutex::new(Vec::new())),
+        });
+        gateway.set_backend(backend);
+
+        // 1. Enable Kivio Link while Remote Web stays disabled -> companion LAN TLS listener starts!
+        gateway.ensure_for_kivio_link().await;
+        let tls_addr = gateway
+            .tls_bound_addr()
+            .expect("companion LAN TLS listener must bind when Kivio Link is enabled");
+        let tls_fp = gateway.kivio_link().lan_tls().fingerprint().to_owned();
+        let remote_https_base = format!("https://127.0.0.1:{}", tls_addr.port());
+
+        // Descriptor advertises lanPinnedTls capability and active TLS endpoint.
+        let desc = gateway
+            .kivio_link()
+            .descriptor_service()
+            .descriptor(gateway.bound_addr())
+            .await;
+        assert_eq!(desc.capabilities.get("lanPinnedTls"), Some(&json!(true)));
+        assert_eq!(
+            gateway.kivio_link().descriptor_service().lan_tls_endpoint(),
+            Some((tls_addr.port(), tls_fp.clone()))
+        );
+
+        // 2. Connect Desktop PinnedTlsProxyManager to the real TLS listener & verify multi-window lease reuse.
+        let proxy_mgr = PinnedTlsProxyManager::default();
+        let proxy = proxy_mgr
+            .connect(&remote_https_base, &tls_fp)
+            .await
+            .expect("connect pinned TLS proxy");
+        let proxy_reused = proxy_mgr
+            .connect(&remote_https_base, &tls_fp)
+            .await
+            .expect("reuse pinned TLS proxy");
+        assert_ne!(proxy.proxy_id, proxy_reused.proxy_id);
+        assert_eq!(proxy.local_http_base_url, proxy_reused.local_http_base_url);
+        // Releasing the second window's lease must NOT shut down the shared proxy while `proxy` holds a lease.
+        assert!(proxy_mgr.disconnect(&proxy_reused.proxy_id).await);
+
+        let local_http = Client::builder().no_proxy().build().unwrap();
+
+        // 3. Health & descriptor succeed through the pinned TLS proxy.
+        let health = local_http
+            .get(format!("{}/api/v1/health", proxy.local_http_base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let desc_resp = local_http
+            .get(format!("{}/api/v1/descriptor", proxy.local_http_base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desc_resp.status(), StatusCode::OK);
+        let desc_json: Value = desc_resp.json().await.unwrap();
+        assert_eq!(desc_json["capabilities"]["lanPinnedTls"], true);
+        // CRITICAL: Descriptor served over the companion TLS port (when Remote Web is Loopback/disabled)
+        // must advertise https://...:<tls_port> with tlsFingerprint and NEVER plain http://...:<tls_port>!
+        let tls_port_suffix = format!(":{}/", tls_addr.port());
+        let direct_eps = desc_json["directEndpoints"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for ep in &direct_eps {
+            let http_url = ep["httpBaseUrl"].as_str().unwrap_or("");
+            assert!(
+                !(http_url.starts_with("http://") && http_url.ends_with(&tls_port_suffix)),
+                "companion TLS descriptor must never advertise plain http:// on TLS port: {ep:?}"
+            );
+            if http_url.starts_with("https://") && http_url.ends_with(&tls_port_suffix) {
+                assert_eq!(ep["tlsFingerprint"].as_str(), Some(tls_fp.as_str()));
+            }
+        }
+        if !direct_eps.is_empty() {
+            assert!(
+                direct_eps.iter().any(|ep| {
+                    ep["httpBaseUrl"]
+                        .as_str()
+                        .is_some_and(|u| u.starts_with("https://") && u.ends_with(&tls_port_suffix))
+                        && ep["tlsFingerprint"].as_str() == Some(tls_fp.as_str())
+                }),
+                "companion TLS descriptor should advertise pinned https:// on TLS port when LAN IPs exist: {direct_eps:?}"
+            );
+        }
+
+        // 4. Minimal attack surface when LAN Web Access is off:
+        //    Static UI, browser Cookie login, Cookie-authenticated RPC, and Cookie WS ticket MUST return 403!
+        let ui_res = local_http
+            .get(format!("{}/", proxy.local_http_base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ui_res.status(), StatusCode::FORBIDDEN);
+
+        let master = gateway.reveal_master_token();
+        let login_blocked = local_http
+            .post(format!("{}/api/v1/auth/login", proxy.local_http_base_url))
+            .header("x-remote-client", "1")
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .json(&json!({ "credential": master, "deviceLabel": "Blocked Browser" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_blocked.status(), StatusCode::FORBIDDEN);
+
+        // Even with a valid cookie minted directly on the host, TLS listener rejects Cookie RPC & Cookie WS ticket with 403!
+        let cookie_tok = gateway
+            .login(&master, "Existing Cookie", IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap();
+        let cookie_sid = gateway
+            .verify_session_cookie(&cookie_tok, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap();
+        let cookie_ws_ticket = gateway
+            .issue_cookie_ws_ticket(cookie_sid, Utc::now())
+            .unwrap();
+
+        let cookie_rpc_blocked = local_http
+            .post(format!("{}/api/v1/rpc", proxy.local_http_base_url))
+            .header(header::COOKIE, format!("{COOKIE}={cookie_tok}"))
+            .header("x-remote-client", "1")
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .json(&json!({ "cmd": "get_settings", "args": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_rpc_blocked.status(), StatusCode::FORBIDDEN);
+
+        let ws_cookie_url = format!(
+            "{}/ws/v1?ticket={cookie_ws_ticket}",
+            proxy.local_ws_base_url
+        );
+        let ws_cookie_err = connect_async(ws_cookie_url).await.unwrap_err();
+        match ws_cookie_err {
+            WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+            other => {
+                panic!("expected 403 on cookie WS ticket over Kivio-Link-only TLS, got {other:?}")
+            }
+        }
+
+        // 5. Full ES256 DPoP auth (signed for `https://127.0.0.1:<tls_port>`) + RPC + WS works end-to-end through PinnedTlsProxyManager!
+        let dpop_key = DpopClientKeyPair::generate().unwrap();
+        let now_s = Utc::now().timestamp();
+        let pairing = gateway.create_pairing(None).unwrap();
+        let token_htu = format!("{remote_https_base}/oauth/token");
+        let token_proof = dpop_key
+            .sign_proof("POST", &token_htu, now_s, None, None)
+            .unwrap();
+        let tok_res = local_http
+            .post(format!("{}/oauth/token", proxy.local_http_base_url))
+            .header("dpop", token_proof)
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .json(&json!({
+                "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subjectToken": pairing.code,
+                "clientLabel": "Desktop Pinned TLS Client"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        assert_eq!(
+            tok_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost"),
+            "proxy must reflect local WebView Origin in CORS header"
+        );
+        let tok_json: Value = tok_res.json().await.unwrap();
+        let access_token = tok_json["access_token"].as_str().unwrap().to_owned();
+
+        // DPoP RPC through proxy -> succeeds!
+        let rpc_htu = format!("{remote_https_base}/api/v1/rpc");
+        let rpc_proof = dpop_key
+            .sign_proof("POST", &rpc_htu, now_s, None, Some(&access_token))
+            .unwrap();
+        let rpc_res = local_http
+            .post(format!("{}/api/v1/rpc", proxy.local_http_base_url))
+            .header(header::AUTHORIZATION, format!("DPoP {access_token}"))
+            .header("dpop", rpc_proof)
+            .json(&json!({ "cmd": "get_settings", "args": { "echo": "pinned-ok" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rpc_res.status(), StatusCode::OK);
+        let rpc_body: Value = rpc_res.json().await.unwrap();
+        assert_eq!(rpc_body["echo"], "pinned-ok");
+
+        // DPoP WS ticket + WebSocket upgrade through proxy -> receives `hello` frame!
+        let ticket_htu = format!("{remote_https_base}/api/v1/auth/ws-ticket");
+        let ticket_proof = dpop_key
+            .sign_proof("POST", &ticket_htu, now_s, None, Some(&access_token))
+            .unwrap();
+        let ticket_res = local_http
+            .post(format!(
+                "{}/api/v1/auth/ws-ticket",
+                proxy.local_http_base_url
+            ))
+            .header(header::AUTHORIZATION, format!("DPoP {access_token}"))
+            .header("dpop", ticket_proof)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket_res.status(), StatusCode::OK);
+        let ticket_json: Value = ticket_res.json().await.unwrap();
+        let ws_ticket = ticket_json["ticket"].as_str().unwrap();
+
+        let ws_htu = format!("{remote_https_base}/ws/v1");
+        let ws_proof = dpop_key
+            .sign_proof("GET", &ws_htu, now_s, None, None)
+            .unwrap();
+        let ws_url = format!(
+            "{}/ws/v1?ticket={ws_ticket}&dpop={ws_proof}",
+            proxy.local_ws_base_url
+        );
+        let (mut ws, _) = connect_async(ws_url)
+            .await
+            .expect("pinned TLS WebSocket upgrade must succeed");
+        let first = ws.next().await.unwrap().unwrap();
+        let hello_text = first.into_text().unwrap();
+        let hello_json: Value = serde_json::from_str(&hello_text).unwrap();
+        assert_eq!(hello_json["type"], "hello");
+        assert_eq!(hello_json["sessionTier"], "owner_full_device");
+        let _ = ws.close(None).await;
+
+        // 6. Wrong fingerprint proxy fails closed (502 Bad Gateway).
+        let wrong_fp = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let bad_proxy = proxy_mgr
+            .connect(&remote_https_base, wrong_fp)
+            .await
+            .unwrap();
+        let bad_res = local_http
+            .get(format!("{}/api/v1/health", bad_proxy.local_http_base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_GATEWAY);
+
+        // 7. Explicitly enabling Remote Web LAN mode allows HTTPS Cookie login with `Secure` attribute,
+        //    and pairing URL appends `&fp=sha256:...` when targeting a LAN TLS URL!
+        let probe_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let lan_snap = gateway
+            .apply_config(RemoteWebConfig {
+                enabled: true,
+                auto_start: false,
+                bind_mode: RemoteWebBindMode::Lan,
+                port: probe_port,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            lan_snap.network.tls_fingerprint.as_deref(),
+            Some(tls_fp.as_str())
+        );
+        if let Some(lan_tls_url) = lan_snap.network.lan_tls_urls.first() {
+            let lan_pair = gateway.create_pairing(Some(lan_tls_url)).unwrap();
+            assert!(
+                lan_pair.pairing_url.ends_with(&format!("&fp={tls_fp}")),
+                "pairing_url must append &fp=<tls_fingerprint>: {}",
+                lan_pair.pairing_url
+            );
+        }
+
+        // Changing RemoteWebConfig.port rebound the companion LAN TLS listener to the new port.
+        let lan_tls_addr = gateway
+            .tls_bound_addr()
+            .expect("companion TLS listener active in LAN mode");
+        let lan_proxy = proxy_mgr
+            .connect(
+                &format!("https://127.0.0.1:{}", lan_tls_addr.port()),
+                &tls_fp,
+            )
+            .await
+            .expect("connect pinned TLS proxy to rebound LAN TLS port");
+
+        let login_ok = local_http
+            .post(format!(
+                "{}/api/v1/auth/login",
+                lan_proxy.local_http_base_url
+            ))
+            .header("x-remote-client", "1")
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .json(&json!({ "credential": master, "deviceLabel": "LAN HTTPS Browser" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_ok.status(), StatusCode::OK);
+        let set_cookie = login_ok
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            set_cookie.contains("; Secure"),
+            "DirectTlsConnection must emit Secure session cookie: {set_cookie}"
+        );
+
+        // 8. Disabling both Remote Web and Kivio Link tears down the companion TLS listener cleanly.
+        gateway
+            .apply_config(RemoteWebConfig {
+                enabled: false,
+                auto_start: false,
+                bind_mode: RemoteWebBindMode::Loopback,
+                port: probe_port,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(gateway.tls_bound_addr().is_none());
+        assert!(gateway
+            .kivio_link()
+            .descriptor_service()
+            .lan_tls_endpoint()
+            .is_none());
+
+        assert!(proxy_mgr.disconnect(&lan_proxy.proxy_id).await);
+        assert!(proxy_mgr.disconnect(&proxy.proxy_id).await);
+        assert!(proxy_mgr.disconnect(&bad_proxy.proxy_id).await);
+        let _ = gateway.stop().await;
     }
 }
