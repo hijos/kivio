@@ -409,8 +409,10 @@ export default async function kivioMcpExtension(pi) {
   const initialStartup = ensureStarted()
   if (typeof pi.registerPendingNamespace === 'function') {
     pi.registerPendingNamespace('mcp__Kivio-server', initialStartup)
+    await initialStartup.catch(() => undefined)
+  } else {
+    await initialStartup
   }
-  await initialStartup.catch(() => undefined)
 
   pi.on('session_start', async (_event, ctx) => {
     try {
