@@ -26,7 +26,7 @@ import { BotSettingsPanel } from '../bots/BotSettingsPanel'
 import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../subagents/AgentHub'
-import type { ChatMessage } from '../types'
+import type { ChatMessage, ThinkingLevel } from '../types'
 import type { DockSubagent } from './dockPreview'
 
 export type DockTab =
@@ -119,6 +119,7 @@ type RightDockProps = {
   onSideAskRequestHandled?: (nonce: number) => void
   sideAskProviderId?: string
   sideAskModel?: string
+  sideAskThinkingLevel?: ThinkingLevel | null
   conversationTitle?: string
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
@@ -227,6 +228,7 @@ function WorkspaceDock({
   onSideAskRequestHandled,
   sideAskProviderId = '',
   sideAskModel = '',
+  sideAskThinkingLevel = null,
   subagent,
   onBackFromSubagent,
   onOpenConversation,
@@ -675,6 +677,7 @@ function WorkspaceDock({
             hasConversationContext={hasConversationContext}
             defaultProviderId={sideAskProviderId}
             defaultModel={sideAskModel}
+            defaultThinkingLevel={sideAskThinkingLevel}
             request={sideAskRequest}
             onRequestHandled={onSideAskRequestHandled}
             onBack={botId ? () => chooseEntry('bot_items') : undefined}
