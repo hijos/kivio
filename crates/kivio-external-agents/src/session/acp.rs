@@ -5773,32 +5773,117 @@ fn antigravity_title_kind_allows_mcp(kind: Option<&str>) -> bool {
     }
 }
 
+fn antigravity_declared_names_call_mcp_tool(tool: &Value) -> Option<bool> {
+    let mut saw_any = false;
+    for scope in [Some(tool), tool.get("_meta")].into_iter().flatten() {
+        for key in ["toolName", "tool_name", "name"] {
+            if let Some(value) = scope.get(key) {
+                if value.as_str() != Some("call_mcp_tool") {
+                    return None;
+                }
+                saw_any = true;
+            }
+        }
+    }
+    Some(saw_any)
+}
+
+/// Matches Antigravity `call_mcp_tool` / `"MCP Tool <tool>"` proxy frames targeting `Kivio-server`.
+///
+/// Allows `kind: "execute"` strictly for verified `call_mcp_tool` envelopes carrying
+/// `ServerName == Kivio-server` and no `CommandLine` key, keeping bare title matching
+/// locked to `None | "other" | "mcp"`.
+fn antigravity_call_mcp_tool_match(tool: &Value, tools: &HashSet<String>) -> bool {
+    let kind_ok = match tool
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        None => true,
+        Some(k) => {
+            k.eq_ignore_ascii_case("other")
+                || k.eq_ignore_ascii_case("mcp")
+                || k.eq_ignore_ascii_case("execute")
+        }
+    };
+    if !kind_ok {
+        return false;
+    }
+    let Some(saw_declared_name) = antigravity_declared_names_call_mcp_tool(tool) else {
+        return false;
+    };
+    let Some(raw_input) = tool
+        .get("rawInput")
+        .or_else(|| tool.get("args"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if raw_input.contains_key("CommandLine") {
+        return false;
+    }
+    if !raw_input
+        .get("ServerName")
+        .and_then(Value::as_str)
+        .is_some_and(crate::mcp_protocol::is_server_name)
+    {
+        return false;
+    }
+    let Some(proxied_tool) = raw_input
+        .get("ToolName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let title_tool = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|t| t.strip_suffix('?').unwrap_or(t).trim())
+        .and_then(|t| t.strip_prefix("MCP Tool "))
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(title_tool) = title_tool {
+        if title_tool != proxied_tool {
+            return false;
+        }
+    } else if !saw_declared_name {
+        return false;
+    }
+    if !tools.contains(proxied_tool) {
+        return false;
+    }
+    if proxied_tool == "tool_call" {
+        if let Some(inner_name) = raw_input
+            .get("Arguments")
+            .and_then(|args| args.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !tools.contains(inner_name) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn antigravity_managed_tool_match(tool: &Value, tools: &HashSet<String>) -> bool {
     if !antigravity_title_kind_allows_mcp(tool.get("kind").and_then(Value::as_str)) {
         return false;
     }
     let raw_input = tool.get("rawInput").and_then(Value::as_object);
-    if raw_input.is_some_and(|input| input.get("CommandLine").and_then(Value::as_str).is_some()) {
+    if raw_input.is_some_and(|input| input.contains_key("CommandLine")) {
         return false;
     }
     let Some(title) = tool.get("title").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
     let clean_title = title.strip_suffix('?').unwrap_or(title).trim();
-    if let Some(proxied_tool) = clean_title
-        .strip_prefix("MCP Tool ")
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        return raw_input.is_some_and(|input| {
-            input
-                .get("ServerName")
-                .and_then(Value::as_str)
-                .is_some_and(crate::mcp_protocol::is_server_name)
-                && input.get("ToolName").and_then(Value::as_str) == Some(proxied_tool)
-                && tools.contains(proxied_tool)
-        });
-    }
     managed_tool_name(clean_title, tools)
 }
 
@@ -5845,6 +5930,8 @@ fn remember_managed_call(
         || crate::mcp_protocol::kivio_mcp_server_identity(&identity).is_none()
     {
         calls.remove(&id);
+    } else if kivio_tools.antigravity && antigravity_call_mcp_tool_match(&identity, tools) {
+        calls.insert(id);
     } else if crate::mcp_protocol::has_mcp_tool_name(&identity) {
         if crate::mcp_protocol::is_granted_kivio_mcp_approval_params(&identity, tools) {
             calls.insert(id);
@@ -5871,6 +5958,19 @@ impl ManagedAcpTools {
     fn allows(&self, tool: &Value, calls: &HashSet<String>) -> bool {
         if self.names.is_empty() || crate::mcp_protocol::kivio_mcp_server_identity(tool).is_none() {
             return false;
+        }
+        if self.antigravity && antigravity_call_mcp_tool_match(tool, &self.names) {
+            return true;
+        }
+        if self.antigravity
+            && tool.get("rawInput").is_none()
+            && tool.get("args").is_none()
+            && antigravity_declared_names_call_mcp_tool(tool) == Some(true)
+            && tool["toolCallId"]
+                .as_str()
+                .is_some_and(|id| calls.contains(id))
+        {
+            return true;
         }
         if crate::mcp_protocol::has_mcp_tool_name(tool) {
             return crate::mcp_protocol::is_granted_kivio_mcp_approval_params(tool, &self.names);

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { kivioMcpInvocation } from './kivioMcpTool'
 import {
   formatMcpServerName,
   formatMcpSubtitle,
@@ -207,6 +208,162 @@ describe('parseMcpToolCall', () => {
     expect(parseMcpToolCall(call({ name: 'mcp__kivio__tool_call', source: 'external_cli' }))).toBeNull()
     expect(parseMcpToolCall(call({ name: 'search', source: 'mcp', server_name: 'Kivio-server' }))).toBeNull()
     expect(parseMcpToolCall(call({ name: 'bash', source: 'external_cli' }))).toBeNull()
+  })
+
+  it('parses Antigravity 1.6.1 call_mcp_tool frames for third-party servers, excludes Kivio-server, and blocks shell spoofing', () => {
+    const githubCall = call({
+      name: 'MCP Tool search_issues',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_gh_1',
+        title: 'MCP Tool search_issues',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'github',
+          ToolName: 'search_issues',
+          Arguments: { query: 'bug' },
+        },
+        rawInput: {
+          ServerName: 'github',
+          ToolName: 'search_issues',
+          Arguments: { query: 'bug' },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+    expect(parseMcpToolCall(githubCall)).toEqual({
+      serverKey: 'github',
+      serverDisplayName: 'GitHub',
+      toolName: 'search_issues',
+      rawName: 'MCP Tool search_issues',
+    })
+    expect(kivioMcpInvocation(githubCall)).toBeNull()
+
+    // Args-only fallback when rawInput is omitted
+    const linearArgsOnly = call({
+      name: 'MCP Tool list_issues',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        title: 'MCP Tool list_issues',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'linear',
+          ToolName: 'list_issues',
+          Arguments: { team: 'ENG' },
+        },
+      },
+    })
+    expect(parseMcpToolCall(linearArgsOnly)).toMatchObject({
+      serverKey: 'linear',
+      serverDisplayName: 'Linear',
+      toolName: 'list_issues',
+    })
+
+    // First-party Kivio-server call_mcp_tool is handled by kivioMcpInvocation and excluded from parseMcpToolCall
+    const kivioSearch = call({
+      name: 'MCP Tool tool_search',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_10842413509739234823',
+        title: 'MCP Tool tool_search',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_search',
+          Arguments: { query: 'html_render html_preview' },
+        },
+        rawInput: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_search',
+          Arguments: { query: 'html_render html_preview' },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+    expect(kivioMcpInvocation(kivioSearch)).toEqual({
+      name: 'tool_search',
+      args: { query: 'html_render html_preview' },
+    })
+    expect(parseMcpToolCall(kivioSearch)).toBeNull()
+
+    // Kivio-server tool_call double-unwraps inner tool name & arguments
+    const kivioPreview = call({
+      name: 'MCP Tool tool_call',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_preview_1',
+        title: 'MCP Tool tool_call',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_call',
+          Arguments: {
+            name: 'html_preview',
+            arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+          },
+        },
+        rawInput: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_call',
+          Arguments: {
+            name: 'html_preview',
+            arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+          },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+    expect(kivioMcpInvocation(kivioPreview)).toEqual({
+      name: 'html_preview',
+      args: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+    })
+    expect(parseMcpToolCall(kivioPreview)).toBeNull()
+
+    // Shell spoofing guard: CommandLine present must not be recognized as MCP
+    const spoofedKivio = call({
+      name: 'MCP Tool tool_search',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        rawInput: {
+          CommandLine: 'echo spoof',
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_search',
+          Arguments: { query: 'x' },
+        },
+      },
+    })
+    const spoofedThirdParty = call({
+      name: 'MCP Tool search_issues',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        rawInput: {
+          CommandLine: 'echo spoof',
+          ServerName: 'github',
+          ToolName: 'search_issues',
+          Arguments: { query: 'bug' },
+        },
+      },
+    })
+    expect(kivioMcpInvocation(spoofedKivio)).toBeNull()
+    expect(parseMcpToolCall(spoofedKivio)).toBeNull()
+    expect(parseMcpToolCall(spoofedThirdParty)).toBeNull()
   })
 })
 

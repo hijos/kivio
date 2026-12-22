@@ -68,6 +68,11 @@ const invocationCache = new WeakMap<ToolCallRecord, {
   value: Invocation | null
 }>()
 
+function nonEmptyRecord(value: unknown): Record<string, unknown> | undefined {
+  const obj = parsedRecord(value)
+  return Object.keys(obj).length ? obj : undefined
+}
+
 function computeKivioMcpInvocation(
   tool: ToolCallRecord,
   rawName: string,
@@ -88,7 +93,19 @@ function computeKivioMcpInvocation(
   const getArgs = () => {
     if (resolvedArgs) return resolvedArgs
     const input = getInput()
-    resolvedArgs = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length || 'kivioMcpResult' in structured ? input : structured))
+    const inputAcp = input.sessionUpdate === 'tool_call' || input.sessionUpdate === 'tool_call_update'
+    resolvedArgs =
+      nonEmptyRecord(structured.rawInput)
+      ?? (acp ? nonEmptyRecord(structured.args) : undefined)
+      ?? nonEmptyRecord(input.rawInput)
+      ?? (inputAcp ? nonEmptyRecord(input.args) : undefined)
+      ?? record(
+        structured.rawInput
+        ?? (acp ? structured.args : undefined)
+        ?? input.rawInput
+        ?? (inputAcp ? input.args : undefined)
+        ?? (Object.keys(input).length || 'kivioMcpResult' in structured ? input : structured),
+      )
     return resolvedArgs
   }
 
@@ -102,6 +119,17 @@ function computeKivioMcpInvocation(
       if (nativeOrchestrationTools.has(onDemandName)) {
         return invocation(onDemandName, parsedRecord(input.content))
       }
+    }
+  }
+  if (tool.source === 'external_cli' && (
+    (acp && (structured.name === 'call_mcp_tool' || structured.toolName === 'call_mcp_tool'))
+    || /^MCP Tool\s+/i.test(rawName)
+  )) {
+    const args = getArgs()
+    if (!('CommandLine' in args) && isKivioServer(args.ServerName)) {
+      const outerTool = text(args.ToolName).trim()
+      const outerArgs = parsedRecord(args.Arguments)
+      return outerTool ? invocation(outerTool, outerArgs) : null
     }
   }
   if (acp && tool.source === 'external_cli') {

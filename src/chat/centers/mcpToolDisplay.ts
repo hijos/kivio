@@ -305,6 +305,11 @@ function splitLooseQualifiedName(candidate: string): { server: string; tool: str
   return null
 }
 
+function nonEmptyRecord(value: unknown): Record<string, unknown> | undefined {
+  const obj = parsedRecord(value)
+  return Object.keys(obj).length ? obj : undefined
+}
+
 function acpFrame(toolCall: ToolCallRecord): Record<string, unknown> | null {
   if (toolCall.source !== 'external_cli') return null
   const structured = record(toolCall.structured_content ?? toolCall.structuredContent)
@@ -350,6 +355,28 @@ export function parseMcpToolCall(
   const xaiMcpTool = xaiMcpServer ? text(xaiTool.name).trim() : ''
   const geminiServer = text(geminiMcpRecord.serverName || geminiMcpRecord.server || geminiMcpRecord.server_name).trim()
   const geminiTool = text(geminiMcpRecord.toolName || geminiMcpRecord.tool || geminiMcpRecord.tool_name).trim()
+  const isAntigravityCallMcp =
+    toolCall.source === 'external_cli'
+    && (
+      frame?.name === 'call_mcp_tool'
+      || frame?.toolName === 'call_mcp_tool'
+      || /^MCP Tool\s+/i.test(rawName)
+    )
+  const agyInput = isAntigravityCallMcp
+    ? (
+      nonEmptyRecord(frame?.rawInput)
+      ?? nonEmptyRecord(frame?.args)
+      ?? (() => {
+        const parsed = parsedRecord(toolCall.arguments ?? toolCall.args ?? toolCall.input)
+        return parsed.sessionUpdate === 'tool_call' || parsed.sessionUpdate === 'tool_call_update'
+          ? (nonEmptyRecord(parsed.rawInput) ?? nonEmptyRecord(parsed.args) ?? {})
+          : parsed
+      })()
+    )
+    : {}
+  const agyMcpValid = isAntigravityCallMcp && !('CommandLine' in agyInput)
+  const agyMcpServer = agyMcpValid ? text(agyInput.ServerName).trim() : ''
+  const agyMcpTool = agyMcpValid ? text(agyInput.ToolName).trim() : ''
 
   const isExplicitMcp =
     toolCall.source === 'mcp'
@@ -358,6 +385,7 @@ export function parseMcpToolCall(
     || Boolean(geminiMcp)
     || Boolean(grokMcpServer)
     || Boolean(xaiMcpServer)
+    || Boolean(agyMcpServer && agyMcpTool)
 
   let parsedServer = ''
   let parsedTool = ''
@@ -371,6 +399,9 @@ export function parseMcpToolCall(
   } else if (geminiServer || geminiTool) {
     parsedServer = geminiServer
     parsedTool = geminiTool || stripWrapperDisplayPrefix(frameName || rawName)
+  } else if (agyMcpServer && agyMcpTool) {
+    parsedServer = agyMcpServer
+    parsedTool = agyMcpTool
   } else {
     const candidates = [rawName, frameName].filter(Boolean)
     for (const candidate of candidates) {

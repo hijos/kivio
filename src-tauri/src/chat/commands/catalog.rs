@@ -423,6 +423,7 @@ pub(crate) async fn chat_get_conversation(
         }
     };
     reconcile_conversation_orphan_tool_segments(&mut conversation);
+    crate::html_render::reconcile_stored_html_render_records(&app, &mut conversation);
     if mark_viewed.unwrap_or(true) {
         mark_conversation_viewed_all(&app, &conversation_id);
     }
@@ -533,6 +534,7 @@ pub(crate) async fn chat_get_conversation_window(
                 let history_directory = view.directory(&ranges)?;
                 let page = view.messages(app, id, &ranges, defer_tool_results.unwrap_or(false))?;
                 conversation.messages = page.messages;
+                crate::html_render::reconcile_stored_html_render_records(app, &mut conversation);
                 Ok(HistoryWindowResponse {
                     success: true,
                     conversation,
@@ -645,12 +647,17 @@ pub(crate) async fn chat_get_conversation_page(
         .with_existing_conversation_storage(&app, &conversation_id, move |app, id| {
             crate::chat::history_projection::read(app, id, |view| {
                 let range = view.page_range(before, after, defer_tool_results.unwrap_or(false))?;
-                let page = view.messages(
+                let mut page = view.messages(
                     app,
                     id,
                     std::slice::from_ref(&range),
                     defer_tool_results.unwrap_or(false),
                 )?;
+                crate::html_render::reconcile_stored_html_render_messages(
+                    app,
+                    id,
+                    &mut page.messages,
+                );
                 Ok(HistoryPageResponse {
                     success: true,
                     revision: view.revision,

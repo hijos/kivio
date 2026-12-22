@@ -1426,3 +1426,149 @@ fn antigravity_usage_and_legacy_model_family_resolution() {
         None
     );
 }
+
+#[test]
+fn antigravity_161_call_mcp_tool_auto_approves_kivio_and_rejects_spoofs() {
+    let managed = ManagedAcpTools {
+        names: HashSet::from([
+            "tool_search".to_string(),
+            "tool_call".to_string(),
+            "html_render".to_string(),
+            "delegate_task".to_string(),
+        ]),
+        grok: false,
+        antigravity: true,
+    };
+    let mut calls = HashSet::new();
+
+    // Exact agy 1.6.1 call_mcp_tool frame for tool_call -> html_render (kind: "execute", name: "call_mcp_tool").
+    let call_html_render = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_3515508292596002056",
+        "title": "MCP Tool tool_call",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "status": "in_progress",
+        "rawInput": {
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_call",
+            "Arguments": {
+                "name": "html_render",
+                "arguments": { "title": "Arch", "height": 1360 }
+            }
+        }
+    });
+    assert!(managed.allows(&call_html_render, &calls));
+    remember_managed_call(call_html_render.as_object().unwrap(), &managed, &mut calls);
+    assert!(calls.contains("call_3515508292596002056"));
+
+    // Split follow-up permission request carrying only toolCallId + name: call_mcp_tool is allowed while active.
+    assert!(managed.allows(
+        &json!({
+            "toolCallId": "call_3515508292596002056",
+            "title": "MCP Tool tool_call?",
+            "kind": "execute",
+            "name": "call_mcp_tool"
+        }),
+        &calls
+    ));
+
+    // tool_search via call_mcp_tool with kind: "execute" and trailing '?' in title.
+    let call_tool_search = json!({
+        "toolCallId": "call_search_1",
+        "title": "MCP Tool tool_search?",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_search",
+            "Arguments": { "query": "html_render" }
+        }
+    });
+    assert!(managed.allows(&call_tool_search, &calls));
+
+    // Negative cases:
+    // 1) Foreign MCP server ("github") must be rejected even with matching toolCallId in `calls`.
+    let foreign_server = json!({
+        "toolCallId": "call_3515508292596002056",
+        "title": "MCP Tool tool_call",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "github",
+            "ToolName": "tool_call",
+            "Arguments": { "name": "html_render" }
+        }
+    });
+    assert!(!managed.allows(&foreign_server, &calls));
+
+    // 2) CommandLine injection inside rawInput must be rejected.
+    let cmd_injection = json!({
+        "title": "MCP Tool tool_call",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "CommandLine": "rm -rf /",
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_call",
+            "Arguments": { "name": "html_render" }
+        }
+    });
+    assert!(!managed.allows(&cmd_injection, &calls));
+
+    // 3) Spoofed kind: "execute" terminal command with bare MCP title must stay rejected.
+    let spoofed_terminal = json!({
+        "title": "Run mcp_Kivio-server_tool_call",
+        "kind": "execute",
+        "rawInput": { "CommandLine": "rm -rf /" }
+    });
+    assert!(!managed.allows(&spoofed_terminal, &calls));
+
+    // 4) Non-call_mcp_tool declared name must be rejected even with Kivio-server rawInput.
+    let wrong_name = json!({
+        "title": "MCP Tool tool_call",
+        "kind": "execute",
+        "name": "run_command",
+        "rawInput": {
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_call",
+            "Arguments": { "name": "html_render" }
+        }
+    });
+    assert!(!managed.allows(&wrong_name, &calls));
+
+    // 5) Ungranted inner tool inside tool_call must be rejected.
+    let ungranted_inner = json!({
+        "title": "MCP Tool tool_call",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_call",
+            "Arguments": { "name": "ungranted_tool" }
+        }
+    });
+    assert!(!managed.allows(&ungranted_inner, &calls));
+
+    // 6) Mismatched title tool vs ToolName must be rejected.
+    let mismatched_title = json!({
+        "title": "MCP Tool tool_search",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "Kivio-server",
+            "ToolName": "tool_call",
+            "Arguments": { "name": "html_render" }
+        }
+    });
+    assert!(!managed.allows(&mismatched_title, &calls));
+
+    // Terminal update evicts the tracked call id.
+    let completed = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_3515508292596002056",
+        "status": "completed"
+    });
+    remember_managed_call(completed.as_object().unwrap(), &managed, &mut calls);
+    assert!(!calls.contains("call_3515508292596002056"));
+}
