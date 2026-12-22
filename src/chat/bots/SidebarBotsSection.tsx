@@ -2,7 +2,9 @@ import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } f
 import { createPortal } from 'react-dom'
 import {
   Brain,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   FolderOpen,
   ListTodo,
@@ -340,6 +342,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const [renameDraft, setRenameDraft] = useState('')
   const renameInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const dockRef = useRef<HTMLDivElement>(null)
+  const [dockWidth, setDockWidth] = useState(0)
 
   const botIds = useMemo(() => bots.map((b) => b.id), [bots])
 
@@ -442,7 +446,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   }, [renamingKey])
 
   const rows = useMemo(() => sidebarBotRows(snapshot.bots, directory, !isPendingBotsSnapshot(snapshot)), [snapshot, directory])
-  const totalNeedsYou = rows.reduce((sum, { bot }) => sum + bot.needsYouCount, 0)
 
   const startRenameBot = (row: SidebarBotRow) => {
     setRenamingKey(row.key)
@@ -629,94 +632,136 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     : !!row.running
   const priority = (row: SidebarBotRow) =>
     (row.bot.needsYouCount > 0 ? 100 : 0) + (isRunning(row) ? 40 : 0) + (row.bot.workingCount > 0 ? 10 : 0)
-  const collapsedPreviewBots = sectionCollapsed
-    ? [...rows].sort((a, b) => priority(b) - priority(a)).slice(0, 5) : []
+  const showCollapsedDock = sectionCollapsed && rows.length > 0
+
+  useEffect(() => {
+    if (!showCollapsedDock) return
+    const el = dockRef.current
+    if (!el) return
+    const measure = () => {
+      const next = Math.floor(el.getBoundingClientRect().width)
+      setDockWidth((prev) => (prev === next ? prev : next))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [showCollapsedDock])
+
+  const sortedCollapsedRows = showCollapsedDock
+    ? [...rows].sort((a, b) => priority(b) - priority(a))
+    : []
+  // 26px avatar slot + 2px gap = 28px per slot; overflow count replaces the expand icon so Bots get maximum width.
+  const dockSlotCapacity = dockWidth > 0 ? Math.max(2, Math.floor((dockWidth + 2) / 28)) : 6
+  const collapsedPreviewBots = sortedCollapsedRows.slice(0, dockSlotCapacity)
+  const overflowCollapsedRows = sortedCollapsedRows.slice(collapsedPreviewBots.length)
+  const overflowCount = overflowCollapsedRows.length
+  const overflowNeedsYou = overflowCollapsedRows.reduce((sum, { bot }) => sum + bot.needsYouCount, 0)
+
+  const toggleSectionCollapsed = () => {
+    const next = !sectionCollapsed
+    setSectionCollapsed(next)
+    rememberBotsCollapsed(next)
+  }
 
   return (
     <>
       <section
-        className="shrink-0 pt-2"
+        className="shrink-0"
         aria-label="Bots"
         data-tauri-drag-region="false"
       >
-        <div className="flex items-center justify-between gap-1 px-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+          {showCollapsedDock ? (
+            <div
+              ref={dockRef}
+              className="flex min-w-0 flex-1 items-center gap-0.5"
+            >
+              {collapsedPreviewBots.map((row) => {
+                const { bot } = row
+                const running = isRunning(row)
+                const baseLabel = row.owner ? `${bot.name} · ${row.owner.label}` : bot.name
+                const badgeText = bot.needsYouCount > 9 ? '9+' : String(bot.needsYouCount)
+                return (
+                  <button
+                    key={row.key}
+                    type="button"
+                    title={baseLabel}
+                    aria-label={baseLabel}
+                    disabled={!row.ready}
+                    onClick={() => openRow(row)}
+                    className="kv-bot-dock-avatar"
+                  >
+                    <BotAvatar
+                      avatar={bot.avatar}
+                      color={bot.color}
+                      size={22}
+                      roundedFull
+                    />
+                    {bot.needsYouCount > 0 && (
+                      <span className="kv-bot-avatar-badge" aria-hidden="true">
+                        {badgeText}
+                      </span>
+                    )}
+                    {running && (
+                      <span
+                        className="kv-bot-run-dot"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={() => {
-                const next = !sectionCollapsed
-                setSectionCollapsed(next)
-                rememberBotsCollapsed(next)
-              }}
-              className="kv-bot-ghost-hover flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)]"
+              onClick={toggleSectionCollapsed}
+              className="kv-bot-ghost-hover flex shrink-0 items-center rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)]"
               aria-expanded={!sectionCollapsed}
             >
-              <ChevronRight
-                size={13}
-                strokeWidth={2}
-                className={`shrink-0 text-[var(--text-muted)] transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-out)] ${
-                  sectionCollapsed ? '' : 'rotate-90'
-                }`}
-              />
               <span>Bots</span>
-              {sectionCollapsed && totalNeedsYou > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="kv-bot-pop ml-0.5 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300"
-                >
-                  {totalNeedsYou}
-                </span>
-              )}
             </button>
+          )}
 
-            {sectionCollapsed && collapsedPreviewBots.length > 0 && (
-              <div className="flex min-w-0 items-center gap-0.5 overflow-hidden py-0.5 pl-0.5">
-                {collapsedPreviewBots.map((row) => {
-                  const { bot } = row
-                  const running = isRunning(row)
-                  const hasDot = bot.needsYouCount > 0 || running
-                  return (
-                    <button
-                      key={row.key}
-                      type="button"
-                      title={row.owner ? bot.name + ' · ' + row.owner.label : bot.name}
-                      aria-label={row.owner ? bot.name + ' · ' + row.owner.label : bot.name}
-                      disabled={!row.ready}
-                      onClick={() => openRow(row)}
-                      className="relative inline-flex shrink-0 items-center justify-center rounded-full transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110"
-                    >
-                      <BotAvatar
-                        avatar={bot.avatar}
-                        color={bot.color}
-                        size={18}
-                        paused={bot.paused}
-                        cutout={hasDot}
-                        roundedFull
-                      />
-                      {bot.needsYouCount > 0 ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-500" />
-                      ) : running ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                      ) : null}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
+          <div className="flex shrink-0 items-center">
+            <IconButton
+              size="sm"
+              label={
+                sectionCollapsed
+                  ? overflowCount > 0
+                    ? (zh ? `展开其余 ${overflowCount} 位 Bots` : `Show ${overflowCount} more Bots`)
+                    : (zh ? '展开 Bots 列表' : 'Expand Bots')
+                  : (zh ? '收起 Bots 列表' : 'Collapse Bots')
+              }
+              aria-expanded={!sectionCollapsed}
+              onClick={toggleSectionCollapsed}
+            >
+              {sectionCollapsed ? (
+                overflowCount > 0 ? (
+                  <span className={`kv-bot-dock-expand-count${overflowNeedsYou > 0 ? ' has-alert' : ''}`}>
+                    +{overflowCount}
+                  </span>
+                ) : (
+                  <ChevronDown size={15} strokeWidth={2} />
+                )
+              ) : (
+                <ChevronUp size={15} strokeWidth={2} />
+              )}
+            </IconButton>
+            <IconButton
+              size="sm"
+              label={zh ? '新建 Bot' : 'New Bot'}
+              onClick={() => setNewBotOpen(true)}
+            >
+              <Plus size={15} strokeWidth={2} />
+            </IconButton>
           </div>
-
-          <IconButton
-            size="sm"
-            label={zh ? '新建 Bot' : 'New Bot'}
-            onClick={() => setNewBotOpen(true)}
-          >
-            <Plus size={15} strokeWidth={2} />
-          </IconButton>
         </div>
 
-        <div className={`kv-bot-collapse px-2 ${sectionCollapsed ? '' : 'is-open'}`}>
-          <div className="kv-bot-collapse-clip">
-            <div ref={listRef} className="kv-bot-collapse-body relative space-y-0.5 pb-1.5 pt-1">
+        {!sectionCollapsed && (
+          <div ref={listRef} className="relative space-y-0.5 px-2 pb-1.5">
               {(botDrag.lineTop ?? topicDrag.lineTop) !== null && (
                 <div
                   className="kv-reorder-line"
@@ -866,12 +911,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 color={bot.color}
                                 size={22}
                                 paused={bot.paused}
-                                cutout={Boolean(homeWait)}
                               />
                               {homeWait ? (
                                 <span
-                                  className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-500 animate-pulse"
+                                  className="kv-bot-wait-dot"
                                   title={zh ? '等待你的权限确认或回答' : 'Waiting for approval'}
+                                />
+                              ) : isBotGenerating ? (
+                                <span
+                                  className="kv-bot-run-dot"
+                                  aria-hidden="true"
+                                  title={zh ? '数字员工正在处理' : 'Bot is working'}
                                 />
                               ) : null}
                             </span>
@@ -908,14 +958,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               {bot.paused ? (
                                 <span className="kv-bot-count-pill">
                                   {zh ? '暂停' : 'Paused'}
-                                </span>
-                              ) : isBotGenerating ? (
-                                <span
-                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
-                                  aria-label="Running"
-                                  title={zh ? '数字员工正在处理' : 'Bot is working'}
-                                >
-                                  <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />
                                 </span>
                               ) : bot.needsYouCount > 0 ? (
                                 <button
@@ -1064,9 +1106,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               })
             )}
             </div>
-          </div>
-        </div>
-        <div className={`kv-bot-sidebar-divider mx-2 ${sectionCollapsed ? 'mt-1.5' : ''}`} />
+        )}
+        <div className="kv-bot-sidebar-divider mx-2" />
       </section>
 
       <NewBotModal

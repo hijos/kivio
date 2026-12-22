@@ -251,7 +251,7 @@ describe('BotsWorkbench', () => {
     expect(screen.getByText('Studio 话题').closest('.kv-bot-collapse')).not.toHaveClass('is-open')
     fireEvent.click(screen.getByRole('button', { name: 'Bots' }))
     const preview = screen.getByTitle('小管家 · Mac')
-    expect(preview.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '18px' })
+    expect(preview.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
     expect(screen.getByTitle('工作站助手 · Studio')).toBeInTheDocument()
     fireEvent.click(preview)
     expect(props.onNavigateDevice).toHaveBeenCalledWith({
@@ -1224,6 +1224,86 @@ describe('BotsWorkbench', () => {
       expect.objectContaining({ id: 'conv_xiaod_topic' }),
       { project: null, set: null },
     )
+  })
+
+  it('renders compact Bots dock when collapsed with tight spacing, single expand/overflow toggle, numeric alert badge, and corner running dot', () => {
+    const alertBot: BotSummary = {
+      ...sampleBot,
+      id: 'bot_alert',
+      name: '豆团',
+      homeConversationId: 'conv_alert',
+      needsYouCount: 2,
+      workingCount: 0,
+      runningCount: 0,
+    }
+    const runningBot: BotSummary = {
+      ...sampleBot,
+      id: 'bot_run',
+      name: '墨墨',
+      homeConversationId: 'conv_run',
+      needsYouCount: 0,
+      workingCount: 1,
+      runningCount: 1,
+    }
+    const idleBots: BotSummary[] = [1, 2, 3, 4, 5, 6].map((idx) => ({
+      ...sampleBot,
+      id: `bot_idle_${idx}`,
+      name: `助手 ${idx}`,
+      homeConversationId: `conv_idle_${idx}`,
+      needsYouCount: 0,
+      workingCount: 0,
+      runningCount: 0,
+    }))
+    setBotsSnapshotLocal({ bots: [idleBots[0], runningBot, alertBot, ...idleBots.slice(1)] })
+
+    const baseProps = {
+      lang: 'zh' as const,
+      conversations: [],
+      conversationPins: {},
+      onSaveConversationPins: vi.fn(),
+      onSelectConversation: vi.fn(),
+      onRenameConversation: vi.fn(async () => {}),
+      onRegenerateConversationTitle: vi.fn(async () => {}),
+      onTogglePinConversation: vi.fn(async () => {}),
+      onArchiveConversation: vi.fn(async () => {}),
+      onExportConversation: vi.fn(async () => {}),
+      onDeleteConversation: vi.fn(async () => {}),
+      onSidebarMutated: vi.fn(),
+    }
+
+    const { container } = render(<SidebarBotsSection {...baseProps} />)
+
+    // Expanded running state uses the bottom-right green running dot on the avatar.
+    const runningRow = screen.getByRole('button', { name: '墨墨' }).closest('.kv-bot-sidebar-row')
+    expect(runningRow?.querySelector('.kv-bot-run-dot')).toBeInTheDocument()
+
+    // Collapse into compact Bots dock: hides redundant "Bots" label and shows 22px avatars + merged overflow/expand button.
+    fireEvent.click(screen.getByRole('button', { name: 'Bots' }))
+    expect(screen.queryByRole('button', { name: 'Bots' })).not.toBeInTheDocument()
+
+    const dockButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('.kv-bot-dock-avatar'))
+    expect(dockButtons).toHaveLength(6)
+
+    const alertDockBtn = dockButtons.find((btn) => btn.getAttribute('aria-label') === '豆团')
+    expect(alertDockBtn).toBeDefined()
+    expect(alertDockBtn?.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
+    expect(alertDockBtn?.querySelector('.kv-bot-avatar-badge')).toHaveTextContent('2')
+
+    const runDockBtn = dockButtons.find((btn) => btn.getAttribute('aria-label') === '墨墨')
+    expect(runDockBtn).toBeDefined()
+    expect(runDockBtn?.querySelector('.kv-bot-run-dot')).toBeInTheDocument()
+
+    // 8 bots with default 6-slot fallback merges overflow into the single right-hand expand toggle ("+2").
+    const overflowBtn = screen.getByRole('button', { name: '展开其余 2 位 Bots' })
+    expect(overflowBtn).toHaveTextContent('+2')
+    fireEvent.click(overflowBtn)
+    expect(screen.getByRole('button', { name: 'Bots' })).toHaveAttribute('aria-expanded', 'true')
+
+    // The same right-hand toggle switches in-place to collapse back to the dock.
+    const collapseBtn = screen.getByRole('button', { name: '收起 Bots 列表' })
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(collapseBtn)
+    expect(screen.getByRole('button', { name: '展开其余 2 位 Bots' })).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('mounts and updates knowledge bases in BotSettingsPanel and NewBotModal', async () => {
