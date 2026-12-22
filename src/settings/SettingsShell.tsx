@@ -254,6 +254,11 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         return typeof path === 'string' ? path : null
       },
       export: api.exportChatBackup,
+      merge: api.mergeChatBackup,
+      confirmMerge: () => confirm(lang === 'zh'
+        ? '保留本机记录，只导入备份中的新聊天和附件。同一对话在备份中含有本机没有的记录时，备份版本会作为独立副本导入。若有新记录，应用将重启以完成导入。继续？'
+        : 'Keep this device’s chats and import new chat history and attachments. If a matching conversation contains new history, the backup version is imported as a separate copy. The app restarts if there is new history to import. Continue?',
+      { title: lang === 'zh' ? '合并导入聊天' : 'Merge chat history' }),
       restore: api.restoreChatBackup,
       confirmRestore: () => confirm(lang === 'zh'
         ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、记忆、知识库和数字员工数据（含家目录文件）也会被替换。恢复后应用会重启，原数据保留在本机。继续？'

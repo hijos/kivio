@@ -542,6 +542,7 @@ pub fn run() {
             backup::webdav::webdav_delete,
             commands::export_settings,
             backup::export_chat_backup,
+            backup::merge_chat_backup,
             backup::restore_chat_backup,
             cache_management::get_cache_storage_summary,
             cache_management::clear_app_caches,

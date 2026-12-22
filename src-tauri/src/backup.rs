@@ -19,6 +19,28 @@ pub(crate) async fn restore_chat_backup(
     path: String,
     download_id: Option<String>,
 ) -> Result<(), String> {
+    apply_chat_backup(app, path, download_id, false)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn merge_chat_backup(
+    app: crate::host::AppHandle,
+    path: String,
+    download_id: Option<String>,
+) -> Result<usize, String> {
+    apply_chat_backup(app, path, download_id, true).await
+}
+
+#[cfg(feature = "desktop")]
+async fn apply_chat_backup(
+    app: crate::host::AppHandle,
+    path: String,
+    download_id: Option<String>,
+    merge: bool,
+) -> Result<usize, String> {
     use crate::host::Manager;
     let desktop = app.desktop()?;
     let _barrier = crate::chat::repository::repository(&app)
@@ -29,21 +51,35 @@ pub(crate) async fn restore_chat_backup(
         .chat_runtime()
         .has_running_chats()
     {
-        return Err("请等待聊天完成或停止生成后再恢复 / Stop active chats before restoring".into());
+        return Err(if merge {
+            "请等待聊天完成或停止生成后再导入 / Stop active chats before importing"
+        } else {
+            "请等待聊天完成或停止生成后再恢复 / Stop active chats before restoring"
+        }
+        .into());
     }
-    let _kb_backup = crate::chat::knowledge_base::try_lock_for_restore()?;
+    let _kb_backup = (!merge)
+        .then(crate::chat::knowledge_base::try_lock_for_restore)
+        .transpose()?;
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let download = download_id
         .map(|id| webdav::take_download(&id))
         .transpose()?;
-    crate::host::async_runtime::spawn_blocking(move || {
+    let (count, restart) = crate::host::async_runtime::spawn_blocking(move || {
         // Keep the source alive through extraction, then remove it before restart.
         let _download = download;
-        chat_archive::prepare(&root, Path::new(&path))
+        if merge {
+            chat_archive::prepare_merge(&root, Path::new(&path)).map(|count| (count, count > 0))
+        } else {
+            chat_archive::prepare(&root, Path::new(&path)).map(|()| (0, true))
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
-    desktop.restart();
+    if restart {
+        desktop.restart();
+    }
+    Ok(count)
 }
 
 use std::io::{Read, Write};

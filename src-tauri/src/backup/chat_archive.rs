@@ -5,6 +5,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod merge;
+
 const BOT_DIRECTORY: &str = "bots";
 const BOT_DATABASE: &str = "bots.sqlite";
 const DIRECTORY_VERSIONS: [(&str, u64); 8] = [
@@ -17,7 +19,7 @@ const DIRECTORY_VERSIONS: [(&str, u64); 8] = [
     (crate::chat::knowledge_base::DIRECTORY, 4),
     (BOT_DIRECTORY, 5),
 ];
-const FORMAT: &str = "kivio-chat-backup";
+pub(crate) const FORMAT: &str = "kivio-chat-backup";
 const VERSION: u64 = 5;
 pub(super) const MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
@@ -205,13 +207,26 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_source_root<'a>(text: &'a str, source: &str) -> Option<&'a str> {
+    let trimmed = source.trim_end_matches(['/', '\\']);
+    if let Some(tail) = text.strip_prefix(trimmed) {
+        return tail.starts_with(['/', '\\']).then_some(tail);
+    }
+    let alt = if trimmed.contains('\\') {
+        trimmed.replace('\\', "/")
+    } else if trimmed.contains('/') {
+        trimmed.replace('/', "\\")
+    } else {
+        return None;
+    };
+    text.strip_prefix(&alt)
+        .filter(|tail| tail.starts_with(['/', '\\']))
+}
+
 fn remap(value: &mut serde_json::Value, source: &str, target: &str) {
     match value {
         serde_json::Value::String(text) => {
-            if let Some(tail) = text
-                .strip_prefix(source)
-                .filter(|tail| tail.starts_with(['/', '\\']))
-            {
+            if let Some(tail) = strip_source_root(text, source) {
                 // Only app-owned resource paths move; project working directories stay unchanged.
                 if DIRECTORY_VERSIONS.iter().any(|(dir, _)| {
                     tail.trim_start_matches(['/', '\\'])
@@ -221,7 +236,8 @@ fn remap(value: &mut serde_json::Value, source: &str, target: &str) {
                             .starts_with(&format!("{dir}\\"))
                 }) {
                     *text = format!(
-                        "{target}{}",
+                        "{}{}",
+                        target.trim_end_matches(['/', '\\']),
                         tail.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
                     );
                 }
@@ -242,6 +258,14 @@ fn remap(value: &mut serde_json::Value, source: &str, target: &str) {
 }
 
 pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
+    prepare_archive(root, archive, false).map(|_| ())
+}
+
+pub(crate) fn prepare_merge(root: &Path, archive: &Path) -> Result<usize, String> {
+    prepare_archive(root, archive, true)
+}
+
+fn prepare_archive(root: &Path, archive: &Path, merge_chats: bool) -> Result<usize, String> {
     let stage = stage_path(root);
     if stage.exists() {
         return Err("已有待恢复的聊天备份，请先重启应用".into());
@@ -269,7 +293,10 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         .into_iter()
         .filter_map(|(directory, since)| (version >= since).then_some(directory))
         .collect::<Vec<_>>();
-    for directory in &directories {
+    for directory in directories
+        .iter()
+        .filter(|&&dir| !merge_chats || dir == "conversations")
+    {
         fs::create_dir_all(data.join(directory)).map_err(error)?;
     }
     let mut names = HashSet::new();
@@ -298,7 +325,7 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         {
             return Err(format!("无效或重复的备份路径：{name}"));
         }
-        if is_backup_sidecar(path) {
+        if is_backup_sidecar(path) || (merge_chats && !merge::includes(path)) {
             continue;
         }
         let destination = data.join(path);
@@ -365,7 +392,20 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
             return Err(format!("Bot 数据库备份损坏：{check}"));
         }
     }
-    fs::write(temporary.path().join("ready"), FORMAT).map_err(error)?;
+    let count = if merge_chats {
+        let selected = temporary.path().join("selected");
+        let count = merge::select(root, source, &data.join("conversations"), &selected)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        fs::remove_dir_all(data.join("conversations")).map_err(error)?;
+        fs::rename(selected, data.join("conversations")).map_err(error)?;
+        count
+    } else {
+        0
+    };
+    let mode = if merge_chats { merge::MODE } else { FORMAT };
+    fs::write(temporary.path().join("ready"), mode).map_err(error)?;
     fs::OpenOptions::new()
         .write(true)
         .open(temporary.path().join("ready"))
@@ -374,14 +414,18 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         .map_err(error)?;
     fs::rename(temporary.path(), &stage).map_err(error)?;
     let _ = temporary.keep();
-    Ok(())
+    Ok(count)
 }
 
 /// Before stores open, resume interrupted directory switches. Previous data is retained.
 pub(crate) fn restore_at_startup(root: &Path) -> Result<(), String> {
     let stage = stage_path(root);
-    if !stage.join("ready").exists() {
-        return Ok(());
+    match fs::read_to_string(stage.join("ready")) {
+        Ok(mode) if mode == merge::MODE => return merge::install(root, &stage),
+        Ok(mode) if mode == FORMAT => {}
+        Ok(_) => return Err("无法识别待处理的聊天备份".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(error(err)),
     }
     let previous = stage.join("previous");
     fs::create_dir_all(&previous).map_err(error)?;
@@ -425,6 +469,291 @@ mod tests {
         memory_dir_at, read_layer_at, save_layer_at, tool_modify_at, MemoryLayer,
     };
     use std::io::Write;
+
+    #[test]
+    fn merge_adds_new_chats_and_keeps_both_sides_of_a_diverged_chat() {
+        use serde_json::{json, Value};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let a = workspace.path().join("computer-a");
+        let b = workspace.path().join("computer-b");
+        let a_chats = a.join("conversations");
+        let b_chats = b.join("conversations");
+        let zip = workspace.path().join("from-b.zip");
+        let local_shared_dir = a_chats.join("conv_shared_attachments");
+        let incoming_shared_dir = b_chats.join("conv_shared_attachments");
+        fs::create_dir_all(&local_shared_dir).unwrap();
+        fs::create_dir_all(&incoming_shared_dir).unwrap();
+        fs::write(local_shared_dir.join("same-name.pdf"), b"original on A").unwrap();
+        fs::write(incoming_shared_dir.join("same-name.pdf"), b"original on B").unwrap();
+
+        let chat = |id: &str, messages: Vec<Value>| {
+            json!({
+                "id": id, "title": id, "model": "model", "provider_id": "provider",
+                "created_at": 1, "updated_at": 2, "messages": messages,
+            })
+        };
+        let line = |id: &str, body: &str| {
+            json!({
+                "id": id, "content": body, "role": "user", "timestamp": 1,
+            })
+        };
+        let common = line("msg_first", "shared history");
+        let a_tail = line("msg_a", "only on A");
+        let b_tail = line(
+            "msg_b",
+            &format!(
+                "[report]({})",
+                incoming_shared_dir.join("same-name.pdf").display()
+            ),
+        );
+        let a_shared = chat("conv_shared", vec![common.clone(), a_tail.clone()]).to_string();
+        let live_db = a_chats.join("conv_shared.sqlite3");
+        crate::chat::history_projection::conversation_db::write(&live_db, &a_shared).unwrap();
+        let write = |dir: &Path, id: &str, messages| {
+            fs::write(
+                dir.join(format!("{id}.json")),
+                chat(id, messages).to_string(),
+            )
+            .unwrap();
+        };
+        write(&b_chats, "conv_shared", vec![common.clone(), b_tail]);
+        write(&a_chats, "conv_a_only", vec![a_tail.clone()]);
+        write(
+            &b_chats,
+            "conv_b_only",
+            vec![line("msg_b_only", "new chat on B")],
+        );
+        write(&a_chats, "conv_unchanged", vec![common.clone()]);
+        write(&b_chats, "conv_unchanged", vec![common.clone()]);
+        write(&a_chats, "conv_a_ahead", vec![common.clone(), a_tail]);
+        write(&b_chats, "conv_a_ahead", vec![common]);
+        fs::write(a_chats.join("projects.json"), b"{\"projects\":[]}").unwrap();
+        fs::write(
+            b_chats.join("projects.json"),
+            b"{\"projects\":[{\"id\":\"proj_b\"}]}",
+        )
+        .unwrap();
+        export(&b, &zip).unwrap();
+
+        assert_eq!(prepare_merge(&a, &zip).unwrap(), 2);
+        assert!(!a_chats.join("conv_b_only.json").exists());
+        assert!(prepare(&a, &zip).is_err());
+        restore_at_startup(&a).unwrap();
+        assert_eq!(
+            crate::chat::history_projection::conversation_db::read_body(&live_db).unwrap(),
+            a_shared,
+        );
+        assert_eq!(
+            fs::read(local_shared_dir.join("same-name.pdf")).unwrap(),
+            b"original on A"
+        );
+        assert_eq!(
+            fs::read(a_chats.join("projects.json")).unwrap(),
+            b"{\"projects\":[]}"
+        );
+        assert!(a_chats.join("conv_a_only.json").exists());
+        assert!(a_chats.join("conv_b_only.json").exists());
+
+        let copy_id = crate::chat::storage::conversation_file_ids_in_dir(&a_chats)
+            .unwrap()
+            .into_iter()
+            .find(|id| id.starts_with("conv_import_"))
+            .unwrap();
+        let copy = crate::chat::storage::read_conversation_file(
+            &a_chats.join(format!("{copy_id}.json")),
+            &copy_id,
+        )
+        .unwrap();
+        let copied_file = a_chats
+            .join(format!("{copy_id}_attachments"))
+            .join("same-name.pdf");
+        assert_eq!(copy.id, copy_id);
+        assert_eq!(
+            copy.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["msg_first", "msg_b"]
+        );
+        assert!(copy.messages[1]
+            .content
+            .contains(&*copied_file.to_string_lossy()));
+        assert_eq!(fs::read(copied_file).unwrap(), b"original on B");
+        let listed = crate::chat::storage::load_index_or_scan(&a).unwrap();
+        assert_eq!(listed.conversations.len(), 6);
+        assert!(listed.conversations.iter().any(|row| row.id == copy_id));
+        assert!(listed
+            .conversations
+            .iter()
+            .any(|row| row.id == "conv_b_only"));
+        assert_eq!(prepare_merge(&a, &zip).unwrap(), 0);
+        assert!(!stage_path(&a).exists());
+    }
+
+    #[test]
+    fn merge_round_trip_heals_existing_index_and_handles_cross_separators() {
+        use serde_json::json;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let a = workspace.path().join("computer-a");
+        let b = workspace.path().join("computer-b");
+        let a_chats = a.join("conversations");
+        let a_zip = workspace.path().join("from-a.zip");
+        let b_zip = workspace.path().join("from-b.zip");
+        let artifact_dir = a_chats.join("conv_unchanged_attachments");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let artifact_file = artifact_dir.join("chart.png");
+        fs::write(&artifact_file, b"png").unwrap();
+
+        let slash_path = artifact_file.to_string_lossy().replace('\\', "/");
+        let unchanged = json!({
+            "id": "conv_unchanged", "title": "Unchanged", "model": "m", "provider_id": "p",
+            "created_at": 1, "updated_at": 2,
+            "messages": [{
+                "id": "msg_1", "role": "assistant", "content": "chart ready", "timestamp": 1,
+                "artifacts": [{ "id": "art_1", "name": "chart.png", "mime_type": "image/png", "data_url": "", "path": slash_path }]
+            }],
+        });
+        let b_ahead_base = json!({
+            "id": "conv_b_ahead", "title": "Continued on B", "model": "m", "provider_id": "p",
+            "created_at": 1, "updated_at": 2,
+            "messages": [{ "id": "msg_base", "role": "user", "content": "start", "timestamp": 1 }],
+        });
+        let a_only = json!({
+            "id": "conv_a_only", "title": "Only on A", "model": "m", "provider_id": "p",
+            "created_at": 1, "updated_at": 3,
+            "messages": [{ "id": "msg_a", "role": "user", "content": "private on A", "timestamp": 3 }],
+        });
+        fs::write(a_chats.join("conv_unchanged.json"), unchanged.to_string()).unwrap();
+        fs::write(a_chats.join("conv_b_ahead.json"), b_ahead_base.to_string()).unwrap();
+        export(&a, &a_zip).unwrap();
+
+        // Restore A -> B, then let A and B diverge independently.
+        prepare(&b, &a_zip).unwrap();
+        restore_at_startup(&b).unwrap();
+        fs::write(a_chats.join("conv_a_only.json"), a_only.to_string()).unwrap();
+        // Seed an on-disk index.json on A before merging B back (cold cache simulates restart).
+        let seeded_index = crate::chat::types::ConversationIndex {
+            conversations: ["conv_unchanged", "conv_b_ahead", "conv_a_only"]
+                .into_iter()
+                .map(|id| {
+                    let chat = crate::chat::storage::read_conversation_file(
+                        &a_chats.join(format!("{id}.json")),
+                        id,
+                    )
+                    .unwrap();
+                    crate::chat::types::ConversationListItem::from(&chat)
+                })
+                .collect(),
+        };
+        fs::write(
+            a_chats.join("index.json"),
+            serde_json::to_vec(&seeded_index).unwrap(),
+        )
+        .unwrap();
+
+        let b_chats = b.join("conversations");
+        let mut b_ahead = crate::chat::storage::read_conversation_file(
+            &b_chats.join("conv_b_ahead.json"),
+            "conv_b_ahead",
+        )
+        .unwrap();
+        b_ahead.messages.push(
+            serde_json::from_value(json!({
+                "id": "msg_b_extra", "role": "user", "content": "follow up on B", "timestamp": 4
+            }))
+            .unwrap(),
+        );
+        fs::write(
+            b_chats.join("conv_b_ahead.json"),
+            serde_json::to_vec(&b_ahead).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            b_chats.join("conv_b_new.json"),
+            json!({
+                "id": "conv_b_new", "title": "New on B", "model": "m", "provider_id": "p",
+                "created_at": 5, "updated_at": 5,
+                "messages": [{ "id": "msg_b_new", "role": "user", "content": "fresh on B", "timestamp": 5 }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        export(&b, &b_zip).unwrap();
+
+        // Merge B back into A: conv_unchanged must NOT duplicate despite slash/backslash remap.
+        assert_eq!(prepare_merge(&a, &b_zip).unwrap(), 2);
+        restore_at_startup(&a).unwrap();
+
+        // Cold-start index read must heal existing index.json with the merged conversations.
+        let healed_index = crate::chat::storage::load_index_or_scan(&a).unwrap();
+        assert!(crate::chat::storage::conversation_index_needs_persist(&a));
+        assert_eq!(healed_index.conversations.len(), 5);
+        assert!(healed_index
+            .conversations
+            .iter()
+            .any(|c| c.id == "conv_a_only"));
+        assert!(healed_index
+            .conversations
+            .iter()
+            .any(|c| c.id == "conv_b_new"));
+        assert!(healed_index
+            .conversations
+            .iter()
+            .any(|c| c.id == "conv_b_ahead"));
+        assert!(healed_index
+            .conversations
+            .iter()
+            .any(|c| c.id.starts_with("conv_import_") && c.title.ends_with("（备份副本）")));
+        assert_eq!(prepare_merge(&a, &b_zip).unwrap(), 0);
+    }
+
+    #[test]
+    fn merge_resumes_after_moving_attachments_and_cannot_replace_a_live_chat() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source");
+        let target = workspace.path().join("target");
+        let source_chats = source.join("conversations");
+        let target_chats = target.join("conversations");
+        fs::create_dir_all(source_chats.join("conv_new_attachments")).unwrap();
+        fs::write(
+            source_chats.join("conv_new_attachments/picture.png"),
+            b"image",
+        )
+        .unwrap();
+        fs::write(
+            source_chats.join("conv_new.json"),
+            br#"{"id":"conv_new","title":"incoming","provider_id":"p","model":"m","created_at":1,"updated_at":2,"messages":[]}"#,
+        ).unwrap();
+        let zip = workspace.path().join("backup.zip");
+        export(&source, &zip).unwrap();
+        assert_eq!(prepare_merge(&target, &zip).unwrap(), 1);
+
+        fs::create_dir_all(&target_chats).unwrap();
+        let live_chat = target_chats.join("conv_new.json");
+        fs::write(&live_chat, b"local chat appeared before restart").unwrap();
+        assert!(restore_at_startup(&target).is_err());
+        assert_eq!(
+            fs::read(&live_chat).unwrap(),
+            b"local chat appeared before restart"
+        );
+        assert!(!target_chats.join("conv_new_attachments").exists());
+        fs::remove_file(&live_chat).unwrap();
+
+        fs::rename(
+            stage_path(&target).join("data/conversations/conv_new_attachments"),
+            target_chats.join("conv_new_attachments"),
+        )
+        .unwrap();
+        restore_at_startup(&target).unwrap();
+        assert!(live_chat.exists());
+        assert_eq!(
+            fs::read(target_chats.join("conv_new_attachments/picture.png")).unwrap(),
+            b"image"
+        );
+        assert!(!stage_path(&target).exists());
+    }
 
     #[test]
     fn full_archive_restores_live_bot_data_and_home_files() {
@@ -1053,6 +1382,7 @@ mod tests {
         zip.finish().unwrap();
         let root = workspace.path().join("target");
         assert!(prepare(&root, &path).is_err());
+        assert!(prepare_merge(&root, &path).is_err());
         assert!(!root.exists());
         assert!(!stage_path(&root).exists());
     }

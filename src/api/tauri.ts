@@ -2057,6 +2057,7 @@ export const api = {
   exportSettings: (path: string, share?: boolean) => invokeLocalHost<void>('export_settings', { path, share }),
   exportChatBackup: (path: string) => invokeLocalHost<void>('export_chat_backup', { path }),
   restoreChatBackup: (path: string, downloadId?: string) => invokeLocalHost<void>('restore_chat_backup', { path, downloadId }),
+  mergeChatBackup: (path: string, downloadId?: string) => invokeLocalHost<number>('merge_chat_backup', { path, downloadId }),
   getCacheStorageSummary: () => invokeLocalHost<CacheStorageSummary>('get_cache_storage_summary'),
   clearAppCaches: (categories?: CacheCategoryId[]) =>
     invokeLocalHost<CacheStorageSummary>('clear_app_caches', categories !== undefined ? { categories } : {}),
