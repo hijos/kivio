@@ -398,6 +398,17 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
         return Ok(ImSendOutcome::Cancelled);
     };
     let user_message_id = format!("msg_{}", Uuid::new_v4());
+    let output_dir = super::super::storage::conversation_attachments_dir(app, conversation_id)
+        .ok()
+        .map(|dir| dir.join(format!("im-output-{user_message_id}")));
+    let content = if let Some(dir) = &output_dir {
+        format!(
+            "如果本轮需要交付新生成的图片或文件，可将它们保存到目录 \"{}\"（按需创建），并用 Markdown 链接引用其中的绝对路径（可用 file:/// URL）。消息渠道会把链接对应的文件作为附件发送。\n\n{content}",
+            dir.display()
+        )
+    } else {
+        content
+    };
     let reply = send_backend_user_message(
         app,
         conversation_id,
@@ -414,13 +425,19 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
     let app = app.clone();
     let conversation_id = conversation_id.to_owned();
     crate::host::async_runtime::spawn_blocking(move || {
-        im_turn_outcome(&reply, &user_message_id, |id| {
+        let resolve_presented = |id: &str| {
             // Home can include other IM users and the desktop owner's history.
             if !isolated_thread {
                 return None;
             }
             crate::chat::artifacts::resolve(&app, &conversation_id, id).ok()
-        })
+        };
+        match output_dir.as_deref() {
+            Some(dir) => {
+                im_turn_outcome_with_outputs(&reply, &user_message_id, Some(dir), resolve_presented)
+            }
+            None => im_turn_outcome(&reply, &user_message_id, resolve_presented),
+        }
     })
     .await
     .map_err(|_| "读取本轮附件失败".to_string())?
@@ -429,6 +446,15 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
 pub(crate) fn im_turn_outcome(
     reply: &serde_json::Value,
     user_message_id: &str,
+    resolve_presented: impl FnMut(&str) -> Option<ChatToolArtifact>,
+) -> Result<ImSendOutcome, String> {
+    im_turn_outcome_with_outputs(reply, user_message_id, None, resolve_presented)
+}
+
+pub(crate) fn im_turn_outcome_with_outputs(
+    reply: &serde_json::Value,
+    user_message_id: &str,
+    output_dir: Option<&std::path::Path>,
     mut resolve_presented: impl FnMut(&str) -> Option<ChatToolArtifact>,
 ) -> Result<ImSendOutcome, String> {
     use serde::Deserialize;
@@ -544,6 +570,23 @@ pub(crate) fn im_turn_outcome(
             }
         }
     }
+    if let Some(dir) = output_dir {
+        let mut output_paths = std::collections::HashSet::new();
+        for path in links.iter().filter_map(|link| link.local_path()) {
+            if !path.starts_with(dir)
+                || artifacts.iter().any(|artifact| {
+                    artifact.path.as_deref().map(std::path::Path::new) == Some(path)
+                })
+                || !output_paths.insert(path)
+            {
+                continue;
+            }
+            match im_output_artifact(dir, path) {
+                Some(artifact) => artifacts.push(artifact),
+                None => missing += 1,
+            }
+        }
+    }
     if links.len() > 1 {
         artifacts.sort_by_key(|a| {
             links
@@ -580,6 +623,39 @@ pub(crate) fn im_turn_outcome(
     Ok(ImSendOutcome::Sent {
         reply_text,
         artifacts,
+    })
+}
+
+fn im_output_artifact(dir: &std::path::Path, path: &std::path::Path) -> Option<ChatToolArtifact> {
+    use std::path::Component;
+
+    let relative = path.strip_prefix(dir).ok()?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        || !std::fs::symlink_metadata(dir).ok()?.file_type().is_dir()
+    {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
+    let original = path.canonicalize().ok()?;
+    if original != root.join(relative) {
+        return None;
+    }
+    let metadata = original.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(ChatToolArtifact {
+        id: None,
+        name: path.file_name()?.to_string_lossy().into_owned(),
+        mime_type: mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string(),
+        data_url: String::new(),
+        size_bytes: Some(metadata.len()),
+        path: Some(path.to_str()?.to_owned()),
     })
 }
 
