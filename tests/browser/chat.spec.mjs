@@ -32,7 +32,7 @@ test('Side Ask inherits the open conversation and remembers its own effort after
     })
     await expect(page.getByText('主对话消息', { exact: true })).toBeVisible()
     const panel = page.getByRole('region', { name: '旁路提问' })
-    if (!(await panel.isVisible())) await page.keyboard.press('Control+e')
+    if (!(await panel.isVisible())) await page.keyboard.press('ControlOrMeta+e')
     await expect(panel).toBeVisible()
     return panel
   }

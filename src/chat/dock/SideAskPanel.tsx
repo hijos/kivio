@@ -862,20 +862,21 @@ export const SideAskPanel = memo(function SideAskPanel({
                 />
               </div>
               {thinking.loaded && !thinking.hidden && (
-                <Select
-                  size="sm"
-                  className="shrink-0"
-                  ariaLabel={t.chatThinkingEffort}
-                  title={thinking.notice ?? t.chatThinkingLevel.replace('{level}', thinking.effectiveLabel)}
-                  triggerLabel={thinking.effectiveLabel}
-                  value={thinking.effective}
-                  options={thinking.options}
-                  onChange={(value) => rememberModel({
-                    providerId: effectiveProviderId,
-                    model: effectiveModel,
-                    thinkingLevel: asThinkingLevel(value),
-                  })}
-                />
+                <div className="shrink-0">
+                  <Select
+                    size="sm"
+                    ariaLabel={t.chatThinkingEffort}
+                    title={thinking.notice ?? t.chatThinkingLevel.replace('{level}', thinking.effectiveLabel)}
+                    triggerLabel={thinking.effectiveLabel}
+                    value={thinking.effective}
+                    options={thinking.options}
+                    onChange={(value) => rememberModel({
+                      providerId: effectiveProviderId,
+                      model: effectiveModel,
+                      thinkingLevel: asThinkingLevel(value),
+                    })}
+                  />
+                </div>
               )}
               {canUseConversationContext && (
                 <button
