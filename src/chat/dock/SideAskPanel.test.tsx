@@ -526,4 +526,57 @@ describe('SideAskPanel', () => {
     await pending
     expect(unlistenSecond).toHaveBeenCalledTimes(1)
   })
+
+  it('falls back to main model when remembered model is removed from enabled provider or provider has no selectable models', async () => {
+    const { __resetSettingsCacheForTest, refreshSettingsSnapshot } = await import('../../api/settingsCache')
+    const { saveLastSideAskModel } = await import('../composer/composerPreferences')
+    __resetSettingsCacheForTest()
+    saveLastSideAskModel({ providerId: 'p-alt', model: 'removed-model', thinkingLevel: 'low' })
+    const settingsSpy = vi.spyOn(api, 'getSettings').mockResolvedValue({
+      version: { epoch: 'side-ask-fallback', revision: 1 },
+      settings: {
+        providers: [
+          {
+            id: 'p1',
+            name: 'Primary',
+            providerType: 'openai',
+            baseUrl: 'https://api.example.com',
+            apiKey: 'k',
+            enabled: true,
+            enabledModels: ['gpt-5'],
+            availableModels: ['gpt-5'],
+          },
+          {
+            id: 'p-alt',
+            name: 'Alt',
+            providerType: 'openai',
+            baseUrl: 'https://alt.example.com',
+            apiKey: 'k',
+            enabled: true,
+            enabledModels: [],
+            availableModels: [],
+          },
+        ],
+      } as never,
+    })
+    try {
+      await refreshSettingsSnapshot()
+      render(
+        <SideAskPanel
+          active
+          lang="zh"
+          conversationId="conv-fallback"
+          defaultProviderId="p1"
+          defaultModel="gpt-5"
+          defaultThinkingLevel="medium"
+          request={null}
+        />,
+      )
+
+      expect(screen.getByRole('button', { name: 'gpt-5' })).toBeInTheDocument()
+    } finally {
+      settingsSpy.mockRestore()
+      __resetSettingsCacheForTest()
+    }
+  })
 })

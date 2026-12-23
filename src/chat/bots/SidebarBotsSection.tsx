@@ -1,4 +1,4 @@
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Brain,
@@ -631,10 +631,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       || (topicsByBot.get(row.bot.id) ?? []).some(c => generatingConversationIds.has(c.id))
     : !!row.running
   const priority = (row: SidebarBotRow) =>
-    (row.bot.needsYouCount > 0 ? 100 : 0) + (isRunning(row) ? 40 : 0) + (row.bot.workingCount > 0 ? 10 : 0)
+    (!row.bot.paused && row.bot.needsYouCount > 0 ? 100 : 0)
+    + (isRunning(row) ? 40 : 0)
+    + (!row.bot.paused && row.bot.workingCount > 0 ? 10 : 0)
   const showCollapsedDock = sectionCollapsed && rows.length > 0
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!showCollapsedDock) return
     const el = dockRef.current
     if (!el) return
@@ -657,7 +659,10 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const collapsedPreviewBots = sortedCollapsedRows.slice(0, dockSlotCapacity)
   const overflowCollapsedRows = sortedCollapsedRows.slice(collapsedPreviewBots.length)
   const overflowCount = overflowCollapsedRows.length
-  const overflowNeedsYou = overflowCollapsedRows.reduce((sum, { bot }) => sum + bot.needsYouCount, 0)
+  const overflowNeedsYou = overflowCollapsedRows.reduce(
+    (sum, { bot }) => sum + (bot.paused ? 0 : bot.needsYouCount),
+    0,
+  )
 
   const toggleSectionCollapsed = () => {
     const next = !sectionCollapsed
@@ -676,7 +681,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
           {showCollapsedDock ? (
             <div
               ref={dockRef}
-              className="flex min-w-0 flex-1 items-center gap-0.5"
+              className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-clip py-0.5"
             >
               {collapsedPreviewBots.map((row) => {
                 const { bot } = row
@@ -699,7 +704,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                       size={22}
                       roundedFull
                     />
-                    {bot.needsYouCount > 0 && (
+                    {!bot.paused && bot.needsYouCount > 0 && (
                       <span className="kv-bot-avatar-badge" aria-hidden="true">
                         {badgeText}
                       </span>
@@ -900,7 +905,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             disabled={!row.ready}
                             onClick={() => openRow(row)}
                             onDoubleClick={() => startRenameBot(row)}
-                            title={[bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name, row.owner?.label].filter(Boolean).join('\n')}
+                            title={[
+                              bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name,
+                              isBotGenerating ? (zh ? '数字员工正在处理' : 'Bot is working') : undefined,
+                              row.owner?.label,
+                            ].filter(Boolean).join('\n')}
                             aria-description={row.owner?.label}
                             className={`flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-1 text-left text-[13px] ${
                               isHomeActive ? 'font-medium text-[var(--text)]' : 'font-medium'
@@ -922,12 +931,16 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 <span
                                   className="kv-bot-run-dot"
                                   aria-hidden="true"
-                                  title={zh ? '数字员工正在处理' : 'Bot is working'}
                                 />
                               ) : null}
                             </span>
                             <span className="min-w-0 flex-1 truncate">{bot.name}</span>
                           </button>
+                          {isBotGenerating && (
+                            <span className="sr-only" role="status">
+                              {zh ? `${bot.name} 正在处理` : `${bot.name} is working`}
+                            </span>
+                          )}
 
                           <div className="kv-bot-row-trailing">
                             <span className="kv-bot-row-meta pointer-events-none">

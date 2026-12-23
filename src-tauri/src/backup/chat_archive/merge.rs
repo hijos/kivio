@@ -169,18 +169,24 @@ fn portable_file_url(dir: &str) -> Option<String> {
 }
 
 fn rewrite_directory(value: &mut Value, from: &str, to: &Path) {
-    let to = to.to_string_lossy();
-    if let (Some(source), Some(target)) = (portable_file_url(from), portable_file_url(&to)) {
+    let to_str = to.to_string_lossy();
+    if let (Some(source), Some(target)) = (portable_file_url(from), portable_file_url(&to_str)) {
         rewrite_paths(value, &source, &target);
     }
+    let target_sep = std::path::MAIN_SEPARATOR;
+    let target_dir = format!(
+        "{}{target_sep}",
+        to_str
+            .trim_end_matches(['/', '\\'])
+            .replace(['/', '\\'], &target_sep.to_string())
+    );
     for separator in ['/', '\\'] {
-        let normalized = |path: &str| {
-            let path = path
-                .trim_end_matches(['/', '\\'])
-                .replace(['/', '\\'], &separator.to_string());
-            format!("{path}{separator}")
-        };
-        rewrite_paths(value, &normalized(from), &normalized(&to));
+        let source_dir = format!(
+            "{}{separator}",
+            from.trim_end_matches(['/', '\\'])
+                .replace(['/', '\\'], &separator.to_string())
+        );
+        rewrite_paths(value, &source_dir, &target_dir);
     }
 }
 
@@ -221,7 +227,7 @@ pub(super) fn select(
     selected: &Path,
 ) -> Result<usize, String> {
     let live = root.join("conversations");
-    let mut local_ids: HashMap<_, _> = if directory_exists(&live)? {
+    let local_ids: HashMap<_, _> = if directory_exists(&live)? {
         conversation_file_ids_in_dir(&live)?
             .into_iter()
             .map(|id| (id.to_ascii_lowercase(), id))
@@ -229,13 +235,29 @@ pub(super) fn select(
     } else {
         HashMap::new()
     };
+    let mut staged_ids = std::collections::HashSet::<String>::new();
     fs::create_dir(selected).map_err(error)?;
     let mut count = 0;
     for id in conversation_file_ids_in_dir(incoming)? {
         let path = incoming.join(format!("{id}.json"));
         let mut chat = read_chat(&path, &id)?;
+        let old_attachment_name = attachment_name(&id);
+        let old_dir = live.join(&old_attachment_name);
+        let source_dir = format!(
+            "{}/conversations/{old_attachment_name}",
+            source_root.trim_end_matches(['/', '\\']),
+        );
+        // Normalize embedded attachment paths from the backup's source_root to the
+        // local live dir BEFORE reading history, so re-importing the same cross-machine
+        // archive matches the already-imported conversation instead of false-diverging.
+        if !source_root.trim().is_empty() {
+            let mut normalized = serde_json::to_value(&chat).map_err(error)?;
+            rewrite_directory(&mut normalized, &source_dir, &old_dir);
+            chat = serde_json::from_value(normalized).map_err(error)?;
+        }
         let history = History::read(&chat)?;
-        let local = local_ids.get(&id.to_ascii_lowercase());
+        let id_lower = id.to_ascii_lowercase();
+        let local = local_ids.get(&id_lower);
         if let Some(local) = local {
             let path = conversation_path_in_dir(&live, local)?;
             let local = read_chat(&path, local)?;
@@ -244,13 +266,15 @@ pub(super) fn select(
             }
         }
 
-        let is_copy = local.is_some() || target_is_reserved(root, &id)?;
+        let is_copy =
+            local.is_some() || staged_ids.contains(&id_lower) || target_is_reserved(root, &id)?;
         let next = if is_copy {
             copy_id(&id, &history)?
         } else {
             id.clone()
         };
-        if local_ids.contains_key(&next.to_ascii_lowercase()) {
+        let next_lower = next.to_ascii_lowercase();
+        if local_ids.contains_key(&next_lower) || staged_ids.contains(&next_lower) {
             continue;
         }
         if is_copy && target_is_reserved(root, &next)? {
@@ -291,20 +315,14 @@ pub(super) fn select(
             );
         }
 
-        let old_attachment_name = attachment_name(&id);
         let new_attachment_name = attachment_name(&next);
         let new_dir = live.join(&new_attachment_name);
-        let old_dir = live.join(&old_attachment_name);
         crate::chat::storage::rewrite_conversation_artifact_paths(
             &mut chat,
             &[(old_dir.clone(), new_dir.clone())],
         )?;
         let mut value = serde_json::to_value(chat).map_err(error)?;
         rewrite_directory(&mut value, &old_dir.to_string_lossy(), &new_dir);
-        let source_dir = format!(
-            "{}/conversations/{old_attachment_name}",
-            source_root.trim_end_matches(['/', '\\']),
-        );
         rewrite_directory(&mut value, &source_dir, &new_dir);
 
         let file = fs::File::create(selected.join(format!("{next}.json"))).map_err(error)?;
@@ -314,7 +332,7 @@ pub(super) fn select(
         if directory_exists(&attachments)? {
             fs::rename(attachments, selected.join(new_attachment_name)).map_err(error)?;
         }
-        local_ids.insert(next.to_ascii_lowercase(), next);
+        staged_ids.insert(next_lower);
         count += 1;
     }
     Ok(count)

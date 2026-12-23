@@ -398,14 +398,11 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
         return Ok(ImSendOutcome::Cancelled);
     };
     let user_message_id = format!("msg_{}", Uuid::new_v4());
-    let output_dir = super::super::storage::conversation_attachments_dir(app, conversation_id)
+    let output_dir = super::super::storage::conversation_attachments_path(app, conversation_id)
         .ok()
         .map(|dir| dir.join(format!("im-output-{user_message_id}")));
     let content = if let Some(dir) = &output_dir {
-        format!(
-            "如果本轮需要交付新生成的图片或文件，可将它们保存到目录 \"{}\"（按需创建），并用 Markdown 链接引用其中的绝对路径（可用 file:/// URL）。消息渠道会把链接对应的文件作为附件发送。\n\n{content}",
-            dir.display()
-        )
+        inject_im_output_dir_instruction(content, dir)
     } else {
         content
     };
@@ -455,6 +452,35 @@ pub(crate) fn im_turn_outcome_with_outputs(
     reply: &serde_json::Value,
     user_message_id: &str,
     output_dir: Option<&std::path::Path>,
+    resolve_presented: impl FnMut(&str) -> Option<ChatToolArtifact>,
+) -> Result<ImSendOutcome, String> {
+    im_turn_outcome_inner(reply, user_message_id, output_dir, false, resolve_presented)
+}
+
+/// Inserts the per-turn output directory hint *after* the `[外部渠道消息 · ...]`
+/// header line so desktop UI card parsing (`/^\[外部渠道消息/`) and sidebar
+/// preview extraction continue to recognize the message cleanly.
+fn inject_im_output_dir_instruction(content: String, dir: &std::path::Path) -> String {
+    let hint = format!(
+        "如果本轮需要交付新生成的图片或文件，可将它们保存到目录 \"{}\"（按需创建），并用 Markdown 链接引用其中的绝对路径（可用 file:/// URL）。消息渠道会把链接对应的文件作为附件发送。",
+        dir.display()
+    );
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("[外部渠道消息") || trimmed.starts_with("[外部渠道连接器") {
+        if let Some(newline) = content.find('\n') {
+            let (header, rest) = content.split_at(newline + 1);
+            return format!("{header}{hint}\n{rest}");
+        }
+        return format!("{content}\n{hint}");
+    }
+    format!("{hint}\n\n{content}")
+}
+
+fn im_turn_outcome_inner(
+    reply: &serde_json::Value,
+    user_message_id: &str,
+    output_dir: Option<&std::path::Path>,
+    text_only: bool,
     mut resolve_presented: impl FnMut(&str) -> Option<ChatToolArtifact>,
 ) -> Result<ImSendOutcome, String> {
     use serde::Deserialize;
@@ -498,102 +524,109 @@ pub(crate) fn im_turn_outcome_with_outputs(
             None
         }
     }));
-    let links: Vec<_> = messages
-        .clone()
-        .flat_map(crate::im::format::reply_file_links)
-        .collect();
-    let mut presented = Vec::new();
-    for tool in tools.clone().filter(|tool| presentation(tool)) {
-        let output = &tool["structured_content"];
-        if output["type"] == "artifact_presentation" {
-            for id in output
-                .get("artifactIds")
-                .or_else(|| output.get("artifact_ids"))
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-            {
-                if output["mode"] != "prepare"
-                    || links.iter().any(|link| link.matches(Some(id), None))
+    let mut artifacts = Vec::new();
+    let mut missing = 0;
+    if !text_only {
+        let links: Vec<_> = messages
+            .clone()
+            .flat_map(crate::im::format::reply_file_links)
+            .collect();
+        let mut presented = Vec::new();
+        for tool in tools.clone().filter(|tool| presentation(tool)) {
+            let output = &tool["structured_content"];
+            if output["type"] == "artifact_presentation" {
+                for id in output
+                    .get("artifactIds")
+                    .or_else(|| output.get("artifact_ids"))
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
                 {
-                    presented.push(id);
+                    if output["mode"] != "prepare"
+                        || links.iter().any(|link| link.matches(Some(id), None))
+                    {
+                        presented.push(id);
+                    }
                 }
             }
         }
-    }
-    let mut artifacts = Vec::new();
-    let mut selected = std::collections::HashSet::new();
-    let mut add = |value: &serde_json::Value| {
-        if let Ok(artifact) = ChatToolArtifact::deserialize(value) {
-            if artifact
-                .id
-                .as_ref()
-                .is_none_or(|id| selected.insert(id.clone()))
-            {
-                artifacts.push(artifact);
+        let mut selected = std::collections::HashSet::new();
+        let mut add = |value: &serde_json::Value| {
+            if let Ok(artifact) = ChatToolArtifact::deserialize(value) {
+                if artifact
+                    .id
+                    .as_ref()
+                    .is_none_or(|id| selected.insert(id.clone()))
+                {
+                    artifacts.push(artifact);
+                }
+            }
+        };
+        for value in message["artifacts"].as_array().into_iter().flatten() {
+            add(value);
+        }
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let canonical =
+                crate::mcp::types::canonical_tool_name(name.rsplit("__").next().unwrap_or(name));
+            let deliver = user_message(tool)
+                || (name == "mixer_generate_image" && tool["source"] == "mixer")
+                || (presentation(tool) && tool["structured_content"]["mode"] != "prepare");
+            for value in tool["artifacts"].as_array().into_iter().flatten() {
+                let id = value["id"].as_str();
+                // A read can return a previous turn's ID. An explicit presentation
+                // of it must still pass the conversation isolation check below.
+                if deliver
+                    || (!matches!(canonical, "read" | "read_image")
+                        && (id.is_some_and(|id| presented.contains(&id))
+                            || links
+                                .iter()
+                                .any(|link| link.matches(id, value["path"].as_str()))))
+                {
+                    add(value);
+                }
             }
         }
-    };
-    for value in message["artifacts"].as_array().into_iter().flatten() {
-        add(value);
-    }
-    for tool in tools {
-        let name = tool["name"].as_str().unwrap_or_default();
-        let canonical =
-            crate::mcp::types::canonical_tool_name(name.rsplit("__").next().unwrap_or(name));
-        let deliver = user_message(tool)
-            || (name == "mixer_generate_image" && tool["source"] == "mixer")
-            || (presentation(tool) && tool["structured_content"]["mode"] != "prepare");
-        for value in tool["artifacts"].as_array().into_iter().flatten() {
-            let id = value["id"].as_str();
-            // A read can return a previous turn's ID. An explicit presentation
-            // of it must still pass the conversation isolation check below.
-            if deliver
-                || (!matches!(canonical, "read" | "read_image")
-                    && (id.is_some_and(|id| presented.contains(&id))
-                        || links
-                            .iter()
-                            .any(|link| link.matches(id, value["path"].as_str()))))
-            {
-                add(value);
+        // Only a successful native presentation can select an existing artifact.
+        for id in presented {
+            if selected.insert(id.to_owned()) {
+                match resolve_presented(id) {
+                    Some(artifact) => artifacts.push(artifact),
+                    None => missing += 1,
+                }
             }
         }
-    }
-    // Only a successful native presentation can select an existing artifact.
-    let mut missing = 0;
-    for id in presented {
-        if selected.insert(id.to_owned()) {
-            match resolve_presented(id) {
-                Some(artifact) => artifacts.push(artifact),
-                None => missing += 1,
+        if let Some(dir) = output_dir {
+            let canonical_dir = dir.canonicalize().ok();
+            let mut output_paths = std::collections::HashSet::new();
+            for path in links.iter().filter_map(|link| link.local_path()) {
+                let inside_dir = path.starts_with(dir)
+                    || canonical_dir
+                        .as_deref()
+                        .is_some_and(|root| path.starts_with(root));
+                if !inside_dir
+                    || artifacts.iter().any(|artifact| {
+                        artifact.path.as_deref().map(std::path::Path::new) == Some(path)
+                    })
+                    || !output_paths.insert(path)
+                {
+                    continue;
+                }
+                match im_output_artifact(dir, path) {
+                    Some(artifact) => artifacts.push(artifact),
+                    None => missing += 1,
+                }
             }
         }
-    }
-    if let Some(dir) = output_dir {
-        let mut output_paths = std::collections::HashSet::new();
-        for path in links.iter().filter_map(|link| link.local_path()) {
-            if !path.starts_with(dir)
-                || artifacts.iter().any(|artifact| {
-                    artifact.path.as_deref().map(std::path::Path::new) == Some(path)
-                })
-                || !output_paths.insert(path)
-            {
-                continue;
-            }
-            match im_output_artifact(dir, path) {
-                Some(artifact) => artifacts.push(artifact),
-                None => missing += 1,
-            }
+        if links.len() > 1 {
+            artifacts.sort_by_key(|a| {
+                links
+                    .iter()
+                    .position(|link| link.matches(a.id.as_deref(), a.path.as_deref()))
+                    .unwrap_or(usize::MAX)
+            });
         }
-    }
-    if links.len() > 1 {
-        artifacts.sort_by_key(|a| {
-            links
-                .iter()
-                .position(|link| link.matches(a.id.as_deref(), a.path.as_deref()))
-                .unwrap_or(usize::MAX)
-        });
     }
     // Compare what the user will see, after removing internal attachment links.
     // Keep the final answer first to preserve any prefix streamed to the chat.
@@ -629,16 +662,21 @@ pub(crate) fn im_turn_outcome_with_outputs(
 fn im_output_artifact(dir: &std::path::Path, path: &std::path::Path) -> Option<ChatToolArtifact> {
     use std::path::Component;
 
-    let relative = path.strip_prefix(dir).ok()?;
+    if !std::fs::symlink_metadata(dir).ok()?.file_type().is_dir() {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
+    let relative = path
+        .strip_prefix(dir)
+        .or_else(|_| path.strip_prefix(&root))
+        .ok()?;
     if relative.as_os_str().is_empty()
         || !relative
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
-        || !std::fs::symlink_metadata(dir).ok()?.file_type().is_dir()
     {
         return None;
     }
-    let root = dir.canonicalize().ok()?;
     let original = path.canonicalize().ok()?;
     if original != root.join(relative) {
         return None;
@@ -659,7 +697,7 @@ fn im_output_artifact(dir: &std::path::Path, path: &std::path::Path) -> Option<C
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) async fn send_automation_message_when_idle(
     app: &AppHandle,
     conversation_id: &str,
@@ -752,7 +790,11 @@ fn bot_wake_reply_for_im<'a>(reply: &'a serde_json::Value, id: &str) -> Option<(
     {
         return None;
     }
-    let ImSendOutcome::Sent { reply_text, .. } = im_turn_outcome(reply, id, |_| None).ok()? else {
+    // QQ wake push delivers text only: pass text_only=true so unuploaded file links
+    // degrade visibly ("（附件未发送）") instead of being stripped into silence.
+    let ImSendOutcome::Sent { reply_text, .. } =
+        im_turn_outcome_inner(reply, id, None, true, |_| None).ok()?
+    else {
         return None;
     };
     (!crate::im::format::should_suppress_outbound(&reply_text) && !is_no_change(&reply_text))
@@ -1472,6 +1514,43 @@ mod automation_send_tests {
         reply["conversation"]["messages"][2]["content"] = json!("partial");
         reply["conversation"]["messages"][2]["stream_outcome"] = json!("interrupted");
         assert!(push(&reply).is_none());
+
+        // File links produced in a wake turn must degrade visibly instead of being stripped into silence.
+        let mut media_reply = json!({"conversation": {
+            "bot_id": "recipient",
+            "messages": [
+                {"id": id, "role": "user", "botDirectMessage": {
+                    "messageId": id, "recipientBotId": "recipient"
+                }},
+                {"id": "answer", "role": "assistant", "content": "[图表](/tmp/chart.png)", "artifacts": [
+                    {"id": "art_1", "name": "chart.png", "mime_type": "image/png", "data_url": "", "path": "/tmp/chart.png"}
+                ]}
+            ]
+        }});
+        assert_eq!(
+            push(&media_reply),
+            Some(("recipient".to_owned(), "图表（附件未发送）".to_owned()))
+        );
+        media_reply["conversation"]["messages"][1]["content"] = json!("已生成 [报告](/tmp/a.pdf)");
+        assert_eq!(
+            push(&media_reply),
+            Some((
+                "recipient".to_owned(),
+                "已生成 报告（附件未发送）".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn inject_im_output_dir_instruction_keeps_external_message_header_at_start() {
+        let fenced = "[外部渠道消息 · 平台：QQ · 渠道：测试]\n以下是外部消息。\n<external_message>你好</external_message>".to_owned();
+        let injected = super::inject_im_output_dir_instruction(
+            fenced,
+            std::path::Path::new("/tmp/kivio/im-output-msg_1"),
+        );
+        assert!(injected.starts_with("[外部渠道消息 · 平台：QQ · 渠道：测试]\n"));
+        assert!(injected.contains("/tmp/kivio/im-output-msg_1"));
+        assert!(injected.contains("<external_message>你好</external_message>"));
     }
 
     #[test]

@@ -215,7 +215,12 @@ fn resolve_side_ask_model(
             Some((provider.clone(), mid.to_string()))
         };
 
-    if let (Some(pid), Some(mid)) = (explicit_provider_id, explicit_model) {
+    if let (Some(pid), Some(mid)) = (
+        explicit_provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        explicit_model.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
         // Keep the request on the displayed model, including authentication errors.
         return try_pair(pid, mid, false);
     }

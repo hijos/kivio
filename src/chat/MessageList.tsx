@@ -3161,7 +3161,8 @@ function MessageListBase({
     }
     if (!currentQuoteJump && handledFocusRef.current?.conversationId === conversationId
       && handledFocusRef.current.messageId === focusId) return
-    if (focusedTurnWork && (focusReasoning || focusedTurnWork.foldAnswer) && !focusedTurnWork.open) {
+    const shouldRevealReasoning = !currentQuoteJump && focusReasoning
+    if (focusedTurnWork && (shouldRevealReasoning || focusedTurnWork.foldAnswer) && !focusedTurnWork.open) {
       focusedTurnWork.reveal()
       return
     }
@@ -3187,7 +3188,7 @@ function MessageListBase({
     const generation = beginMessageNavigationHydrate()
     navigatorSettleGenerationRef.current = generation
     clearNavigatorPrepare()
-    if (focusReasoning) setReasoningReveal({ messageId: focusId, generation })
+    if (shouldRevealReasoning) setReasoningReveal({ messageId: focusId, generation })
     const targetIndex = quoteLive ? null : focusTargetIndex
     setForceMountRenderIndex(targetIndex)
     prepareThenJumpToNavigatorNode(generation, targetIndex, focusId, currentQuoteJump?.source)

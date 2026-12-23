@@ -299,7 +299,7 @@
     background-color var(--kv-dur-fast) var(--kv-ease-out);
 }
 
-.kv-bot-dock-avatar:hover {
+.kv-bot-dock-avatar:hover:not(:disabled) {
   transform: translateY(-1px) scale(1.07);
   background-color: color-mix(in srgb, var(--text) 5%, transparent);
   z-index: 6;
@@ -313,11 +313,7 @@
 }
 
 .kv-bot-dock-expand-count.has-alert {
-  color: #b45309;
-}
-
-.dark .kv-bot-dock-expand-count.has-alert {
-  color: #fcd34d;
+  color: var(--warning);
 }
 
 .kv-bot-avatar-badge {
@@ -333,8 +329,8 @@
   padding: 0 3px;
   border-radius: 999px;
   border: 1.5px solid var(--theme-surface-soft);
-  background-color: #e88b0c;
-  color: #ffffff;
+  background-color: var(--warning);
+  color: var(--text-onaccent, #ffffff);
   font-size: 9px;
   font-weight: 700;
   line-height: 1;
@@ -342,26 +338,19 @@
   pointer-events: none;
 }
 
-.dark .kv-bot-avatar-badge {
-  background-color: #f59e0b;
-}
-
 .kv-bot-run-dot {
   position: absolute;
-  right: 0;
-  bottom: 0;
+  right: -1px;
+  bottom: -1px;
   z-index: 4;
-  width: 7px;
-  height: 7px;
+  box-sizing: content-box;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   border: 1.5px solid var(--theme-surface-soft);
-  background-color: #10b981;
+  background-color: var(--success);
   pointer-events: none;
   animation: kv-bot-run-pulse 2s ease-in-out infinite;
-}
-
-.dark .kv-bot-run-dot {
-  background-color: #34d399;
 }
 
 .kv-bot-wait-dot {
@@ -369,11 +358,12 @@
   right: -1px;
   bottom: -1px;
   z-index: 4;
-  width: 8px;
-  height: 8px;
+  box-sizing: content-box;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   border: 1.5px solid var(--theme-surface-soft);
-  background-color: #f59e0b;
+  background-color: var(--warning);
 }
 
 .kv-bot-count-pill {
@@ -538,10 +528,10 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
 @keyframes kv-bot-run-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.42);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 42%, transparent);
   }
   55% {
-    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 0%, transparent);
   }
 }
 

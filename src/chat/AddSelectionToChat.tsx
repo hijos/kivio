@@ -91,7 +91,7 @@ export function AddSelectionToChat({ containerEl, conversationId, lang }: {
         setState(null)
         return
       }
-      const range = sel.getRangeAt(0)
+      const range = sel.getRangeAt(0).cloneRange()
       const rect = resolveSelectionRect(range)
       if (!rect) {
         setState(null)

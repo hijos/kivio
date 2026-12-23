@@ -208,14 +208,14 @@ export const SideAskPanel = memo(function SideAskPanel({
     ? { providerId: defaultProviderId, model: defaultModel }
     : resolveFallbackChatModel(settings)
   const savedProvider = settings?.providers?.find((provider) => provider.id === manualModel?.providerId)
+  const savedProviderModels = savedProvider
+    ? (savedProvider.enabledModels.length > 0 ? savedProvider.enabledModels : savedProvider.availableModels)
+    : []
   const savedModelSelectable = Boolean(
     savedProvider
     && isProviderEnabled(savedProvider)
     && manualModel
-    && (
-      (savedProvider.enabledModels.length > 0 && savedProvider.enabledModels.includes(manualModel.model))
-      || (savedProvider.enabledModels.length === 0 && (savedProvider.availableModels.length === 0 || savedProvider.availableModels.includes(manualModel.model)))
-    ),
+    && savedProviderModels.includes(manualModel.model),
   )
   const selectedModel = !settings || savedModelSelectable ? manualModel : null
   const { providerId: effectiveProviderId, model: effectiveModel } = selectedModel ?? mainModel

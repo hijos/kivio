@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { readClientCache, resetClientCacheDbForTests } from '../utils/clientCacheDb'
+import { readClientCache, resetClientCacheDbForTests, writeClientCache } from '../utils/clientCacheDb'
 import {
   beginComposerDraftOperation,
   draftKey,
@@ -171,6 +171,67 @@ describe('composerDraft', () => {
       expect((await readClientCache<{ input: string }>('composer-draft', toKey, { schemaVersion: 1 }))?.payload.input).toBe(
         'migrating text',
       )
+    })
+
+    it('persists and hydrates structured quotes with comments and source locations while rejecting malformed quote payloads', async () => {
+      const key = draftKey('conv-structured-quote')
+      const structuredQuote = {
+        text: '原文片段内容',
+        comment: '帮我改得更简练',
+        source: {
+          messageId: 'msg-42',
+          scope: 'segment:seg-1',
+          start: 10,
+          length: 6,
+          prefix: '原文片段内容',
+          suffix: '',
+        },
+      }
+      setComposerDraft(key, {
+        input: '请参考引用',
+        quotes: ['legacy plain quote', structuredQuote],
+        attachments: [],
+      })
+      await flushComposerDraftPersistence()
+
+      // Mutating caller object after write must not corrupt stored draft.
+      structuredQuote.source.messageId = 'mutated'
+      resetComposerDraftsForTests({ keepStorage: true })
+      await hydrateComposerDrafts()
+      expect(getComposerDraft(key)).toEqual({
+        input: '请参考引用',
+        quotes: [
+          'legacy plain quote',
+          {
+            text: '原文片段内容',
+            comment: '帮我改得更简练',
+            source: {
+              messageId: 'msg-42',
+              scope: 'segment:seg-1',
+              start: 10,
+              length: 6,
+              prefix: '原文片段内容',
+              suffix: '',
+            },
+          },
+        ],
+        attachments: [],
+      })
+
+      // Malformed quote source (length <= 0) must be discarded on hydration.
+      const badKey = draftKey('conv-bad-quote')
+      await writeClientCache(
+        'composer-draft',
+        badKey,
+        {
+          input: 'bad',
+          quotes: [{ text: 'x', source: { messageId: 'm1', scope: '', start: 0, length: 0, prefix: 'x', suffix: '' } }],
+        },
+        { schemaVersion: 1 },
+      )
+      resetComposerDraftsForTests({ keepStorage: true })
+      await hydrateComposerDrafts()
+      expect(getComposerDraft(badKey)).toBeUndefined()
     })
   })
 })

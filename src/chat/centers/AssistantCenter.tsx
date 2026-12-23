@@ -571,7 +571,7 @@ export function AssistantCenter({
         </div>
       </header>
 
-      <main className="kv-ext-scroll custom-scrollbar">
+      <div className="kv-ext-scroll custom-scrollbar">
         <div className="kv-ext-inner">
           {bannerError && <ErrorNotice message={bannerError} />}
           {loading ? (
@@ -629,7 +629,7 @@ export function AssistantCenter({
             </div>
           )}
         </div>
-      </main>
+      </div>
     </>
   )
 
@@ -643,7 +643,7 @@ export function AssistantCenter({
     const skillNames = usedSkillIds.map((id) => skills.find((s) => s.id === id)?.name ?? id)
     const systemPrompt = assistant.system_prompt ?? assistant.systemPrompt ?? ''
     return (
-      <main className="kv-ext-scroll custom-scrollbar">
+      <div className="kv-ext-scroll custom-scrollbar">
         <div className="kv-ext-inner pt-3">
           {bannerError && <ErrorNotice message={bannerError} />}
           <div className="kv-ext-subbar">
@@ -768,14 +768,14 @@ export function AssistantCenter({
             </div>
           </div>
         </div>
-      </main>
+      </div>
     )
   }
 
   const renderEdit = () => {
     if (!draft) return renderList()
     return (
-      <main className="kv-ext-scroll custom-scrollbar">
+      <div className="kv-ext-scroll custom-scrollbar">
         <div className="kv-ext-inner pt-3">
           {bannerError && <ErrorNotice message={bannerError} />}
           <div className="kv-ext-subbar">
@@ -966,12 +966,43 @@ export function AssistantCenter({
             </div>
           </div>
         </div>
-      </main>
+      </div>
     )
   }
 
+  const keyActionsRef = useRef({ handleBackFromEdit, leaveEditIfSettled, saveDraft, saving })
+  keyActionsRef.current = { handleBackFromEdit, leaveEditIfSettled, saveDraft, saving }
+
+  useEffect(() => {
+    if (view === 'list') return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.closest('dialog[open]')) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (view === 'edit') keyActionsRef.current.handleBackFromEdit()
+        else setView('list')
+      } else if (view === 'edit' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        e.stopPropagation()
+        const actions = keyActionsRef.current
+        if (!actions.saving) {
+          const editingSession = assistantDraftStore.getSnapshot().session
+          void actions.saveDraft().then((saved) => {
+            if (actions.leaveEditIfSettled(saved, editingSession)) setView('detail')
+          })
+        }
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
+  }, [view])
+
   return (
-    <section className="kv kv-ext-page assistant-center-root">
+    <section
+      className="kv kv-ext-page assistant-center-root"
+      data-own-escape={view !== 'list' ? '' : undefined}
+    >
       {view === 'list' && renderList()}
       {view === 'detail' && renderDetail()}
       {view === 'edit' && renderEdit()}

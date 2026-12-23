@@ -1453,4 +1453,56 @@ mod tests {
 
         drop(conn);
     }
+
+    #[test]
+    fn merge_reimporting_cross_machine_archive_with_embedded_attachment_links_is_idempotent() {
+        let workspace = tempfile::tempdir().unwrap();
+        let machine_a = workspace.path().join("machine-a");
+        let machine_b = workspace.path().join("machine-b");
+        let archive = workspace.path().join("machine-a.zip");
+
+        let a_att = machine_a.join("conversations/conv_cross_attachments");
+        fs::create_dir_all(&a_att).unwrap();
+        fs::write(a_att.join("report.pdf"), b"pdf-bytes").unwrap();
+        let embedded = format!("请看附件 [report]({}/report.pdf)", a_att.to_string_lossy());
+        let chat = serde_json::json!({
+            "id": "conv_cross",
+            "title": "跨机附件测试",
+            "provider_id": "",
+            "model": "",
+            "created_at": 10,
+            "updated_at": 20,
+            "messages": [
+                {"id": "m1", "role": "user", "content": embedded, "timestamp": 10},
+                {"id": "m2", "role": "assistant", "content": "收到", "timestamp": 20}
+            ]
+        });
+        fs::write(
+            machine_a.join("conversations/conv_cross.json"),
+            serde_json::to_vec(&chat).unwrap(),
+        )
+        .unwrap();
+        export(&machine_a, &archive).unwrap();
+
+        // First import into machine_b should import 1 conversation and rewrite embedded path.
+        assert_eq!(prepare_merge(&machine_b, &archive).unwrap(), 1);
+        restore_at_startup(&machine_b).unwrap();
+        let live_text =
+            fs::read_to_string(machine_b.join("conversations/conv_cross.json")).unwrap();
+        assert!(live_text.contains(
+            &machine_b
+                .join("conversations/conv_cross_attachments")
+                .to_string_lossy()
+                .to_string()
+        ));
+
+        // Second import of the exact same ZIP must skip cleanly (0 new conversations, no duplicate copy).
+        assert_eq!(prepare_merge(&machine_b, &archive).unwrap(), 0);
+        let ids: Vec<_> = fs::read_dir(machine_b.join("conversations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".json"))
+            .collect();
+        assert_eq!(ids, vec!["conv_cross.json"]);
+    }
 }

@@ -563,24 +563,26 @@ export function SidebarExtensionShortcutsRow({
               key={item.id}
               className="flex items-center justify-between gap-2 rounded-lg border border-[var(--divider)] px-2.5 py-1.5"
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <Checkbox
-                  checked={enabled}
-                  onChange={(checked) => toggleItem(item.id, checked)}
-                  ariaLabel={label}
-                />
-                <span className={`flex h-4 w-4 shrink-0 items-center justify-center ${enabled ? 'text-[var(--text-muted)]' : 'text-[var(--text-faint)]'}`}>
-                  <Icon size={15} strokeWidth={1.75} />
+              <Checkbox
+                className="min-w-0 flex-1"
+                checked={enabled}
+                onChange={(checked) => toggleItem(item.id, checked)}
+                ariaLabel={label}
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span className={`flex h-4 w-4 shrink-0 items-center justify-center ${enabled ? 'text-[var(--text-muted)]' : 'text-[var(--text-faint)]'}`}>
+                    <Icon size={15} strokeWidth={1.75} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className={`block truncate text-[13px] ${enabled ? 'font-medium text-[var(--text)]' : 'text-[var(--text-muted)]'}`}>
+                      {label}
+                    </span>
+                    <span className="block truncate text-[11.5px] text-[var(--text-faint)]">
+                      {item.description(lang)}
+                    </span>
+                  </span>
                 </span>
-                <div className="min-w-0 flex-1">
-                  <div className={`truncate text-[13px] ${enabled ? 'font-medium text-[var(--text)]' : 'text-[var(--text-muted)]'}`}>
-                    {label}
-                  </div>
-                  <div className="truncate text-[11.5px] text-[var(--text-faint)]">
-                    {item.description(lang)}
-                  </div>
-                </div>
-              </div>
+              </Checkbox>
               {enabled && enabledIds.length > 1 && (
                 <div className="flex shrink-0 items-center gap-0.5">
                   <IconButton
