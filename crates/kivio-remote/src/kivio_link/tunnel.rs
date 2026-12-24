@@ -2099,6 +2099,17 @@ impl KivioLinkHostConnector {
         event: &kivio_host_core::chat_protocol::ChatProtocolEvent,
         summary: Option<kivio_host_core::chat_protocol::ChatConversationRunSummary>,
     ) {
+        let conv_id = match event {
+            kivio_host_core::chat_protocol::ChatProtocolEvent::Run(env) => {
+                env.conversation_id.as_str()
+            }
+            kivio_host_core::chat_protocol::ChatProtocolEvent::Conversation(env) => {
+                env.conversation_id.as_str()
+            }
+        };
+        if kivio_host_core::shell::is_bot_group_seat_conversation_id(conv_id) {
+            return;
+        }
         let cfg = self.config.lock().clone();
         if !cfg.enabled || !cfg.notifications_enabled {
             return;

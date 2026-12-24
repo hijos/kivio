@@ -858,6 +858,13 @@ impl RemoteWebGateway {
         if self.events.receiver_count() > 0 {
             let _ = self.events.send(Arc::new(event.clone()));
         }
+        let conv_id = match event {
+            ChatProtocolEvent::Run(env) => env.conversation_id.as_str(),
+            ChatProtocolEvent::Conversation(env) => env.conversation_id.as_str(),
+        };
+        if kivio_host_core::shell::is_bot_group_seat_conversation_id(conv_id) {
+            return;
+        }
         self.kivio_link
             .connector()
             .observe_protocol_for_awareness_with_summary(event, summary);

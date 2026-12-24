@@ -4849,6 +4849,40 @@ mod tests {
             .stale_running_conversation_ids()
             .unwrap()
             .is_empty());
+
+        // Hidden Bot Group Room seat conversations (`conv_bgs_*`) still stream live `chat_protocol`
+        // frames to open room viewers, while recording zero `shell_event` directory mutations.
+        let seq_before = fixture.gateway.kivio_link().shell().latest_sequence();
+        fixture.gateway.observe_protocol_with_summary(
+            &ChatProtocolEvent::Run(ChatRunEventEnvelope {
+                protocol_version: CHAT_PROTOCOL_VERSION,
+                scope: ChatProtocolScope::Run,
+                conversation_id: "conv_bgs_seat_1".into(),
+                run_id: "seat_run_1".into(),
+                message_id: "msg_seat_1".into(),
+                seq: 1,
+                base_revision: 1,
+                event: ChatRunEvent::RunStarted { recovery: None },
+            }),
+            Some(ChatConversationRunSummary {
+                is_running: true,
+                wait_kind: None,
+            }),
+        );
+        let seat_frame = frame(&mut ws).await;
+        assert_eq!(seat_frame["type"], "chat_protocol");
+        assert_eq!(seat_frame["event"]["conversationId"], "conv_bgs_seat_1");
+        assert_eq!(
+            fixture.gateway.kivio_link().shell().latest_sequence(),
+            seq_before
+        );
+        assert!(fixture
+            .gateway
+            .kivio_link()
+            .shell()
+            .stale_running_conversation_ids()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

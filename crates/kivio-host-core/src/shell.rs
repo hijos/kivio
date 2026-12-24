@@ -26,8 +26,16 @@ pub const SHELL_REPLAY_PAYLOAD_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CHANGED_AGGREGATES: usize = 50;
 pub const NEWEST_SETTLED_PER_GROUP: usize = 25;
 pub const MAX_ARCHIVED_SNAPSHOT_THREADS: usize = 200;
+pub const BOT_GROUP_SEAT_CONV_PREFIX: &str = "conv_bgs_";
 const MAX_STORED_EVENTS: u64 = 5_000;
 const MAX_STORED_RECEIPTS: usize = 10_000;
+
+/// Hidden per-member seat conversations backing Bot Group Rooms (`conv_bgs_*`).
+/// Never expose these internal conversations in `ShellStream`, multi-device directories,
+/// inbox notifications, or cloud activity feeds.
+pub fn is_bot_group_seat_conversation_id(id: &str) -> bool {
+    id.trim().starts_with(BOT_GROUP_SEAT_CONV_PREFIX)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -477,7 +485,10 @@ pub fn build_trimmed_shell_snapshot(
     let (mut archived_threads, active_threads): (
         Vec<ShellConversationRow>,
         Vec<ShellConversationRow>,
-    ) = all_threads.into_iter().partition(|row| row.archived);
+    ) = all_threads
+        .into_iter()
+        .filter(|row| !is_bot_group_seat_conversation_id(&row.id))
+        .partition(|row| row.archived);
     archived_threads.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)

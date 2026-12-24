@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const BOT_GROUP_SEAT_CONV_PREFIX: &str = "conv_bgs_";
+pub use kivio_host_core::shell::{is_bot_group_seat_conversation_id, BOT_GROUP_SEAT_CONV_PREFIX};
 pub const BOT_GROUP_ROOM_PREFIX: &str = "bgr_";
 pub const BOT_GROUP_THREAD_PREFIX: &str = "bgt_";
 pub const BOT_GROUP_OP_PREFIX: &str = "bgt_op_";
@@ -16,10 +16,6 @@ pub const MAX_AUTO_HOPS: u32 = 6;
 /// Keep assembled group turn prompts safely below that ceiling.
 pub const MAX_GROUP_PROMPT_UTF8_BYTES: usize = 15_600;
 pub const MAX_SINGLE_REPLY_CONTEXT_BYTES: usize = 5_600;
-
-pub fn is_bot_group_seat_conversation_id(id: &str) -> bool {
-    id.trim().starts_with(BOT_GROUP_SEAT_CONV_PREFIX)
-}
 
 pub fn is_bot_group_operation_id(id: &str) -> bool {
     id.trim().starts_with(BOT_GROUP_OP_PREFIX)

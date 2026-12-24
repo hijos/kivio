@@ -1576,7 +1576,16 @@ pub(crate) fn chat_delete_assistant(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn device_pending_interactions(state: State<'_, AppState>) -> Vec<Value> {
-    state.chat_protocol().pending_interaction_refs()
+    state
+        .chat_protocol()
+        .pending_interaction_refs()
+        .into_iter()
+        .filter(|entry| {
+            entry["conversationId"]
+                .as_str()
+                .is_none_or(|cid| !kivio_host_core::shell::is_bot_group_seat_conversation_id(cid))
+        })
+        .collect()
 }
 
 /// Only inspect registered projects, never a path supplied by a remote client.

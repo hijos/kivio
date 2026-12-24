@@ -2,6 +2,21 @@
 
 适用于桌面观察端、桌面与独立宿主、Kivio Link 和手机。对话和任务始终由原宿主执行。任何一层掉线都不能把远端请求改投本机，或把另一个账号、另一台设备的缓存当作当前数据。界面和数据归属沿用[多设备切换设计](multi-device-switching.md)和[环境约定](environments.md)。
 
+## 统一线路契约与局域网证书指纹直连
+
+桌面观察端、独立宿主、`Kivio Link` 与手机客户端共用同一套线路发现、广播顺序、配对链接与防降级规则：
+
+1. **宿主 `directEndpoints` 权威广播顺序**（`GET /api/v1/descriptor` 与 `Kivio Link` 目录）：
+   - **第一顺位：公信 CA Tailscale Serve HTTPS**（`https://<machine>.tail*.ts.net/`，`tlsFingerprint` 省略）。具备标准系统 CA 证书与 WireGuard 跨网可达性，桌面、浏览器与手机均可直接校验连接。
+   - **第二顺位：伴生局域网证书指纹 HTTPS**（`https://<ip>:<tls_port>/`，携带 `tlsFingerprint: "sha256:<64位小写十六进制>"`）。当宿主开启 `Kivio Link` 或局域网网页访问时自动启用持久化 ECDSA P-256 自签名证书（保存在宿主私有目录 `kivio_link/lan_tls.json`，`0700`/`0600` 原子写入，绝不使用系统钥匙串）；同一方案内物理局域网网卡（`kind: "lan"`）排在虚拟 Mesh 网卡（`kind: "tailnet"`）之前。
+   - **第三顺位：局域网明文 HTTP**（`http://<ip>:<port>/`）。仅在开启局域网网页访问时供同源浏览器 `SessionBasic` Cookie 配对使用，**严禁**用于承载 `OwnerFullDevice` / `Kivio Link` 的 DPoP 凭据。
+2. **统一叶子证书指纹校验与扫码配对格式**：
+   - 指纹固定对服务端 X.509 **叶子证书原始 DER 字节**计算 SHA-256（`sha256:<64-lowercase-hex>`），客户端在 TLS 握手中以常量时间比对指纹（桌面经本机回环 `PinnedTlsProxyManager`，Android 经 `OkHttp` 自定义 `X509TrustManager` + `HostnameVerifier`，iOS 经 `URLSession` 独立指纹会话 `SecCertificateCopyData` 校验）；格式非法或指纹不匹配一律失败关闭（Fail-Closed），且不与普通公信 CA 连接池混用。
+   - 一次性扫码配对链接统一使用 URL Fragment（绝不随 HTTP 请求出站）：公信 HTTPS 为 `https://<host>[:port][/prefix]/#pair=<code>`，伴生局域网 HTTPS 为 `https://<host>:<port>[/prefix]/#pair=<code>&fp=sha256:<64-hex>`。
+3. **云托管学习线路生命周期与内部会话隔离**：
+   - 从 `Kivio Link` 目录学到的直连线路（含 Tailscale HTTPS 与局域网 `tlsFingerprint` 直连，上限最多保留前 3 条有效 HTTPS 线路）与主账号同生命周期：账号登出、切换或 `LOGIN` 失效时同步锁定并清理所有云托管学习线路，保留用户独立扫码的手动直连；当宿主轮换 `tlsFingerprint` 时立即断开旧流并按新指纹重建连接。
+   - 宿主内部会话（如数字员工群聊房间的成员隐藏席位 `conv_bgs_*`）仅向打开该群聊房间的视图推送实时 `chat_protocol` 帧，严禁进入 `ShellStream` 目录快照/增量、收件箱待办交互或 `Kivio Link` 云端活动列表。
+
 ## 一条连接只由一处负责重试
 
 | 层次与负责人 | 哪个信号有效 | 出错时用户还能做什么 |

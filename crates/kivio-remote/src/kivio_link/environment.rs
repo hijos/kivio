@@ -479,7 +479,7 @@ fn resolve_bound_direct_endpoints_with_scheme(
         }
     }
 
-    candidates
+    let mut out: Vec<ServerDirectEndpoint> = candidates
         .into_iter()
         .filter(|ip| {
             !on_cloud_vm
@@ -510,7 +510,11 @@ fn resolve_bound_direct_endpoints_with_scheme(
                 tls_fingerprint: tls_fingerprint.map(str::to_owned),
             }
         })
-        .collect()
+        .collect();
+    // Order physical LAN endpoints ahead of virtual mesh/Tailnet IP endpoints so
+    // same-Wi-Fi LAN routes take precedence over mesh overlay IPs within the same scheme.
+    out.sort_by_key(|ep| matches!(ep.kind, DirectEndpointKind::Tailnet));
+    out
 }
 
 /// Raw 300ms TCP connect probe to `169.254.169.254:80` (skips all HTTP proxies).
@@ -1372,63 +1376,8 @@ impl EnvironmentDescriptorService {
             || bound_addr.is_some_and(|addr| !addr.ip().is_loopback() && addr.port() != 0);
 
         let mut endpoints = Vec::new();
-        if need_lan_interfaces {
-            let on_cloud_vm = self.is_cloud_vm().await;
-            let interfaces = collect_system_interfaces();
-            let need_linux_bridges = self.platform.os == "linux"
-                && (lan_tls.is_some() || bound_addr.is_some_and(|addr| addr.ip().is_unspecified()));
-            let isolated_bridges = if need_linux_bridges {
-                let names: Vec<String> = interfaces.keys().cloned().collect();
-                tokio::task::spawn_blocking(move || {
-                    read_isolated_linux_bridges(&names, Path::new("/sys/class/net"))
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
-
-            // Emit pinned-TLS LAN endpoints AHEAD of any plain HTTP endpoints.
-            if let Some((tls_port, tls_fp)) = lan_tls {
-                let tls_eps = resolve_bound_tls_direct_endpoints(
-                    &self.platform.os,
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    tls_port,
-                    &tls_fp,
-                    &interfaces,
-                    on_cloud_vm,
-                    &isolated_bridges,
-                );
-                for ep in tls_eps {
-                    if !endpoints.iter().any(|existing: &ServerDirectEndpoint| {
-                        existing.http_base_url == ep.http_base_url
-                    }) {
-                        endpoints.push(ep);
-                    }
-                }
-            }
-
-            if let Some(addr) = bound_addr.filter(|a| !a.ip().is_loopback() && a.port() != 0) {
-                let http_eps = resolve_bound_direct_endpoints(
-                    &self.platform.os,
-                    addr.ip(),
-                    addr.port(),
-                    &interfaces,
-                    on_cloud_vm,
-                    &isolated_bridges,
-                );
-                for ep in http_eps {
-                    if !endpoints
-                        .iter()
-                        .any(|existing| existing.http_base_url == ep.http_base_url)
-                    {
-                        endpoints.push(ep);
-                    }
-                }
-            }
-        }
-
-        // TTL-cached Tailscale Serve HTTPS probe: works even when bound to 127.0.0.1!
+        // 1. Canonical priority #1: Trusted-CA Tailscale Serve HTTPS (`https://*.ts.net`, no `tlsFingerprint`).
+        //    Works across LAN and WAN under standard OS CA validation on Desktop, Browser, and Mobile.
         if let Some(addr) = bound_addr.filter(|a| a.port() != 0) {
             let cached = {
                 let guard = self.tailscale_cache.lock();
@@ -1452,11 +1401,64 @@ impl EnvironmentDescriptorService {
                 }
             };
             if let Some(ts_ep) = ts_ep {
-                if !endpoints
-                    .iter()
-                    .any(|e| e.http_base_url == ts_ep.http_base_url)
-                {
-                    endpoints.push(ts_ep);
+                endpoints.push(ts_ep);
+            }
+        }
+
+        if need_lan_interfaces {
+            let on_cloud_vm = self.is_cloud_vm().await;
+            let interfaces = collect_system_interfaces();
+            let need_linux_bridges = self.platform.os == "linux"
+                && (lan_tls.is_some() || bound_addr.is_some_and(|addr| addr.ip().is_unspecified()));
+            let isolated_bridges = if need_linux_bridges {
+                let names: Vec<String> = interfaces.keys().cloned().collect();
+                tokio::task::spawn_blocking(move || {
+                    read_isolated_linux_bridges(&names, Path::new("/sys/class/net"))
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+
+            // 2. Canonical priority #2: Companion LAN Pinned-TLS (`https://<ip>:<tls_port>/`, `tlsFingerprint`),
+            //    with physical LAN NICs ordered ahead of mesh/Tailnet IPs.
+            if let Some((tls_port, tls_fp)) = lan_tls {
+                let tls_eps = resolve_bound_tls_direct_endpoints(
+                    &self.platform.os,
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    tls_port,
+                    &tls_fp,
+                    &interfaces,
+                    on_cloud_vm,
+                    &isolated_bridges,
+                );
+                for ep in tls_eps {
+                    if !endpoints.iter().any(|existing: &ServerDirectEndpoint| {
+                        existing.http_base_url == ep.http_base_url
+                    }) {
+                        endpoints.push(ep);
+                    }
+                }
+            }
+
+            // 3. Canonical priority #3: Plain HTTP (`http://<ip>:<port>/`, local browser cookie pairing only).
+            if let Some(addr) = bound_addr.filter(|a| !a.ip().is_loopback() && a.port() != 0) {
+                let http_eps = resolve_bound_direct_endpoints(
+                    &self.platform.os,
+                    addr.ip(),
+                    addr.port(),
+                    &interfaces,
+                    on_cloud_vm,
+                    &isolated_bridges,
+                );
+                for ep in http_eps {
+                    if !endpoints
+                        .iter()
+                        .any(|existing| existing.http_base_url == ep.http_base_url)
+                    {
+                        endpoints.push(ep);
+                    }
                 }
             }
         }
@@ -2164,5 +2166,44 @@ Unknown adapter Tailscale:\r\n\
                 .any(|e| e.http_base_url.contains("172.27.16.1")),
             "WSL / Hyper-V adapter must be filtered out"
         );
+        // Physical LAN must precede virtual mesh/Tailnet IPs within the same scheme.
+        assert_eq!(endpoints[0].kind, DirectEndpointKind::Lan);
+        assert_eq!(endpoints[1].kind, DirectEndpointKind::Tailnet);
+    }
+
+    #[tokio::test]
+    async fn resolve_direct_endpoints_orders_trusted_tailscale_https_ahead_of_lan_pinned_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Studio Mac".into())
+            .unwrap();
+        let fp = format!("sha256:{}", "ab".repeat(32));
+        svc.set_lan_tls_endpoint(Some((3774, fp.clone())));
+        *svc.tailscale_cache.lock() = CachedTailscaleEndpoint {
+            endpoint: Some(ServerDirectEndpoint {
+                kind: DirectEndpointKind::Tailnet,
+                http_base_url: "https://studio-mac.tail1a2b.ts.net/".into(),
+                ws_base_url: "wss://studio-mac.tail1a2b.ts.net/".into(),
+                tls_fingerprint: None,
+            }),
+            probed_at: Some(Instant::now()),
+            probed_port: Some(3773),
+        };
+
+        let eps = svc
+            .resolve_direct_endpoints(Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                3773,
+            )))
+            .await;
+        assert!(!eps.is_empty());
+        assert_eq!(
+            eps[0].http_base_url,
+            "https://studio-mac.tail1a2b.ts.net/",
+            "trusted-CA Tailscale Serve HTTPS must always come first: {eps:?}"
+        );
+        assert_eq!(eps[0].tls_fingerprint, None);
+        for pinned in eps.iter().skip(1) {
+            assert_eq!(pinned.tls_fingerprint.as_deref(), Some(fp.as_str()));
+        }
     }
 }

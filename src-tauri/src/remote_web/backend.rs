@@ -55,7 +55,10 @@ async fn shell_conversations(
             .collect();
         Ok(items
             .iter()
-            .filter(|item| include_archived || !item.archived)
+            .filter(|item| {
+                (include_archived || !item.archived)
+                    && !kivio_host_core::shell::is_bot_group_seat_conversation_id(&item.id)
+            })
             .map(|item| super::build_shell_row_for_item(&app, item, &pins))
             .collect())
     })

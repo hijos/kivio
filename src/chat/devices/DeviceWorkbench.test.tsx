@@ -549,4 +549,31 @@ describe('Device workbench', () => {
       approveSpy.mockRestore()
     }
   })
+
+  it('excludes hidden Bot Group seat conversations (conv_bgs_*) from workbench threads and pending interactions', async () => {
+    pending = [
+      { conversationId: 'conv_bgs_seat_1', runId: 'run-seat', interactionId: 'ia-seat', kind: 'approval' },
+      { conversationId: 'topic', runId: 'run-real', interactionId: 'ia-real', kind: 'approval' },
+    ]
+    vi.mocked(invokeOnEnvironment).mockImplementation((async (id: string, cmd: string) => {
+      if (cmd === 'chat_get_conversations') {
+        return {
+          conversations: [
+            { id: 'conv-real-1', title: 'Real Topic', updated_at: 20, created_at: 10, archived: false },
+            { id: 'conv_bgs_seat_1', title: 'Hidden Group Seat', updated_at: 30, created_at: 11, archived: false, isRunning: true },
+          ],
+        }
+      }
+      return read(id, cmd)
+    }) as typeof invokeOnEnvironment)
+
+    catalog()
+    render(<DeviceWorkbench lang="zh" initialInbox onNavigate={vi.fn()} onClose={vi.fn()} />)
+    expect(await screen.findByText('Shared')).toBeVisible()
+    expect(screen.queryByText('未命名对话')).toBeNull()
+    expect(screen.queryByText('Hidden Group Seat')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /目录/ }))
+    expect(await screen.findByText('Real Topic')).toBeVisible()
+    expect(screen.queryByText('Hidden Group Seat')).toBeNull()
+  })
 })

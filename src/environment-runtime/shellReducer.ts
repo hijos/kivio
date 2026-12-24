@@ -658,6 +658,12 @@ export function normalizeShellThreadRow(raw: unknown): ShellThreadRow {
   }
 }
 
+export const BOT_GROUP_SEAT_CONV_PREFIX = 'conv_bgs_'
+
+export function isBotGroupSeatThreadId(id: string): boolean {
+  return id.trim().startsWith(BOT_GROUP_SEAT_CONV_PREFIX)
+}
+
 export function normalizeShellSnapshot(raw: unknown): ShellSnapshot {
   const rec = isPlainRecord(raw) ? raw : {}
   const snapshotSequence =
@@ -686,8 +692,12 @@ export function normalizeShellSnapshot(raw: unknown): ShellSnapshot {
     projects: rawProjects.map(normalizeShellProjectRow),
     sets: rawSets as ShellSetRow[],
     bots: rawBots as ShellBotRow[],
-    threads: rawThreads.map(normalizeShellThreadRow),
-    archivedThreads: rawArchived.map(normalizeShellThreadRow),
+    threads: rawThreads
+      .map(normalizeShellThreadRow)
+      .filter((row) => !isBotGroupSeatThreadId(row.id)),
+    archivedThreads: rawArchived
+      .map(normalizeShellThreadRow)
+      .filter((row) => !isBotGroupSeatThreadId(row.id)),
     ...(olderSettled !== undefined ? { olderSettled } : {}),
   }
 }
@@ -701,12 +711,17 @@ export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggrega
       raw.entity === 'thread') &&
     typeof raw.id === 'string'
   ) {
-    if (raw.entity === 'thread' && isPlainRecord(raw.row)) {
-      return {
-        entity: 'thread',
-        id: raw.id,
-        location: raw.location === 'archived' ? 'archived' : 'active',
-        row: normalizeShellThreadRow(raw.row),
+    if (raw.entity === 'thread') {
+      if (isBotGroupSeatThreadId(raw.id)) {
+        return { entity: 'thread', id: raw.id, location: 'active', row: null }
+      }
+      if (isPlainRecord(raw.row)) {
+        return {
+          entity: 'thread',
+          id: raw.id,
+          location: raw.location === 'archived' ? 'archived' : 'active',
+          row: normalizeShellThreadRow(raw.row),
+        }
       }
     }
     if (raw.entity === 'project' && isPlainRecord(raw.row)) {
@@ -726,6 +741,9 @@ export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggrega
   switch (kind) {
     case 'conversation':
     case 'thread': {
+      if (isBotGroupSeatThreadId(id)) {
+        return { entity: 'thread', id, location: 'active', row: null }
+      }
       const normalizedRow = rowRec ? normalizeShellThreadRow({ id, ...rowRec }) : null
       return {
         entity: 'thread',
@@ -784,7 +802,7 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
   switch (aggregateKind) {
     case 'conversation':
     case 'thread': {
-      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (!aggregateId || isBotGroupSeatThreadId(aggregateId)) return { kind: 'cursor', sequence }
       if (isDeleted) {
         return { kind: 'thread.removed', sequence, threadId: aggregateId }
       }

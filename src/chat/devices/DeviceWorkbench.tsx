@@ -132,6 +132,7 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
     const pendingIds = new Set<string>()
     for (const request of host.pending) {
       const { conversationId: id, runId, interactionId, kind } = request
+      if (id.trim().startsWith('conv_bgs_')) continue
       const key = JSON.stringify([environmentId, id, runId, interactionId, kind])
       if (pendingIds.has(key) || attention.has(JSON.stringify([id, kind === 'input' ? 'question' : 'approval']))) continue
       pendingIds.add(key)
@@ -179,7 +180,12 @@ function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<ty
       if (activeFailure) inbox.push(row)
     }
     for (const thread of snapshot?.threads ?? []) {
-      if (thread.archived || thread.archivedAt != null || thread.lineage?.relationshipToParent === 'subagent') continue
+      if (
+        thread.archived ||
+        thread.archivedAt != null ||
+        thread.lineage?.relationshipToParent === 'subagent' ||
+        thread.id.trim().startsWith('conv_bgs_')
+      ) continue
       const row: DirectoryRow = {
         key: scopedEntityKey(environmentId, 'thread:' + thread.id),
         target: { environmentId, kind: 'conversation', id: thread.id },
