@@ -5,7 +5,7 @@ import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useM
 import {
   X, RefreshCw,
   ArrowLeft, Settings, SwatchBook, Command, Server, Box, SquareTerminal,
-  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow, Plug,
+  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow,
   Languages, ScanEye, LibraryBig, ChartColumn, CloudUpload, Info,
 } from 'lucide-react'
 import { confirm, open, save } from '../api/environmentDialog'
@@ -111,7 +111,6 @@ export interface SettingsShellProps {
   navFooter?: ReactNode
   /** Chat 宿主提供的领域视图；设置只决定它们出现的位置。 */
   renderSessionCenter?: (lang: Lang) => ReactNode
-  renderPluginCenter?: (lang: Lang) => ReactNode
   renderAssistantCenter?: (lang: Lang) => ReactNode
   renderReleaseNotes: (markdown: string) => ReactNode
   onOpenReleaseHighlights?: (appVersion: string) => void
@@ -159,7 +158,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderAssistantCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
+  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderAssistantCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -929,7 +928,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         { id: 'webSearch' as const, label: t.tabWebSearch, icon: Search },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
         { id: 'hooks' as const, label: t.tabHooks, icon: Workflow },
-        { id: 'plugins' as const, label: t.chatNavPlugins, icon: Plug },
         { id: 'assistants' as const, label: t.chatNavAssistants, icon: AgentIcon },
       ],
     },
@@ -1031,10 +1029,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       title: t.tabHooks,
       subtitle: t.hooksPageSubtitle,
     },
-    plugins: {
-      title: t.chatNavPlugins,
-      subtitle: '',
-    },
     assistants: {
       title: t.chatNavAssistants,
       subtitle: '',
@@ -1128,7 +1122,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       </>
     )
 
-  const isCenterTab = activeTab === 'plugins' || activeTab === 'assistants'
+  const isCenterTab = activeTab === 'assistants'
   const settingsMain = (
         <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isCenterTab ? ' kv-content--plugins' : ''}`}>
           {isCenterTab ? (
@@ -1425,12 +1419,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 hooks={settings.chatTools.hooks ?? []}
                 onChange={(hooks) => updateChatTools({ hooks })}
               />
-            )}
-
-            {activeTab === 'plugins' && renderPluginCenter && (
-              <LangContext.Provider value={lang}>
-                {renderPluginCenter(lang)}
-              </LangContext.Provider>
             )}
 
             {activeTab === 'assistants' && renderAssistantCenter && (

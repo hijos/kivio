@@ -1,10 +1,8 @@
 import { lazy, memo, Profiler, Suspense, useCallback, useContext, type ProfilerOnRenderCallback, type Ref } from 'react'
-import type { MarketPlugin } from '../api/market'
 import type { Lang } from '../components/i18n'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { ChatRouteActiveContext } from './chatRouteActiveContext'
 import { SettingsNavFooter, type ConversationSelectionScope } from './Sidebar'
-import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
 import type { ChatAssistant, ConversationListItem, ConversationSearchHit, SkillMeta } from './types'
 
 const SettingsShell = lazy(() => import('../settings/public/shell').then((module) => ({
@@ -17,18 +15,6 @@ const SessionCenter = lazy(() => import('./public/sessionCenter').then((module) 
 
 const ChatMarkdown = lazy(() => import('./public/markdown').then((module) => ({
   default: module.ChatMarkdown,
-})))
-
-const SkillCenter = lazy(() => import('./centers/SkillCenter').then((module) => ({
-  default: module.SkillCenter,
-})))
-
-const McpCenter = lazy(() => import('./centers/McpCenter').then((module) => ({
-  default: module.McpCenter,
-})))
-
-const MarketPage = lazy(() => import('./market/MarketPage').then((module) => ({
-  default: module.MarketPage,
 })))
 
 const AssistantCenter = lazy(() => import('./centers/AssistantCenter').then((module) => ({
@@ -54,19 +40,12 @@ export interface ChatSettingsPaneProps {
   onConversationDeleted: () => void
   onForceDropConversation: (id: string) => void
   onConversationsChanged: () => void
-  pluginSection: PluginSection
-  selectedPluginId: string | null
-  onSelectPlugin: (pluginId: string | null) => void
-  onOpenPluginsSettings: (section: PluginSection) => void
-  onSkillsChanged: () => void
-  onMarketUse: (plugin: MarketPlugin) => Promise<void>
   availableSkills: SkillMeta[]
   currentAssistantId: string | null
   hasCurrentConversation: boolean
   onStartAssistantChat: (assistant: ChatAssistant) => unknown
   onStartBuilderChat: () => unknown
   onApplyAssistant: (assistantId: string | null) => unknown
-  dockWorkdir: string
   lang: Lang
   onOpenSettings: (tab?: 'about') => void
   onSelectLang: (lang: Lang) => void
@@ -92,19 +71,12 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
   onConversationDeleted,
   onForceDropConversation,
   onConversationsChanged,
-  pluginSection,
-  selectedPluginId,
-  onSelectPlugin,
-  onOpenPluginsSettings,
-  onSkillsChanged,
-  onMarketUse,
   availableSkills,
   currentAssistantId,
   hasCurrentConversation,
   onStartAssistantChat,
   onStartBuilderChat,
   onApplyAssistant,
-  dockWorkdir,
   lang,
   onOpenSettings,
   onSelectLang,
@@ -135,57 +107,38 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
     onSelectConversation,
   ])
 
-  const renderPluginCenter = useCallback(() => (
-    <Suspense fallback={null}>
-      {pluginSection === 'skill' ? (
-        <SkillCenter
-          heading={<PluginCenterHeading value="skill" onChange={onOpenPluginsSettings} />}
-          onSkillsChanged={onSkillsChanged}
-          projectCwd={dockWorkdir || undefined}
+  const renderAssistantCenter = useCallback(() => {
+    const closeSettingsIfAllowed = async () => {
+      const shell = settingsRef && typeof settingsRef === 'object' ? settingsRef.current : null
+      return shell ? await shell.requestClose() : true
+    }
+    return (
+      <Suspense fallback={null}>
+        <AssistantCenter
+          skills={availableSkills}
+          currentAssistantId={currentAssistantId}
+          onStartAssistantChat={(assistant) => {
+            void (async () => {
+              if (await closeSettingsIfAllowed()) await onStartAssistantChat(assistant)
+            })()
+          }}
+          onStartBuilder={() => {
+            void (async () => {
+              if (await closeSettingsIfAllowed()) await onStartBuilderChat()
+            })()
+          }}
+          onApplyAssistant={hasCurrentConversation ? (assistantId) => void onApplyAssistant(assistantId) : undefined}
         />
-      ) : pluginSection === 'mcp' ? (
-        <McpCenter
-          conversationId={currentConversationId}
-          heading={<PluginCenterHeading value="mcp" onChange={onOpenPluginsSettings} />}
-        />
-      ) : (
-        <MarketPage
-          heading={<PluginCenterHeading value="plugins" onChange={onOpenPluginsSettings} />}
-          selectedId={selectedPluginId}
-          onSelectId={onSelectPlugin}
-          onUse={onMarketUse}
-          onSkillsChanged={onSkillsChanged}
-        />
-      )}
-    </Suspense>
-  ), [
-    currentConversationId,
-    dockWorkdir,
-    onMarketUse,
-    onOpenPluginsSettings,
-    onSelectPlugin,
-    onSkillsChanged,
-    pluginSection,
-    selectedPluginId,
-  ])
-
-  const renderAssistantCenter = useCallback(() => (
-    <Suspense fallback={null}>
-      <AssistantCenter
-        skills={availableSkills}
-        currentAssistantId={currentAssistantId}
-        onStartAssistantChat={(assistant) => void onStartAssistantChat(assistant)}
-        onStartBuilder={() => void onStartBuilderChat()}
-        onApplyAssistant={hasCurrentConversation ? (assistantId) => void onApplyAssistant(assistantId) : undefined}
-      />
-    </Suspense>
-  ), [
+      </Suspense>
+    )
+  }, [
     availableSkills,
     currentAssistantId,
     hasCurrentConversation,
     onApplyAssistant,
     onStartAssistantChat,
     onStartBuilderChat,
+    settingsRef,
   ])
 
   const renderReleaseNotes = useCallback((markdown: string) => (
@@ -223,7 +176,6 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
             onSettingsChange={onSettingsChange}
             onReady={onReady}
             renderSessionCenter={renderSessionCenter}
-            renderPluginCenter={renderPluginCenter}
             renderAssistantCenter={renderAssistantCenter}
             navFooter={<SettingsNavFooter lang={lang} onOpenSettings={onOpenSettings} onSelectLang={onSelectLang} onOpenUsage={onOpenUsage} />}
             renderReleaseNotes={renderReleaseNotes}

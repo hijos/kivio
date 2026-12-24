@@ -1146,7 +1146,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     <div className="assistant-center-root kv-market flex h-full min-h-0 flex-col" data-tauri-drag-region="false">
       <OAuthDeviceDialog prompt={devicePrompt} onCancel={cancelOAuth} lang={lang} />
 
-      <div className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
+      <main className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
         <div className="w-full pb-4">
           <CenterHeader
             heading={heading ?? (
@@ -1293,7 +1293,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             </div>
           ) : installedView}
         </div>
-      </div>
+      </main>
     </div>
   )
 }

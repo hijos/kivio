@@ -13,7 +13,7 @@ import { ChatCenterViewport } from './ChatCenterViewport'
 import { ChatGlobalOverlays } from './ChatGlobalOverlays'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
-import { getChatSettingsRoute } from './chatSettingsRoute'
+import { getChatSettingsRoute, getLegacyPluginCenterRedirect } from './chatSettingsRoute'
 import { useChatRouting } from './hooks/useChatRouting'
 import { useSettingsExit } from './hooks/useSettingsExit'
 import { useSidebarLayout } from './hooks/useSidebarLayout'
@@ -47,9 +47,12 @@ import {
   getScheduleRoute,
   hashPath,
   isChatKnowledgeCenterPath,
+  isChatMcpCenterPath,
   isChatNotesPath,
+  isChatPluginCenterPath,
   isChatMediaPath,
   isChatOnboardingRoute,
+  isChatSkillCenterPath,
   isChatAutomationsPath,
   isChatSchedulesPath,
   conversationHash,
@@ -402,7 +405,12 @@ const ChatEditor = memo(function ChatEditor({
   const [chatView, setChatView] = useState<ChatView>(() => {
     const path = hashPath()
     if (isChatOnboardingRoute(path)) return 'onboarding'
+    const legacyPlugin = getLegacyPluginCenterRedirect(window.location.hash)
+    if (legacyPlugin) return legacyPlugin.view
     if (getChatSettingsRoute(window.location.hash)) return 'settings'
+    if (isChatPluginCenterPath(path)) return 'plugins'
+    if (isChatSkillCenterPath(path)) return 'skill'
+    if (isChatMcpCenterPath(path)) return 'mcp'
     if (isChatKnowledgeCenterPath(path)) return 'knowledge'
     if (isChatNotesPath(path)) return 'notes'
     if (isChatMediaPath(path)) return 'media'
@@ -1285,8 +1293,7 @@ const ChatEditor = memo(function ChatEditor({
 
   const {
     settingsRoute,
-    openSettingsRoute,
-    openPluginsSettings,
+    openPluginSection,
     syncConversationRoute,
     syncOnboardingRoute,
     openEmbeddedSettings,
@@ -1303,9 +1310,6 @@ const ChatEditor = memo(function ChatEditor({
     tasksLeaveGuardRef,
     requestTasksLeave,
   })
-  const pluginSection = 'section' in settingsRoute ? settingsRoute.section : 'plugins'
-  const selectedPluginId = 'pluginId' in settingsRoute ? settingsRoute.pluginId : null
-  const selectPlugin = useCallback((pluginId: string | null) => openSettingsRoute({ tab: 'plugins', pluginId }), [openSettingsRoute])
   const extensionsActive = extensionsNavItemForView(chatView)
 
   const updateExperience = useChatUpdateExperience({
@@ -3720,10 +3724,7 @@ const ChatEditor = memo(function ChatEditor({
             onSettingsChange={handleSettingsChange}
             settingsRef={settingsRef}
             settingsTab={settingsRoute.tab}
-            pluginSection={pluginSection}
-            selectedPluginId={selectedPluginId}
-            onSelectPlugin={selectPlugin}
-            onOpenPluginsSettings={openPluginsSettings}
+            onSelectPluginSection={openPluginSection}
             onOpenEmbeddedSettings={openEmbeddedSettings}
             onSettingsClose={handleSettingsClose}
             onContentReady={emitContentReady}

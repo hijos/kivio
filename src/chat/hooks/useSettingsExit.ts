@@ -15,7 +15,7 @@ export interface UseSettingsExitOptions {
   settingsRef: RefObject<SettingsShellHandle | null>
   currentConversationIdRef: MutableRefObject<string | null>
   syncConversationRoute: (conversationId: string | null) => void
-  /** 从专家 / 知识库 / 设置（含插件、Skill、MCP）回到会话时刷新技能与工具指示器。 */
+  /** 从插件 / 技能 / MCP / 知识库 / 设置回到会话时刷新技能与工具指示器。 */
   onReturnedToConversation: () => void
 }
 
@@ -66,7 +66,7 @@ export function useSettingsExit({
       pendingAfterSettingsCloseRef.current = null
     }
     if (chatView !== 'conversation' || prev === chatView) return
-    if (prev === 'knowledge' || prev === 'settings') {
+    if (prev === 'plugins' || prev === 'skill' || prev === 'mcp' || prev === 'knowledge' || prev === 'settings') {
       onReturnedToConversation()
     }
   }, [chatView, onReturnedToConversation])

@@ -51,6 +51,7 @@ import { usePopoverMenu } from './usePopoverMenu'
 import { BotAvatar } from './bots/BotAvatar'
 import { findBotById, useBotsSnapshot } from './bots/botsStore'
 import { chatSettingsHash } from './chatSettingsRoute'
+import { pluginCenterHash } from './chatRoutes'
 import {
   formatComposerPluginMention,
   useComposerPlugins,
@@ -933,12 +934,9 @@ export const InputBar = memo(function InputBar({
         return
       }
       if (item.plugin.settingsTarget === 'plugins') {
-        window.location.hash = chatSettingsHash({
-          tab: 'plugins',
-          pluginId: item.plugin.settingsPluginId ?? null,
-        })
+        window.location.hash = pluginCenterHash(item.plugin.settingsPluginId)
       } else if (item.plugin.settingsTarget === 'mcp') {
-        window.location.hash = chatSettingsHash({ tab: 'plugins', section: 'mcp' })
+        window.location.hash = '#chat/mcp'
       } else {
         window.location.hash = chatSettingsHash({ tab: 'externalAgents' })
       }
@@ -2252,6 +2250,7 @@ export const InputBar = memo(function InputBar({
                             placeholder={t.chatQuoteCommentPlaceholder}
                             value={quote.comment ?? ''}
                             autoFocus={editingQuote === index}
+                            onFocus={() => setEditingQuote(index)}
                             onKeyDown={event => {
                               if (event.key === 'Escape' && !quote.comment) {
                                 event.stopPropagation()
@@ -2271,7 +2270,7 @@ export const InputBar = memo(function InputBar({
                       </IconButton>
                     )}
                     <IconButton size="xs" variant="ghost" label={t.chatRemoveQuote} onClick={() => {
-                      setEditingQuote(null)
+                      setEditingQuote(prev => (prev === null || prev === index ? null : prev > index ? prev - 1 : prev))
                       setQuotes(current => current.filter((_, at) => at !== index))
                     }}><X size={13} /></IconButton>
                   </div>

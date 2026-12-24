@@ -840,6 +840,15 @@ describe('Sidebar refresh lifecycle', () => {
     expect(screen.queryByRole('button', { name: '扩展' })).not.toBeInTheDocument()
   })
 
+  it('keeps Extensions expanded and highlights Plugins when viewing Skill or MCP under default shortcuts', async () => {
+    const { props } = setup()
+    render(<Sidebar {...props} extensionsActive="mcp" />)
+
+    const pluginsButton = await screen.findByRole('button', { name: '插件' })
+    expect(pluginsButton.className).toContain('font-medium')
+    expect(screen.getByRole('button', { name: '扩展' })).toHaveAttribute('aria-expanded', 'true')
+  })
+
   it('honors disabled auto checks while accepting update notifications and disposing the listener', async () => {
     const { props } = setup()
     vi.mocked(getSettingsCached).mockResolvedValue({ chat: {}, autoCheckUpdate: false } as Awaited<ReturnType<typeof getSettingsCached>>)

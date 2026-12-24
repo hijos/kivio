@@ -25,12 +25,10 @@ export function isChatOnboardingRoute(path: string): boolean {
   return chatRouteKind(path) === 'onboarding'
 }
 
-/** @deprecated 技能页已迁入设置 → 插件；保留判定用于旧 `#chat/skill` 重定向。 */
 export function isChatSkillCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'skill'
 }
 
-/** @deprecated 插件市场已迁入设置 → 插件；保留判定用于旧 `#chat/plugins` 与 `#chat/plugins/{id}` 重定向。 */
 export function isChatPluginCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'plugins'
 }
@@ -155,6 +153,9 @@ export function setHash(next: string): void {
 export type ChatExtensionsNavItem = 'assistants' | 'skill' | 'mcp' | 'knowledge' | 'notes' | 'tasks' | 'plugins' | 'media'
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
+  if (chatView === 'plugins') return 'plugins'
+  if (chatView === 'skill') return 'skill'
+  if (chatView === 'mcp') return 'mcp'
   if (chatView === 'media') return 'media'
   if (chatView === 'knowledge') return 'knowledge'
   if (chatView === 'notes') return 'notes'
@@ -180,4 +181,8 @@ export function scheduleRunsHash(): string {
 
 export function workspaceBoardHash(): string {
   return '#chat/schedules/workspaces'
+}
+
+export function pluginCenterHash(pluginId?: string | null): string {
+  return pluginId ? `#${encodeChatRouteId('chat/plugins/', pluginId)}` : '#chat/plugins'
 }

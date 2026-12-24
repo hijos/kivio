@@ -441,7 +441,11 @@ function ExtensionsNav({
       .filter((item): item is NonNullable<typeof item> => Boolean(item)),
     [shortcuts],
   )
-  const effectiveActiveItem = items.some((item) => item.id === activeItem) ? activeItem : null
+  const effectiveActiveItem = items.some((item) => item.id === activeItem)
+    ? activeItem
+    : (activeItem === 'skill' || activeItem === 'mcp') && items.some((item) => item.id === 'plugins')
+      ? 'plugins'
+      : null
   const [expanded, setExpanded] = useState(() => Boolean(effectiveActiveItem))
 
   useEffect(() => {

@@ -496,11 +496,11 @@ describe('InputBar with real command editor', () => {
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith('@Figma 检查设计稿尺寸', [], expect.anything()))
 
-    // Built-in Kivio Agent needs_auth MCP item navigates to MCP settings
+    // Built-in Kivio Agent needs_auth MCP item navigates to MCP center
     rerender(<InputBar onSend={send} conversationId="plugin-mentions-builtin" />)
     paste('@Git')
     fireEvent.click(await screen.findByRole('option', { name: 'GitHub' }))
-    expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
+    expect(window.location.hash).toBe('#chat/mcp')
   })
 
   it('lists conversations in @ menu, excludes current chat, supports remote search, inserts inline chips, and sends canonical tokens', async () => {

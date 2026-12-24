@@ -183,6 +183,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
   useEffect(() => {
     if (controlledSelection) return
     const onHash = () => { setHashSelected(marketPluginIdFromHash()) }
+    onHash()
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [controlledSelection])

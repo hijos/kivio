@@ -68,12 +68,12 @@ describe('useSettingsExit', () => {
     expect(action).toHaveBeenCalledOnce()
   })
 
-  it('refreshes when returning from knowledge/settings, but not notes', () => {
+  it('refreshes when returning from plugins/skill/mcp/knowledge/settings, but not notes', () => {
     const { result, onReturnedToConversation } = setup('knowledge')
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledTimes(1)
 
-    for (const view of ['knowledge', 'settings'] as const) {
+    for (const view of ['plugins', 'skill', 'mcp', 'knowledge', 'settings'] as const) {
       act(() => { result.current.setChatView(view) })
       onReturnedToConversation.mockClear()
       act(() => { result.current.setChatView('conversation') })

@@ -6,7 +6,7 @@ import { ChatSettingsPane } from './ChatSettingsPane'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import type { ConversationSelectionScope } from './Sidebar'
 import { WindowControls } from './WindowControls'
-import type { PluginSection } from './market/PluginCenterHeading'
+import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
 import {
   chatTitlebarMacInsetClass,
   chatTitlebarRowClass,
@@ -43,6 +43,18 @@ const TasksCenter = lazy(() => import('./scheduledTasks/TasksCenter').then((modu
   default: module.TasksCenter,
 })))
 
+const MarketPage = lazy(() => import('./market/MarketPage').then((module) => ({
+  default: module.MarketPage,
+})))
+
+const SkillCenter = lazy(() => import('./centers/SkillCenter').then((module) => ({
+  default: module.SkillCenter,
+})))
+
+const McpCenter = lazy(() => import('./centers/McpCenter').then((module) => ({
+  default: module.McpCenter,
+})))
+
 const BotGroupRoomView = lazy(() => import('./bots/group/BotGroupRoomView').then((module) => ({
   default: module.BotGroupRoomView,
 })))
@@ -58,10 +70,7 @@ export interface ChatCenterViewportProps {
   // Settings
   settingsRef: Ref<SettingsShellHandle>
   settingsTab: SettingsTab
-  pluginSection: PluginSection
-  selectedPluginId: string | null
-  onSelectPlugin: (pluginId: string | null) => void
-  onOpenPluginsSettings: (section: PluginSection) => void
+  onSelectPluginSection: (section: PluginSection) => void
   onOpenEmbeddedSettings: (tab?: SettingsTab) => void
   onSettingsClose: () => void
   onContentReady: () => void
@@ -116,10 +125,7 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
   onSettingsChange,
   settingsRef,
   settingsTab,
-  pluginSection,
-  selectedPluginId,
-  onSelectPlugin,
-  onOpenPluginsSettings,
+  onSelectPluginSection,
   onOpenEmbeddedSettings,
   onSettingsClose,
   onContentReady,
@@ -222,19 +228,12 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         onConversationDeleted={onConversationDeleted}
         onForceDropConversation={onForceDropConversation}
         onConversationsChanged={onRefreshSidebar}
-        pluginSection={pluginSection}
-        selectedPluginId={selectedPluginId}
-        onSelectPlugin={onSelectPlugin}
-        onOpenPluginsSettings={onOpenPluginsSettings}
-        onSkillsChanged={onSkillsChanged}
-        onMarketUse={onMarketUse}
         availableSkills={availableSkills}
         currentAssistantId={currentAssistantId}
         hasCurrentConversation={hasCurrentConversation}
         onStartAssistantChat={onStartAssistantChat}
         onStartBuilderChat={onStartBuilderChat}
         onApplyAssistant={onApplyAssistant}
-        dockWorkdir={dockWorkdir}
         lang={lang}
         onOpenSettings={onOpenSettings}
         onSelectLang={onSelectLang}
@@ -243,6 +242,50 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         resolveReleaseHighlightsLabel={resolveReleaseHighlightsLabel}
         onRender={onRender}
       />
+    )
+  }
+
+  if (chatView === 'plugins') {
+    return (
+      <div key="center" className={centerPageClass}>
+        {centerPageTopStrip}
+        <Suspense fallback={null}>
+          <MarketPage
+            heading={<PluginCenterHeading value="plugins" onChange={onSelectPluginSection} />}
+            onUse={onMarketUse}
+            onSkillsChanged={onSkillsChanged}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
+  if (chatView === 'skill') {
+    return (
+      <div key="center" className={centerPageClass}>
+        {centerPageTopStrip}
+        <Suspense fallback={null}>
+          <SkillCenter
+            heading={<PluginCenterHeading value="skill" onChange={onSelectPluginSection} />}
+            onSkillsChanged={onSkillsChanged}
+            projectCwd={dockWorkdir || undefined}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
+  if (chatView === 'mcp') {
+    return (
+      <div key="center" className={centerPageClass}>
+        {centerPageTopStrip}
+        <Suspense fallback={null}>
+          <McpCenter
+            conversationId={currentConversationId}
+            heading={<PluginCenterHeading value="mcp" onChange={onSelectPluginSection} />}
+          />
+        </Suspense>
+      </div>
     )
   }
 

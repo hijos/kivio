@@ -70,25 +70,18 @@ describe('SettingsShell session center language slot', () => {
     expect(screen.queryByRole('button', { name: '备份与同步' })).toBeNull()
   })
 
-  it('includes the Plugins settings tab and omits retired connector entry', async () => {
-    const user = userEvent.setup()
-    const renderPluginCenter = (lang: 'zh' | 'en') => <p data-testid="plugin-center-slot">{lang}</p>
+  it('omits retired connector and moved Plugins tab from Settings navigation', async () => {
     render(
       <SettingsShell
         variant="embedded"
         onClose={vi.fn()}
         onSettingsChange={vi.fn()}
-        renderPluginCenter={renderPluginCenter}
         renderReleaseNotes={() => null}
       />,
     )
     expect(await screen.findByRole('button', { name: i18n.zh.tabSessions })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '连接器' })).not.toBeInTheDocument()
-    const pluginsButton = screen.getByRole('button', { name: i18n.zh.chatNavPlugins })
-    expect(pluginsButton).toBeInTheDocument()
-
-    await user.click(pluginsButton)
-    expect(screen.getByTestId('plugin-center-slot')).toHaveTextContent('zh')
+    expect(screen.queryByRole('button', { name: i18n.zh.chatNavPlugins })).not.toBeInTheDocument()
   })
 
   it('includes the Assistants settings tab and customizes sidebar extension shortcuts under General -> Other', async () => {
