@@ -258,6 +258,8 @@ pub struct BotSummary {
 #[serde(rename_all = "camelCase")]
 pub struct BotsSnapshot {
     pub bots: Vec<BotSummary>,
+    #[serde(default)]
+    pub group_rooms: Vec<super::group_rooms::BotGroupRoom>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,6 +2,8 @@
 
 pub mod connector;
 pub mod direct;
+pub mod group_mentions;
+pub mod group_rooms;
 pub mod items;
 pub mod memory;
 pub mod peer;

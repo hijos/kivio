@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { isBotGroupSeatConversationId } from '../../api/botContracts'
 import { getSharedEnvironmentRegistry, scopedEntityKey, useEditorOwner, type ShellThreadRow } from '../../environment-runtime/public/index'
 import { observeDeviceWorkbench, type DeviceDirectory } from './DeviceWorkbenchData'
 
@@ -80,6 +81,7 @@ export function otherDeviceThreads(devices: DeviceDirectory[], kind: 'chat' | 'b
     const homes = new Set(host.snapshot?.bots.map(bot => bot.homeConversationId))
     return (host.snapshot?.threads ?? []).flatMap(thread => {
       if (thread.archived || thread.archivedAt != null || thread.lineage?.relationshipToParent === 'subagent'
+        || isBotGroupSeatConversationId(thread.id)
         || (kind === 'bot') !== !!thread.botId || homes.has(thread.id)) return []
       const time = typeof thread.updatedAt === 'string' ? Date.parse(thread.updatedAt) / 1000 : thread.updatedAt
       return [{

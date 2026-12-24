@@ -43,6 +43,10 @@ const TasksCenter = lazy(() => import('./scheduledTasks/TasksCenter').then((modu
   default: module.TasksCenter,
 })))
 
+const BotGroupRoomView = lazy(() => import('./bots/group/BotGroupRoomView').then((module) => ({
+  default: module.BotGroupRoomView,
+})))
+
 export interface ChatCenterViewportProps {
   chatView: Exclude<ChatView, 'conversation'>
   sidebarCollapsed: boolean
@@ -270,6 +274,22 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         {centerPageTopStrip}
         <Suspense fallback={null}>
           <NotesCenter />
+        </Suspense>
+      </div>
+    )
+  }
+
+  if (chatView === 'groups') {
+    return (
+      <div key="center" className="chat-motion-view-in chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <Suspense fallback={null}>
+          <BotGroupRoomView
+            lang={lang}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={onExpandSidebar}
+            onNewConversation={onNewConversation}
+            onSelectConversation={onSelectConversation}
+          />
         </Suspense>
       </div>
     )

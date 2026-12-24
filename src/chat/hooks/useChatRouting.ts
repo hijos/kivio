@@ -8,6 +8,7 @@ import {
   isChatSchedulesPath,
   isChatKnowledgeCenterPath,
   isChatNotesPath,
+  isChatBotGroupsPath,
   isChatReadingPath,
   isChatExtensionsPath,
   isChatArtifactsPath,
@@ -102,6 +103,11 @@ export function useChatRouting({
       if (isChatNotesPath(path)) {
         onLeaveConversation()
         onViewChange('notes')
+        return
+      }
+      if (isChatBotGroupsPath(path)) {
+        onLeaveConversation()
+        onViewChange('groups')
         return
       }
       if (isChatMediaPath(path)) {

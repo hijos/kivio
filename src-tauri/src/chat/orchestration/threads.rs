@@ -1615,8 +1615,9 @@ mod reasoning_tests {
 }
 
 pub(crate) fn is_legacy_voice_conversation(conversation: &Conversation) -> bool {
-    conversation.assistant_id.as_deref()
-        == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+    crate::bots::group_mentions::is_bot_group_seat_conversation_id(&conversation.id)
+        || conversation.assistant_id.as_deref()
+            == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
         || conversation
             .assistant_snapshot
             .as_ref()
@@ -1669,6 +1670,7 @@ pub(super) async fn list_threads(
         for item in page {
             if item.assistant_id.as_deref()
                 == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+                || crate::bots::group_mentions::is_bot_group_seat_conversation_id(&item.id)
             {
                 offset += 1;
                 continue;

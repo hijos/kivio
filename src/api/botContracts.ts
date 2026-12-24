@@ -666,8 +666,170 @@ export function botDirectMessageRef(value: unknown): BotDirectMessageRef | undef
   }
 }
 
+export const BOT_GROUP_SEAT_CONV_PREFIX = 'conv_bgs_'
+
+export function isBotGroupSeatConversationId(id: string | null | undefined): boolean {
+  return Boolean(id && id.trim().startsWith(BOT_GROUP_SEAT_CONV_PREFIX))
+}
+
+export type BotGroupReplyMode =
+  | { kind: 'bot'; botId: string }
+  | { kind: 'all' }
+  | { kind: 'mentions' }
+
+export interface BotGroupMemberSeat {
+  botId: string
+  conversationId: string
+  stoppedThroughSequence: number
+}
+
+export interface BotGroupThread {
+  id: string
+  title?: string | null
+  createdAt: number
+  members: BotGroupMemberSeat[]
+  formerConversationIds?: string[]
+}
+
+export interface BotGroupLatest {
+  authorName?: string | null
+  text: string
+  at: number
+}
+
+export interface BotGroupRoom {
+  id: string
+  name: string
+  revision: number
+  sidebarOrder: number
+  replyMode: BotGroupReplyMode
+  members: BotGroupMemberSeat[]
+  formerConversationIds?: string[]
+  threads: BotGroupThread[]
+  latest?: BotGroupLatest | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type BotGroupAuthor =
+  | { kind: 'owner' }
+  | { kind: 'bot'; id: string; name: string }
+
+export type BotGroupMessageKind =
+  | { type: 'owner_post'; compact_instructions?: string | null }
+  | {
+      type: 'mention_handoff'
+      from_bot_id: string
+      from_bot_name: string
+      to_bot_id: string
+      to_bot_name: string
+    }
+  | {
+      type: 'peer_ask'
+      from_bot_id: string
+      from_bot_name: string
+      to_bot_id: string
+      to_bot_name: string
+      purpose: string
+      subject: string
+    }
+  | {
+      type: 'peer_reply_wake'
+      from_bot_id: string
+      from_bot_name: string
+      to_bot_id: string
+      to_bot_name: string
+    }
+  | {
+      type: 'auto_hop_paused'
+      from_bot_id: string
+      from_bot_name: string
+      paused_bot_ids: string[]
+      paused_bot_names: string[]
+      hop_count: number
+      resumed: boolean
+    }
+
+export type BotGroupTurnStatus =
+  | 'pending'
+  | 'waiting_paused'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'stopped'
+  | 'revoked'
+
+export interface BotGroupTurn {
+  operationId: string
+  messageId: string
+  botId: string
+  botName: string
+  avatar: BotAvatar
+  color?: string | null
+  conversationId: string
+  status: BotGroupTurnStatus
+  reply?: string | null
+  peerAnswer?: string | null
+  error?: string | null
+  quiet: boolean
+  durationMs?: number | null
+  mailed?: string[]
+  handedOff?: string[] | null
+  createdAt: number
+  completedAt?: number | null
+}
+
+export interface BotGroupMessage {
+  sequence: number
+  id: string
+  groupId: string
+  threadId?: string | null
+  author: BotGroupAuthor
+  kind: BotGroupMessageKind
+  text: string
+  rootRequestId: string
+  rootSequence: number
+  hop: number
+  createdAt: number
+  turns: BotGroupTurn[]
+}
+
+export interface BotGroupTranscriptPage {
+  room: BotGroupRoom
+  messages: BotGroupMessage[]
+  hasEarlier: boolean
+}
+
+export interface BotGroupCreateInput {
+  name: string
+  botIds: string[]
+  replyMode?: BotGroupReplyMode | null
+}
+
+export interface BotGroupUpdateInput {
+  groupId: string
+  revision: number
+  name?: string | null
+  botIds?: string[] | null
+  replyMode?: BotGroupReplyMode | null
+}
+
+export interface BotGroupSendInput {
+  groupId: string
+  threadId?: string | null
+  revision: number
+  messageId: string
+  text: string
+}
+
+export interface BotGroupThreadCreated {
+  room: BotGroupRoom
+  thread: BotGroupThread
+}
+
 export interface BotsSnapshot {
   bots: BotSummary[]
+  groupRooms?: BotGroupRoom[]
 }
 
 export interface BotCreateInput {

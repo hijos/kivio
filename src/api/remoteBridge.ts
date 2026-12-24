@@ -317,6 +317,8 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'chat_workflow_runs',
   'mcp_app_load_resource',
   'bot_groups',
+  'bot_group_rooms_list',
+  'bot_group_room_page',
   'bot_dm_contacts',
   'bot_dm_receiving_topics',
   'bot_dm_page',

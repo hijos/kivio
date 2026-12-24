@@ -370,7 +370,9 @@ pub(super) fn observe<R: Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent)
     let ChatProtocolEvent::Run(e) = event else {
         return;
     };
-    if e.run_id.is_empty() {
+    if e.run_id.is_empty()
+        || crate::bots::group_mentions::is_bot_group_seat_conversation_id(&e.conversation_id)
+    {
         return;
     }
     let action = match &e.event {
@@ -496,7 +498,9 @@ pub(crate) fn visible_titles(
 ) -> Result<HashMap<String, String>, String> {
     Ok(super::storage::index_rows_by_id(app, ids)?
         .into_iter()
-        .filter(|row| !row.archived)
+        .filter(|row| {
+            !row.archived && !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&row.id)
+        })
         .map(|row| (row.id, row.title))
         .collect())
 }

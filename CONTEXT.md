@@ -87,6 +87,10 @@ _Avoid_: 云端 Web 版、远程 SSH 终端
 同一用户的两个 Bot 共享一份私聊记录。每次提问或移交开启一次往来，回复引用具体原话，并沿该次往来返回原话题。双方继续用各自的执行会话和工具权限。
 _Avoid_: 把 Bot 等同于无状态「助手」或无目录对话「集」
 
+**Bot 群聊（数字员工群组房间）**：
+侧栏「Bots」分区中与单个 Bot 并列的一级多数字员工协作房间（路由 `#chat/groups/{groupId}` 及子话题 `#chat/groups/{groupId}/{threadId}`），配置与房间时间线统一存放在 `bots.sqlite`（`bot_group_rooms`、`bot_group_room_messages`、`bot_group_room_turns`）。群聊采用「共享房间时间线 + 每成员独立席位会话」架构：每个在席成员在主房间及每个群子话题中各持有一条独立的席位 `Conversation`（ID 前缀 `conv_bgs_`，`bot_id` 绑定该成员，工作目录为其家目录，不在单 Bot 普通子话题列表中重复展示），天然支持内置运行时与不同本地外部 CLI 代理混编，并各自保留 `SOUL.md`、`MEMORY.md`、专属技能、挂载知识库与权限档位。每次唤醒成员席位时，按 UTF-8 字节预算动态拼入自该成员上次发言以来的增量房间对话（`<quoted_room_history>`，声明为带署名背景数据而非指令）。房间支持三种默认回复模式（指定默认主理 Bot、全体成员 `all`、仅提及 `mentions`）、空白化掩码 `@Name` / `@everyone` 词法路由（过滤代码块、引号、文件路径与引用历史，兼容中日韩无空格粘连）、双轨群内协作（回复正文 `@Name` 公开接力 + 席位内 `bot_send` 结构化同群提问/移交，互斥防重唤醒）、单次人类发言下连续自动接力 6 跳熔断卡片（可一键点击继续）、单成员或全房间序列水位急停（`stopped_through_sequence`）以及底部内联多成员工具审批与追问停靠栏。详见 [Bot 群聊设计方案](docs/prd/bot-group-chat.md)。
+_Avoid_: 让多个不同运行时或家目录的 Bot 共写同一条底层 `Conversation`；把群内 `bot_send` 逃逸投递到群外话题
+
 **消息渠道（IM）**：
 面向 Bot 的全局即时通讯接入网关，领域负责人为 `src-tauri/src/im/`，全部 13 大平台均采用免公网 IP 纯出站或本机直连：飞书/Lark（Protobuf WSS、流式卡片、`Typing` 表情、引用拉取与一键扫码建应用）、企业微信（智能机器人 WSS 原生流式与主动回退）、个人微信（腾讯 iLink 扫码登录、长轮询、`ref_msg` 引用与 CDN AES-128-ECB 双向媒体）、QQ（官方 Bot API v2 WSS、一键扫码 AES-256-GCM 解密、原生 Markdown 自动降级缓存、私聊原生流式与出站媒体）、Telegram（长轮询、代理、`sendMessageDraft` 流式草稿、内联引用与 `✍️` 表情）、钉钉（Stream Mode WSS、`sessionWebhook`/OpenAPI 回复与媒体收发）、Discord（Gateway v10 WSS、引用、附件、`typing` 与 `🤔` 表情）、Slack（Socket Mode WSS、`chat.update` 流式编辑、Thread 与 Block Kit 审批按钮）、QQ 个人号（OneBot v11 正向 WS、CQ/消息段解析、`get_msg` 引用与传图）、KOOK（Gateway v3 WSS、KMarkdown、引用与媒体）、Mattermost（WS v4、`root_id` 话题与文件）、Matrix（Client-Server v3 `/sync`、`m.mentions` 与 MXC 媒体）以及 macOS iMessage（只读 `chat.db` 轮询、`attributedBody` 解码与安全 `osascript` 发送）。
 

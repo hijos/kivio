@@ -13,6 +13,7 @@ export type ChatRouteKind =
   | 'mcp'
   | 'knowledge'
   | 'notes'
+  | 'groups'
   | 'reading'
   | 'extensions'
   | 'artifacts'

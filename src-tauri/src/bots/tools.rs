@@ -540,6 +540,20 @@ pub async fn execute_bot_tool(
                 {
                     return Err("无头工作流缺少当前 Bot 的执行授权".into());
                 }
+                if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                    if args.action == "send" && args.purpose.as_deref() != Some("status") {
+                        return super::groups::in_group_peer_send(app, conversation_id, &args).await;
+                    }
+                    if args.action == "reply"
+                        && args
+                            .reply_to
+                            .as_deref()
+                            .or(args.request_id.as_deref())
+                            .is_some_and(|id| id.trim().starts_with("gpeer_"))
+                    {
+                        return super::groups::in_group_peer_reply(app, conversation_id, &args).await;
+                    }
+                }
                 let direct_reply = args.action == "reply"
                     && matches!(args.resolve_reply_target()?, ReplyTarget::Direct(_));
                 if direct_reply
@@ -572,6 +586,9 @@ pub async fn execute_bot_tool(
                 "create" => {
                     if is_headless_automation {
                         return Err("无头自动化工作流运行中不能自动创建新 Bot".into());
+                    }
+                    if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                        return Err("群聊席位会话内不支持直接创建新 Bot，请在普通对话或单 Bot 主对话中创建后再拉入群聊".into());
                     }
                     let conv = loaded_conv
                         .as_ref()
@@ -763,13 +780,27 @@ pub async fn execute_bot_tool(
                 }
                 "list" => {
                     let caller_id = caller_bot.as_ref().map(|b| b.id.as_str());
+                    let group_binding = bots
+                        .store
+                        .find_group_seat_by_conversation(conversation_id)
+                        .ok()
+                        .flatten();
+                    let group_member_ids: std::collections::HashSet<String> = group_binding
+                        .as_ref()
+                        .and_then(|b| {
+                            b.room
+                                .active_members(b.thread_id.as_deref())
+                                .ok()
+                                .map(|m| m.iter().map(|s| s.bot_id.clone()).collect())
+                        })
+                        .unwrap_or_default();
                     let snapshot = bots.store.snapshot()?;
                     let entries: Vec<Value> = snapshot
                         .bots
                         .into_iter()
                         .filter(|s| caller_id != Some(s.bot.id.as_str()))
                         .map(|s| {
-                            json!({
+                            let mut row = json!({
                                 "id": s.bot.id,
                                 "slug": s.bot.slug,
                                 "name": s.bot.name,
@@ -781,10 +812,21 @@ pub async fn execute_bot_tool(
                                 "workingCount": s.working_count,
                                 "waitingCount": s.waiting_count,
                                 "replyingNow": !bots.active_conversations(&s.bot.id).is_empty(),
-                            })
+                            });
+                            if group_binding.is_some() {
+                                row["inCurrentGroup"] = Value::Bool(group_member_ids.contains(&s.bot.id));
+                            }
+                            row
                         })
                         .collect();
                     let mut result = json!({ "bots": entries });
+                    if let Some(ref b) = group_binding {
+                        result["currentGroup"] = json!({
+                            "id": b.room.id,
+                            "name": b.room.name,
+                            "threadId": b.thread_id,
+                        });
+                    }
                     if let Some(thread) = &loaded_conv {
                         let links = super::remote::available(app, thread);
                         if !links.is_empty() {

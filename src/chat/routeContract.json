@@ -11,6 +11,7 @@
     "mcp",
     "knowledge",
     "notes",
+    "groups",
     "reading",
     "artifacts",
     "media",
@@ -28,6 +29,7 @@
     "mcp",
     "knowledge",
     "notes",
+    "groups",
     "media"
   ],
   "cases": [
@@ -207,6 +209,24 @@
       "raw": "chat/notes/note-1",
       "path": "chat/notes/note-1",
       "kind": "notes",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
+      "name": "bot group main room",
+      "raw": "#chat/groups/bgr_room1",
+      "path": "chat/groups/bgr_room1",
+      "kind": "groups",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
+      "name": "bot group thread room",
+      "raw": "#chat/groups/bgr_room1/bgt_thread1",
+      "path": "chat/groups/bgr_room1/bgt_thread1",
+      "kind": "groups",
       "decodedConversationId": null,
       "rememberable": true,
       "restorable": true

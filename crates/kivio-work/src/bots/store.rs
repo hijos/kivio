@@ -86,6 +86,7 @@ impl BotStore {
         )
         .map_err(|e| format!("open bots.sqlite failed: {e}"))?;
         init_schema(&conn)?;
+        super::group_rooms::init_group_room_schema(&conn)?;
         super::peer::recover_automation_handoff_replies(&mut conn)?;
 
         let bots = load_all_bots_from_conn(&conn)?;
@@ -181,8 +182,12 @@ impl BotStore {
     /// Batch snapshot for Sidebar & RightDock: single grouped SQL query + mtime-cached SOUL summaries.
     pub fn snapshot(&self) -> Result<BotsSnapshot, String> {
         let bots = self.list_bots();
+        let group_rooms = self.list_group_rooms().unwrap_or_default();
         if bots.is_empty() {
-            return Ok(BotsSnapshot { bots: Vec::new() });
+            return Ok(BotsSnapshot {
+                bots: Vec::new(),
+                group_rooms,
+            });
         }
 
         let item_stats = self.with_conn(|conn| {
@@ -254,7 +259,10 @@ impl BotStore {
                 bot,
             });
         }
-        Ok(BotsSnapshot { bots: summaries })
+        Ok(BotsSnapshot {
+            bots: summaries,
+            group_rooms,
+        })
     }
 
     /// Returns `(fingerprint, skills, changed_from_previous_cache)` using O(1) directory mtime/len stats,

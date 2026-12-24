@@ -90,6 +90,30 @@ export function isChatNotesPath(path: string): boolean {
   return chatRouteKind(path) === 'notes'
 }
 
+export function isChatBotGroupsPath(path: string): boolean {
+  return chatRouteKind(path) === 'groups'
+}
+
+export function getRouteBotGroup(path = hashPath()): { groupId: string; threadId: string | null } | null {
+  if (!path.startsWith('chat/groups/')) return null
+  const rest = path.slice('chat/groups/'.length)
+  if (!rest) return null
+  const parts = rest.split('/').filter(Boolean)
+  if (parts.length === 0 || parts.length > 2) return null
+  try {
+    const groupId = decodeURIComponent(parts[0])
+    const threadId = parts[1] ? decodeURIComponent(parts[1]) : null
+    return groupId ? { groupId, threadId } : null
+  } catch {
+    return null
+  }
+}
+
+export function botGroupHash(groupId: string, threadId?: string | null): string {
+  const base = `#${encodeChatRouteId('chat/groups/', groupId)}`
+  return threadId ? `${base}/${encodeURIComponent(threadId)}` : base
+}
+
 export function isChatMediaPath(path: string): boolean {
   return chatRouteKind(path) === 'media'
 }

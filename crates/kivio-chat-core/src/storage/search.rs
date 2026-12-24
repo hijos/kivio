@@ -61,7 +61,10 @@ pub fn query_conversations(
         .map(|s| s.to_lowercase());
     let live_ids: Option<HashSet<String>> =
         (query.full_text && needle.is_some()).then(|| items.iter().map(|c| c.id.clone()).collect());
-    items.retain(|c| c.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID));
+    items.retain(|c| {
+        !c.id.starts_with("conv_bgs_")
+            && c.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID)
+    });
 
     if !query.exclude_ids.is_empty() {
         items.retain(|c| !query.exclude_ids.contains(&c.id));
@@ -400,7 +403,9 @@ pub(super) fn rank_conversations_for_search(
     mut items: Vec<ConversationListItem>,
 ) -> Vec<ConversationListItem> {
     items.retain(|item| {
-        !item.archived && item.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID)
+        !item.archived
+            && !item.id.starts_with("conv_bgs_")
+            && item.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID)
     });
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     items

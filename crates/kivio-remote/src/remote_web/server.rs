@@ -2227,6 +2227,7 @@ fn classify_remote_event(event: &str) -> RemoteEventAudience {
             | "device-notifications-changed"
             | "bot-peer-changed"
             | "bot-direct-message-changed"
+            | "bot-group-room-changed"
             | "usage-changed"
             | "app-update-changed"
             | "model-database-changed"

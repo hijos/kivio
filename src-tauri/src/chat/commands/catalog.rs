@@ -87,6 +87,10 @@ pub(crate) async fn chat_get_conversations(
         .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    if sidebar || bot_id.is_some() {
+        conversations
+            .retain(|item| !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&item.id));
+    }
     if let Some(bot_id) = &bot_id {
         conversations.retain(|item| item.bot_id.as_ref() == Some(bot_id));
         if !sidebar {

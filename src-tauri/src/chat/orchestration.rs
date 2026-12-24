@@ -2807,6 +2807,7 @@ pub(crate) fn discoverable_thread_ids(
             continue;
         }
         if row.assistant_id.as_deref() == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+            || crate::bots::group_mentions::is_bot_group_seat_conversation_id(&row.id)
         {
             continue;
         }

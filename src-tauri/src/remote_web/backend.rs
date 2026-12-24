@@ -2187,6 +2187,95 @@ async fn dispatch_direct_rust_command(
             crate::bots::commands::bots_run_tidy_up_now(app, req_arg(&args, "botId", "bot_id")?)
                 .await,
         ),
+        "bot_group_rooms_list" => {
+            run_blocking(move || ok_result(crate::bots::commands::bot_group_rooms_list(app))).await
+        }
+        "bot_group_room_page" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_room_page(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    opt_arg(&args, "threadId", "thread_id")?,
+                    opt_arg(&args, "beforeSequence", "before_sequence")?,
+                    opt_arg(&args, "limit", "limit")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_create" => ok_result(
+            crate::bots::commands::bot_group_room_create(app, req_arg(&args, "input", "input")?)
+                .await,
+        ),
+        "bot_group_room_update" => ok_result(
+            crate::bots::commands::bot_group_room_update(app, req_arg(&args, "input", "input")?)
+                .await,
+        ),
+        "bot_group_rooms_reorder" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_rooms_reorder(
+                    app,
+                    req_arg(&args, "orderedIds", "ordered_ids")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_delete" => ok_result(
+            crate::bots::commands::bot_group_room_delete(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+            )
+            .await,
+        ),
+        "bot_group_room_send" => ok_result(
+            crate::bots::commands::bot_group_room_send(app, req_arg(&args, "input", "input")?)
+                .await,
+        ),
+        "bot_group_room_stop" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_room_stop(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    opt_arg(&args, "threadId", "thread_id")?,
+                    opt_arg(&args, "botId", "bot_id")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_continue" => ok_result(
+            crate::bots::commands::bot_group_room_continue(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "messageId", "message_id")?,
+            )
+            .await,
+        ),
+        "bot_group_thread_create" => ok_result(
+            crate::bots::commands::bot_group_thread_create(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                opt_arg(&args, "title", "title")?,
+            )
+            .await,
+        ),
+        "bot_group_thread_rename" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_thread_rename(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    req_arg(&args, "threadId", "thread_id")?,
+                    req_arg(&args, "title", "title")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_thread_delete" => ok_result(
+            crate::bots::commands::bot_group_thread_delete(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "threadId", "thread_id")?,
+            )
+            .await,
+        ),
         "bot_groups" | "bot_group_post" => {
             let write = cmd == "bot_group_post";
             let _lock = crate::bots::direct::admission_lock(&app).await;

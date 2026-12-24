@@ -437,9 +437,10 @@ pub fn get_conversations(
     set_id: Option<String>,
 ) -> Result<Vec<ConversationListItem>, String> {
     let mut index = load_index_or_scan(app)?;
-    // 侧栏 / 常规列表：归档对话和历史遗留语音编排对话不出现
+    // 侧栏 / 常规列表：归档对话、历史遗留语音编排对话与群聊隐藏席位会话不出现
     index.conversations.retain(|c| {
         !c.archived
+            && !c.id.starts_with("conv_bgs_")
             && c.assistant_id.as_deref() != Some(crate::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
     });
     let set_filter = set_id.and_then(|id| {

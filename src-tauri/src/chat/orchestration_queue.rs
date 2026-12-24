@@ -2535,7 +2535,7 @@ impl OrchestrationQueue {
                 let _ = app_for_projection.emit("chat-delegation-changed", parents);
             }
         });
-        let (threads, interrupted_direct) = {
+        let (threads, interrupted_direct, interrupted_group_ops) = {
             let state = self.state.lock().unwrap();
             let queues = &state.snapshot.threads;
             let threads: Vec<_> = queues.keys().cloned().collect();
@@ -2549,7 +2549,17 @@ impl OrchestrationQueue {
                 })
                 .cloned()
                 .collect();
-            (threads, interrupted_direct)
+            let interrupted_group_ops: Vec<String> = queues
+                .values()
+                .flat_map(|q| &q.messages)
+                .filter(|job| {
+                    job.owner == super::orchestration::BOT_EVENT_OWNER
+                        && crate::bots::group_mentions::is_bot_group_operation_id(&job.id)
+                        && job.status == QueueStatus::Interrupted
+                })
+                .map(|job| job.id.clone())
+                .collect();
+            (threads, interrupted_direct, interrupted_group_ops)
         };
         if let Some(bots) = crate::bots::try_service(app) {
             for job in interrupted_direct {
@@ -2557,6 +2567,9 @@ impl OrchestrationQueue {
                     eprintln!("[bots] recover direct round: {error}");
                 }
             }
+        }
+        for op_id in interrupted_group_ops {
+            crate::bots::groups::on_queue_settled(app, &op_id);
         }
         for thread in threads {
             self.start_worker(app, &thread);
@@ -3299,6 +3312,7 @@ impl OrchestrationQueue {
                 }
             }
             let mut rejected_direct = None;
+            let mut rejected_group_op = None;
             let sent = send_automation_with_inputs(
                 app,
                 thread,
@@ -3313,8 +3327,12 @@ impl OrchestrationQueue {
                     let Some(id) = id else { return Ok(None) };
                     let authorized = super::storage::load_conversation(app, thread)
                         .and_then(|target| self.check_delivery(app, &id, &target));
-                    if authorized.is_err() && id.starts_with(crate::bots::direct::PREFIX) {
-                        rejected_direct = Some(id.clone());
+                    if authorized.is_err() {
+                        if id.starts_with(crate::bots::direct::PREFIX) {
+                            rejected_direct = Some(id.clone());
+                        } else if crate::bots::group_mentions::is_bot_group_operation_id(&id) {
+                            rejected_group_op = Some(id.clone());
+                        }
                     }
                     self.claim_for_reservation(
                         thread,
@@ -3354,6 +3372,8 @@ impl OrchestrationQueue {
             } else if let Some(id) = rejected_direct {
                 let _admission = crate::bots::direct::admission_lock(app).await;
                 crate::bots::direct::finish_round(app, &id);
+            } else if let Some(id) = rejected_group_op {
+                crate::bots::groups::on_queue_settled(app, &id);
             }
             self.wake_parents(app);
         }

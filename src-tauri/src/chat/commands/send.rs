@@ -1652,7 +1652,11 @@ async fn send_reserved(
         }
         Some(id)
             if check_target.is_some()
-                && [crate::bots::direct::PREFIX, "msg_peer_"]
+                && [
+                    crate::bots::direct::PREFIX,
+                    "msg_peer_",
+                    crate::bots::group_mentions::BOT_GROUP_OP_PREFIX,
+                ]
                     .iter()
                     .any(|prefix| {
                         id.strip_prefix(prefix)
@@ -2091,6 +2095,9 @@ async fn send_reserved(
     }
     if user_message.bot_direct_message.is_some() {
         crate::bots::direct::input_saved(&app, &user_message.id);
+    }
+    if crate::bots::group_mentions::is_bot_group_operation_id(&user_message.id) {
+        crate::bots::groups::on_input_saved(&app, &user_message.id);
     }
     drop(direct_admission);
     if let (Some(queue), Some(transfer)) = (queue, context_transfer) {

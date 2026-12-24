@@ -2,11 +2,12 @@
 
 pub mod commands;
 pub(crate) mod direct;
+pub mod groups;
 pub mod peer;
 pub(crate) mod remote;
 pub mod tools;
 
-pub use kivio_work::bots::{connector, memory, templates, types};
+pub use kivio_work::bots::{connector, group_mentions, group_rooms, memory, templates, types};
 pub use kivio_work::bots::{
     BotActivityGuard, BotDeletionGuard, Bots, PreparedBotTurnPrompts, CHANGED_EVENT,
 };
@@ -203,6 +204,9 @@ pub(crate) mod routing {
         conversation: &Conversation,
         bot_id: &str,
     ) -> Result<(), String> {
+        if super::group_mentions::is_bot_group_seat_conversation_id(&conversation.id) {
+            return Err("群聊席位会话仅接收所属群组内的消息".into());
+        }
         validate_binding(conversation, bot_id)?;
         if app
             .try_state::<OrchestrationQueue>()
@@ -257,6 +261,7 @@ pub(crate) mod routing {
             .into_iter()
             .filter(|entry| {
                 entry.bot_id.as_deref() == Some(&bot.id)
+                    && !super::group_mentions::is_bot_group_seat_conversation_id(&entry.id)
                     && !queue
                         .as_ref()
                         .is_some_and(|queue| queue.owner(&entry.id).is_some())
@@ -796,8 +801,9 @@ pub mod tidy_up {
 
     pub fn spawn_scheduler(app: AppHandle) {
         crate::host::async_runtime::spawn(async move {
-            // Initial startup recovery of any crash-interrupted `owed` item mail
+            // Initial startup recovery of any crash-interrupted `owed` item mail & pending group turns
             super::items::drain_owed_item_mail(&app).await;
+            super::groups::resume_pending_on_startup(&app).await;
 
             let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
             loop {
@@ -1052,6 +1058,16 @@ pub fn prepare_bot_turn_prompts(
             dynamic_parts.push(mentioned);
         }
     }
+    if let Ok(Some(binding)) = bots
+        .store
+        .find_group_seat_by_conversation(&conversation.id)
+    {
+        let room_title = binding.room.display_title(binding.thread_id.as_deref());
+        dynamic_parts.push(format!(
+            "[当前会话归属群聊房间「{room_title}」（group_id: `{}`）：你在该房间内代表「{}」与其他同群数字员工协同工作。]",
+            binding.room.id, bot.name
+        ));
+    }
 
     let dynamic_turn_context = (!dynamic_parts.is_empty()).then(|| dynamic_parts.join("\n\n"));
     Some(PreparedBotTurnPrompts {
@@ -1083,7 +1099,9 @@ pub fn ordinary_chat_bots_context(
 /// CLI conversations with existing Bots, and writable top-level CLI conversations that can create Bots).
 pub fn cli_bots_instructions(app: &AppHandle, conversation: &Conversation) -> Option<String> {
     let bots = try_service(app)?;
-    let can_create = !crate::chat::orchestration::is_read_only(conversation)
+    let is_group_seat = group_mentions::is_bot_group_seat_conversation_id(&conversation.id);
+    let can_create = !is_group_seat
+        && !crate::chat::orchestration::is_read_only(conversation)
         && !conversation.archived
         && !app
             .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
@@ -1091,11 +1109,28 @@ pub fn cli_bots_instructions(app: &AppHandle, conversation: &Conversation) -> Op
         && !app
             .try_state::<crate::scheduled_tasks::ScheduledTasks>()
             .is_some_and(|tasks| tasks.is_scheduled_conversation_busy(&conversation.id));
-    runtime::build_cli_bots_instructions_for_session(
+    let mut base = runtime::build_cli_bots_instructions_for_session(
         &bots.store,
         conversation.bot_id.as_deref(),
         can_create,
-    )
+    );
+    if is_group_seat {
+        if let Ok(Some(binding)) = bots.store.find_group_seat_by_conversation(&conversation.id) {
+            let room_title = binding.room.display_title(binding.thread_id.as_deref());
+            let extra = format!(
+                "\n\n[群聊席位说明：当前会话归属群聊房间「{room_title}」（group_id: `{}`）。在回复正文中以 `@队友名` 点名同群队友会自动触发群内公开接力；也可调用 `bot_send(action=\"send\", to=\"队友名\", ...)` 在本群内发起结构化协同提问或移交。]",
+                binding.room.id
+            );
+            base = Some(match base {
+                Some(mut s) => {
+                    s.push_str(&extra);
+                    s
+                }
+                None => extra.trim_start().to_string(),
+            });
+        }
+    }
+    base
 }
 
 /// Resolves `@BotName` / `@slug` mentions in an ordinary CLI turn so mentioning a Bot in a local
@@ -1222,6 +1257,12 @@ pub fn ensure_not_bot_home_conversation(
                     bot.name, action_label
                 ));
             }
+        }
+        if let Ok(Some(binding)) = bots.store.find_group_seat_by_conversation(&conv.id) {
+            return Err(format!(
+                "该会话是群聊「{}」的在席成员会话，不能直接{}；请在群聊成员管理中调整成员或删除群聊",
+                binding.room.name, action_label
+            ));
         }
     }
     Ok(())
@@ -1680,6 +1721,7 @@ pub async fn update_bot_and_sync(
 
     if unpaused {
         items::drain_owed_item_mail(app).await;
+        groups::on_bot_unpaused(app, bot_id).await;
     }
     if paused_changed {
         crate::im::on_bot_pause_changed(app, bot_id);
@@ -1764,6 +1806,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     .map_err(crate::chat::repository::repository_error)?;
 
     vault::remove_bot_access(app, bot_id)?;
+    groups::on_bot_deleted(app, bot_id).await;
     bots.store.delete_bot(bot_id)?;
     crate::im::on_bot_deleted(app, bot_id);
     bots.memory_turns.evict_bot(bot_id);

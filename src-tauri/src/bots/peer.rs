@@ -19,6 +19,9 @@ pub fn notify_changed(app: &AppHandle, request_id: &str) {
 
 pub fn notify_queue_settled(app: &AppHandle, message_id: &str) {
     super::direct::finish_round(app, message_id);
+    if super::group_mentions::is_bot_group_operation_id(message_id) {
+        super::groups::on_queue_settled(app, message_id);
+    }
     if message_id.starts_with(PEER_MESSAGE_PREFIX) {
         if let Some(bots) = super::try_service(app) {
             bots.notify_peer_mail_changed();
