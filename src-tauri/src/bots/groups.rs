@@ -16,6 +16,7 @@ use crate::chat::{
 use crate::host::{AppHandle, Emitter, Manager};
 use crate::state::AppState;
 
+pub use kivio_work::bots::group_mentions::BotGroupReplyMode;
 pub use kivio_work::bots::group_mentions::{
     is_bot_group_operation_id, is_bot_group_seat_conversation_id,
 };
@@ -25,7 +26,6 @@ pub use kivio_work::bots::group_rooms::{
     BotGroupThread, BotGroupTranscriptPage, BotGroupTurn, BotGroupTurnStatus, BotGroupUpdateInput,
     PreparedGroupTurnDelivery,
 };
-pub use kivio_work::bots::group_mentions::BotGroupReplyMode;
 
 pub const GROUP_ROOM_CHANGED_EVENT: &str = "bot-group-room-changed";
 
@@ -89,7 +89,10 @@ async fn retire_seat_conversations(app: &AppHandle, conv_ids: &[String]) {
         state.cancel_chat_generation(cid);
     }
     for cid in &set {
-        let _ = state.external_live_sessions().retire_conversation(cid).await;
+        let _ = state
+            .external_live_sessions()
+            .retire_conversation(cid)
+            .await;
         crate::external_agents::session::clear_live_handle(app, cid);
         let _ = state.forget_chat_conversation_runtime(cid).await;
     }
@@ -154,7 +157,9 @@ pub async fn update_room(
 }
 
 pub fn reorder_rooms(app: &AppHandle, ordered_ids: Vec<String>) -> Result<(), String> {
-    super::service(app).store.reorder_group_rooms(&ordered_ids)?;
+    super::service(app)
+        .store
+        .reorder_group_rooms(&ordered_ids)?;
     super::emit_changed(app);
     Ok(())
 }
@@ -171,15 +176,16 @@ pub async fn create_thread(
     group_id: &str,
     title: Option<String>,
 ) -> Result<BotGroupThreadCreated, String> {
-    let (room, thread) = super::service(app).store.create_group_thread(
-        group_id,
-        title.as_deref(),
-        |_| mint_group_seat_conversation_id(),
-    )?;
+    let (room, thread) =
+        super::service(app)
+            .store
+            .create_group_thread(group_id, title.as_deref(), |_| {
+                mint_group_seat_conversation_id()
+            })?;
     let display = room.display_title(Some(&thread.id));
     for member in &thread.members {
-        let _ = ensure_seat_conversation(app, &member.bot_id, &member.conversation_id, &display)
-            .await;
+        let _ =
+            ensure_seat_conversation(app, &member.bot_id, &member.conversation_id, &display).await;
     }
     emit_group_changed(app, &room.id);
     Ok(BotGroupThreadCreated { room, thread })
@@ -250,10 +256,9 @@ pub fn stop_room(
     thread_id: Option<&str>,
     bot_id: Option<&str>,
 ) -> Result<BotGroupRoom, String> {
-    let (room, stopped_convs, cancelled_ops) =
-        super::service(app)
-            .store
-            .stop_group_room(group_id, thread_id, bot_id)?;
+    let (room, stopped_convs, cancelled_ops) = super::service(app)
+        .store
+        .stop_group_room(group_id, thread_id, bot_id)?;
     if let Some(queue) = app.try_state::<OrchestrationQueue>() {
         for op_id in &cancelled_ops {
             let _ = queue.cancel(BOT_EVENT_OWNER, op_id);
@@ -492,7 +497,8 @@ pub(crate) async fn on_bot_unpaused(app: &AppHandle, bot_id: &str) {
     };
     if let Ok(deliveries) = bots.store.claim_paused_group_turns_for_bot(bot_id) {
         if !deliveries.is_empty() {
-            let group_ids: HashSet<String> = deliveries.iter().map(|d| d.group_id.clone()).collect();
+            let group_ids: HashSet<String> =
+                deliveries.iter().map(|d| d.group_id.clone()).collect();
             for gid in &group_ids {
                 let _ = app.emit(GROUP_ROOM_CHANGED_EVENT, gid);
             }
@@ -667,7 +673,11 @@ mod tests {
             &app,
             BotGroupCreateInput {
                 name: "核心研发群".into(),
-                bot_ids: vec![bot_a.bot.id.clone(), bot_b.bot.id.clone(), bot_c.bot.id.clone()],
+                bot_ids: vec![
+                    bot_a.bot.id.clone(),
+                    bot_b.bot.id.clone(),
+                    bot_c.bot.id.clone(),
+                ],
                 reply_mode: Some(BotGroupReplyMode::All),
             },
         )
@@ -694,13 +704,23 @@ mod tests {
             .await
             .unwrap();
         assert!(listed.iter().any(|c| c.id == home_a.id));
-        assert!(!listed.iter().any(|c| is_bot_group_seat_conversation_id(&c.id)));
+        assert!(!listed
+            .iter()
+            .any(|c| is_bot_group_seat_conversation_id(&c.id)));
 
         let searched = repository(&app)
-            .search(&app, "main", "群席位", 50, ConversationSearchScope::default())
+            .search(
+                &app,
+                "main",
+                "群席位",
+                50,
+                ConversationSearchScope::default(),
+            )
             .await
             .unwrap();
-        assert!(!searched.iter().any(|h| is_bot_group_seat_conversation_id(&h.item.id)));
+        assert!(!searched
+            .iter()
+            .any(|h| is_bot_group_seat_conversation_id(&h.item.id)));
 
         let library = repository(&app)
             .query_library(
@@ -724,7 +744,8 @@ mod tests {
         assert_eq!(topics_a.len(), 1);
         assert_eq!(topics_a[0].id, home_a.id);
 
-        let check_ids: HashSet<String> = [home_a.id.clone(), seat_a_id.clone()].into_iter().collect();
+        let check_ids: HashSet<String> =
+            [home_a.id.clone(), seat_a_id.clone()].into_iter().collect();
         let inbox_titles = crate::chat::inbox::visible_titles(&app, &check_ids).unwrap();
         assert!(inbox_titles.contains_key(&home_a.id));
         assert!(!inbox_titles.contains_key(&seat_a_id));

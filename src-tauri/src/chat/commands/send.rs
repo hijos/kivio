@@ -1232,7 +1232,7 @@ mod recovery_tests {
         let settings = crate::settings::Settings::default();
         chat.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
         chat.agent_runtime.external_agent_id = Some("claude".into());
-        chat.agent_runtime.external_model = Some("claude-opus-5-5".into());
+        chat.agent_runtime.external_model = Some("claude-opus-5-6".into());
         chat.agent_runtime.external_reasoning = Some("high".into());
         super::record_turn_model(&mut chat, 0, &settings);
         super::record_turn_model(&mut chat, 1, &settings);
@@ -1242,7 +1242,7 @@ mod recovery_tests {
             .unwrap()
             .previous
             .is_none());
-        chat.agent_runtime.external_model = Some("claude-sonnet-5-5".into());
+        chat.agent_runtime.external_model = Some("claude-sonnet-5-6".into());
         chat.agent_runtime.external_reasoning = Some("medium".into());
         super::record_turn_model(&mut chat, 2, &settings);
         let mut reopened: Conversation =
@@ -1250,9 +1250,9 @@ mod recovery_tests {
         let turn = reopened.messages[2].turn_model.as_ref().unwrap();
         assert_eq!(
             turn.previous.as_ref().unwrap().model_name.as_deref(),
-            Some("Opus 5.5")
+            Some("Opus 5.6")
         );
-        assert_eq!(turn.current.model_name.as_deref(), Some("Sonnet 5.5"));
+        assert_eq!(turn.current.model_name.as_deref(), Some("Sonnet 5.6"));
         assert_eq!(turn.current.effort.as_deref(), Some("medium"));
         reopened.messages.truncate(2);
         super::record_turn_model(&mut reopened, 1, &settings);
@@ -1657,11 +1657,11 @@ async fn send_reserved(
                     "msg_peer_",
                     crate::bots::group_mentions::BOT_GROUP_OP_PREFIX,
                 ]
-                    .iter()
-                    .any(|prefix| {
-                        id.strip_prefix(prefix)
-                            .is_some_and(|uuid| Uuid::parse_str(uuid).is_ok())
-                    }) =>
+                .iter()
+                .any(|prefix| {
+                    id.strip_prefix(prefix)
+                        .is_some_and(|uuid| Uuid::parse_str(uuid).is_ok())
+                }) =>
         {
             id
         }

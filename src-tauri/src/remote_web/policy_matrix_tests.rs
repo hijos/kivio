@@ -443,19 +443,21 @@ fn command_policy_rpc_dispatch_parity_and_local_physical_isolation() {
     );
     dispatched.insert("kivio_command_status".to_owned());
 
-    // 4. Every OwnerFullDevice policy must correspond to DevelopmentCommand::ALL
-    let dev_cmd_names: BTreeSet<&str> = DevelopmentCommand::ALL
+    // 4. Every OwnerFullDevice policy must correspond to DevelopmentCommand::ALL or an explicit
+    //    peer-management OwnerFullDevice extension command.
+    let mut expected_owner_names: BTreeSet<&str> = DevelopmentCommand::ALL
         .iter()
         .map(|cmd| cmd.as_str())
         .collect();
+    expected_owner_names.extend(["kivio_peer_client_pairing", "kivio_peer_settings"]);
     let owner_tier_names: BTreeSet<&str> = COMMAND_POLICIES
         .iter()
         .filter(|entry| entry.tier == CommandTier::OwnerFullDevice)
         .map(|entry| entry.name)
         .collect();
     assert_eq!(
-        owner_tier_names, dev_cmd_names,
-        "OwnerFullDevice commands in COMMAND_POLICIES must stay in lockstep with DevelopmentCommand::ALL"
+        owner_tier_names, expected_owner_names,
+        "OwnerFullDevice commands in COMMAND_POLICIES must stay in lockstep with DevelopmentCommand::ALL and explicit peer admin commands"
     );
 
     // 5. No LocalPhysicalOnly command may have rpc_dispatched == true or an RPC dispatch arm

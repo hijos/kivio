@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::connector::should_suppress_outbound_reply;
 use super::group_mentions::{
     excerpt_around_byte, extract_bot_reply_handoffs, resolve_owner_post_reach, truncate_utf8_head,
-    truncate_utf8_tail, BotGroupReplyMode, NamedMember, BOT_GROUP_OP_PREFIX,
-    BOT_GROUP_ROOM_PREFIX, BOT_GROUP_SEAT_CONV_PREFIX, BOT_GROUP_THREAD_PREFIX, MAX_AUTO_HOPS,
+    truncate_utf8_tail, BotGroupReplyMode, NamedMember, BOT_GROUP_OP_PREFIX, BOT_GROUP_ROOM_PREFIX,
+    BOT_GROUP_SEAT_CONV_PREFIX, BOT_GROUP_THREAD_PREFIX, MAX_AUTO_HOPS,
     MAX_GROUP_PROMPT_UTF8_BYTES, MAX_SINGLE_REPLY_CONTEXT_BYTES,
 };
 use super::store::{now_secs, BotStore};
@@ -422,7 +422,11 @@ fn latest_preview_text(text: &str) -> String {
     collapsed.chars().take(160).collect()
 }
 
-fn validate_group_roster(store: &BotStore, bot_ids: &[String], min_members: usize) -> Result<Vec<Bot>, String> {
+fn validate_group_roster(
+    store: &BotStore,
+    bot_ids: &[String],
+    min_members: usize,
+) -> Result<Vec<Bot>, String> {
     if bot_ids.len() < min_members || bot_ids.len() > 12 {
         return Err(format!("群聊需包含 {min_members} 至 12 位数字员工"));
     }
@@ -584,7 +588,10 @@ fn load_turns_for_messages(
     Ok(map)
 }
 
-fn load_message_conn(conn: &Connection, message_id: &str) -> Result<Option<BotGroupMessage>, String> {
+fn load_message_conn(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<BotGroupMessage>, String> {
     let row = conn
         .query_row(
             "SELECT sequence, id, group_id, thread_id, author_json, kind_json, text,
@@ -698,7 +705,19 @@ fn load_room_messages_conn(
     let messages = sliced
         .into_iter()
         .map(
-            |(seq, id, gid, tid, author_raw, kind_raw, text, root_id, root_seq, hop, created_at)| {
+            |(
+                seq,
+                id,
+                gid,
+                tid,
+                author_raw,
+                kind_raw,
+                text,
+                root_id,
+                root_seq,
+                hop,
+                created_at,
+            )| {
                 let turns = turns_map.remove(&id).unwrap_or_default();
                 BotGroupMessage {
                     sequence: seq,
@@ -774,7 +793,10 @@ fn build_incremental_context_json(
     let mut entries: Vec<Value> = Vec::new();
     for (idx, msg) in command_free[slice_start..].iter().enumerate() {
         let is_seen_anchor = last_seen_idx.is_some() && idx == 0;
-        if !is_seen_anchor && matches!(msg.author, BotGroupAuthor::Owner) && !msg.text.trim().is_empty() {
+        if !is_seen_anchor
+            && matches!(msg.author, BotGroupAuthor::Owner)
+            && !msg.text.trim().is_empty()
+        {
             entries.push(json!({
                 "author": { "kind": "owner" },
                 "text": truncate_utf8_tail(&msg.text, MAX_SINGLE_REPLY_CONTEXT_BYTES),
@@ -868,8 +890,8 @@ pub fn format_group_turn_prompt(
     let fixed_overhead = header.len() + mid.len() + 64;
     let body_cap = (MAX_GROUP_PROMPT_UTF8_BYTES.saturating_sub(fixed_overhead + 1024)).min(8_000);
     let safe_body = truncate_utf8_head(post_body, body_cap.max(512));
-    let remaining_for_ctx = MAX_GROUP_PROMPT_UTF8_BYTES
-        .saturating_sub(header.len() + mid.len() + safe_body.len());
+    let remaining_for_ctx =
+        MAX_GROUP_PROMPT_UTF8_BYTES.saturating_sub(header.len() + mid.len() + safe_body.len());
     let safe_ctx = if context_json.len() <= remaining_for_ctx {
         context_json.to_string()
     } else {
@@ -1002,11 +1024,7 @@ impl BotStore {
         input: BotGroupUpdateInput,
         mut allocate_seat_conv: impl FnMut(&str) -> String,
     ) -> Result<(BotGroupRoom, Vec<(String, String)>, Vec<String>), String> {
-        let next_name = input
-            .name
-            .as_deref()
-            .map(validate_group_name)
-            .transpose()?;
+        let next_name = input.name.as_deref().map(validate_group_name).transpose()?;
         let next_bots = input
             .bot_ids
             .as_deref()
@@ -1252,8 +1270,11 @@ impl BotStore {
                 .map_err(sql_err)?;
             let room = load_room_conn(&tx, group_id)?;
             let conv_ids = room.all_conversation_ids();
-            tx.execute("DELETE FROM bot_group_rooms WHERE id = ?1", params![group_id])
-                .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM bot_group_rooms WHERE id = ?1",
+                params![group_id],
+            )
+            .map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
             Ok(conv_ids)
         })
@@ -1352,8 +1373,13 @@ impl BotStore {
         self.with_conn(|conn| {
             let room = load_room_conn(conn, group_id)?;
             let _ = room.active_members(thread_id)?;
-            let (messages, has_earlier) =
-                load_room_messages_conn(conn, group_id, thread_id, before_sequence, limit.unwrap_or(40))?;
+            let (messages, has_earlier) = load_room_messages_conn(
+                conn,
+                group_id,
+                thread_id,
+                before_sequence,
+                limit.unwrap_or(40),
+            )?;
             Ok(BotGroupTranscriptPage {
                 room,
                 messages,
@@ -1386,7 +1412,8 @@ impl BotStore {
 
             if let Some(existing) = load_message_conn(&tx, message_id)? {
                 if existing.group_id != input.group_id
-                    || existing.thread_id.as_deref() != normalize_thread_id(input.thread_id.as_deref())
+                    || existing.thread_id.as_deref()
+                        != normalize_thread_id(input.thread_id.as_deref())
                     || existing.text != trimmed_text
                 {
                     return Err("消息 ID 已被不同的群聊请求占用".into());
@@ -1419,13 +1446,8 @@ impl BotStore {
             let is_compact = reach.compact_command.is_some();
             let compact_instructions = reach.compact_command.clone().flatten();
 
-            let (recent, _) = load_room_messages_conn(
-                &tx,
-                &room.id,
-                input.thread_id.as_deref(),
-                None,
-                40,
-            )?;
+            let (recent, _) =
+                load_room_messages_conn(&tx, &room.id, input.thread_id.as_deref(), None, 40)?;
 
             let now = now_secs();
             let tid_opt = normalize_thread_id(input.thread_id.as_deref()).map(str::to_string);
@@ -2127,7 +2149,9 @@ impl BotStore {
         forbid_outside_destination: bool,
     ) -> Result<(Value, Option<PreparedGroupTurnDelivery>), String> {
         if forbid_outside_destination {
-            return Err("群聊席位内的协作须留在本群房间内，请勿传 new_topic=true 或指定群外话题 ID".into());
+            return Err(
+                "群聊席位内的协作须留在本群房间内，请勿传 new_topic=true 或指定群外话题 ID".into(),
+            );
         }
         let binding = self
             .find_group_seat_by_conversation(caller_conversation_id)?
@@ -2416,11 +2440,7 @@ impl BotStore {
             };
 
             // Attach `peer_answer` onto the replier's turn on `ask_msg` and mark `mailed` so `@Asker` doesn't double-wake.
-            if let Some(replier_turn) = ask_msg
-                .turns
-                .iter()
-                .find(|t| t.bot_id == replier_bot.id)
-            {
+            if let Some(replier_turn) = ask_msg.turns.iter().find(|t| t.bot_id == replier_bot.id) {
                 let mut mailed = replier_turn.mailed.clone();
                 if !mailed.contains(asker_bot_id) {
                     mailed.push(asker_bot_id.clone());
@@ -2448,10 +2468,7 @@ impl BotStore {
                 .to_vec();
             let Some(asker_seat) = seats.iter().find(|s| &s.bot_id == asker_bot_id).cloned() else {
                 tx.commit().map_err(sql_err)?;
-                return Ok((
-                    json!({ "status": "recorded_asker_left" }),
-                    None,
-                ));
+                return Ok((json!({ "status": "recorded_asker_left" }), None));
             };
             if asker_seat.stopped_through_sequence >= ask_msg.root_sequence {
                 tx.commit().map_err(sql_err)?;
@@ -2872,7 +2889,11 @@ mod tests {
         let mut current_op = deliveries1[0].operation_id.clone();
         let mut speaker_is_a = true;
         for hop in 1..=MAX_AUTO_HOPS {
-            let next_name = if speaker_is_a { "前端专家" } else { "架构师" };
+            let next_name = if speaker_is_a {
+                "前端专家"
+            } else {
+                "架构师"
+            };
             let reply = format!("第 {hop} 步方案确认，请 @{next_name} 接力核对");
             let (_, handoffs) = store
                 .settle_group_turn_and_plan_handoffs(
@@ -2890,7 +2911,11 @@ mod tests {
         }
 
         // Hop 7 exceeds MAX_AUTO_HOPS (6) -> zero automatic deliveries, inserts `AutoHopPaused` card!
-        let next_name = if speaker_is_a { "前端专家" } else { "架构师" };
+        let next_name = if speaker_is_a {
+            "前端专家"
+        } else {
+            "架构师"
+        };
         let (_, fuse_deliveries) = store
             .settle_group_turn_and_plan_handoffs(
                 &current_op,

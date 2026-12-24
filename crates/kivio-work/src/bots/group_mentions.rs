@@ -25,7 +25,9 @@ pub fn is_bot_group_operation_id(id: &str) -> bool {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BotGroupReplyMode {
     #[serde(rename_all = "camelCase")]
-    Bot { bot_id: String },
+    Bot {
+        bot_id: String,
+    },
     All,
     Mentions,
 }
@@ -195,9 +197,7 @@ pub fn blank_unaddressed_spans(text: &str, include_code_and_blockquotes: bool) -
                     && rest.as_bytes()[1] == b':'
                     && matches!(rest.as_bytes()[2], b'/' | b'\\'));
             if is_file_ref {
-                let span_len = rest
-                    .find(char::is_whitespace)
-                    .unwrap_or(rest.len());
+                let span_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
                 blank_range(&mut out, pos, pos + 1 + span_len);
                 while i < chars.len() && chars[i].0 < pos + 1 + span_len {
                     i += 1;
@@ -214,9 +214,7 @@ pub fn blank_unaddressed_spans(text: &str, include_code_and_blockquotes: bool) -
 fn is_mention_prefix_boundary(prev: Option<char>) -> bool {
     match prev {
         None => true,
-        Some(c) => {
-            !c.is_alphanumeric() && !matches!(c, '_' | '.' | '@' | '/' | '=' | '#')
-        }
+        Some(c) => !c.is_alphanumeric() && !matches!(c, '_' | '.' | '@' | '/' | '=' | '#'),
     }
 }
 
@@ -263,7 +261,14 @@ fn is_leading_gap(gap: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                ',' | ':' | '!' | '?' | '\u{FF0C}' | '\u{3001}' | '\u{FF1A}' | '\u{FF01}' | '\u{FF1F}'
+                ',' | ':'
+                    | '!'
+                    | '?'
+                    | '\u{FF0C}'
+                    | '\u{3001}'
+                    | '\u{FF1A}'
+                    | '\u{FF01}'
+                    | '\u{FF1F}'
             )
     })
 }
@@ -450,7 +455,14 @@ fn detect_compact_command(
             if ch.is_whitespace()
                 || matches!(
                     ch,
-                    ',' | ':' | '!' | '?' | '\u{FF0C}' | '\u{3001}' | '\u{FF1A}' | '\u{FF01}' | '\u{FF1F}'
+                    ',' | ':'
+                        | '!'
+                        | '?'
+                        | '\u{FF0C}'
+                        | '\u{3001}'
+                        | '\u{FF1A}'
+                        | '\u{FF01}'
+                        | '\u{FF1F}'
                 )
             {
                 idx = from + rel + ch.len_utf8();
@@ -545,7 +557,9 @@ pub fn resolve_owner_post_reach(
             if members.iter().any(|m| &m.id == bot_id) {
                 vec![bot_id.clone()]
             } else {
-                return Err("当前群默认回复的数字员工已不在群内，请切换默认回复策略或使用 @点名".into());
+                return Err(
+                    "当前群默认回复的数字员工已不在群内，请切换默认回复策略或使用 @点名".into(),
+                );
             }
         }
         BotGroupReplyMode::Mentions => Vec::new(),
@@ -673,7 +687,8 @@ mod tests {
     #[test]
     fn ignores_mentions_inside_code_quotes_paths_and_history() {
         let members = roster();
-        let reply = "我看了 `@邮件管家` 的配置和 \"@小萌\" 的说明，以及文件 @/Users/test/@Sage/a.rs。\n\
+        let reply =
+            "我看了 `@邮件管家` 的配置和 \"@小萌\" 的说明，以及文件 @/Users/test/@Sage/a.rs。\n\
                      ```ts\n// @Sage Reviewer\n```\n\
                      > @邮件管家 这是引用\n\
                      <quoted_room_history>{\"text\":\"@小萌\"}</quoted_room_history>\n\
@@ -686,12 +701,9 @@ mod tests {
     #[test]
     fn rejects_unknown_leading_mention_but_allows_mid_sentence_handle() {
         let members = roster();
-        let err = resolve_owner_post_reach(
-            "@不存在的员工 帮我看下",
-            &members,
-            &BotGroupReplyMode::All,
-        )
-        .unwrap_err();
+        let err =
+            resolve_owner_post_reach("@不存在的员工 帮我看下", &members, &BotGroupReplyMode::All)
+                .unwrap_err();
         assert!(err.contains("不存在的员工"));
 
         let ok = resolve_owner_post_reach(

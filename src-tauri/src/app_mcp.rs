@@ -792,7 +792,9 @@ impl Backend for AppBackend {
                     })?;
                     if matches!(client, ChatMcpClient::Antigravity)
                         && source.bot_id.is_some()
-                        && !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&source.id)
+                        && !crate::bots::group_mentions::is_bot_group_seat_conversation_id(
+                            &source.id,
+                        )
                         && name == crate::bots::tools::BOT_SEND_TOOL
                         && ((arguments["action"] == "send" && arguments["purpose"] != "status")
                             || crate::bots::tools::has_create_initial_task(arguments)

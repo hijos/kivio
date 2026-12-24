@@ -612,9 +612,7 @@ pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<Tidy
 // ===== Bot Group Rooms =====
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub fn bot_group_rooms_list(
-    app: AppHandle,
-) -> Result<Vec<super::groups::BotGroupRoom>, String> {
+pub fn bot_group_rooms_list(app: AppHandle) -> Result<Vec<super::groups::BotGroupRoom>, String> {
     service(&app).store.list_group_rooms()
 }
 

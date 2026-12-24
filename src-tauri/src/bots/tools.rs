@@ -542,7 +542,8 @@ pub async fn execute_bot_tool(
                 }
                 if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
                     if args.action == "send" && args.purpose.as_deref() != Some("status") {
-                        return super::groups::in_group_peer_send(app, conversation_id, &args).await;
+                        return super::groups::in_group_peer_send(app, conversation_id, &args)
+                            .await;
                     }
                     if args.action == "reply"
                         && args
@@ -551,7 +552,8 @@ pub async fn execute_bot_tool(
                             .or(args.request_id.as_deref())
                             .is_some_and(|id| id.trim().starts_with("gpeer_"))
                     {
-                        return super::groups::in_group_peer_reply(app, conversation_id, &args).await;
+                        return super::groups::in_group_peer_reply(app, conversation_id, &args)
+                            .await;
                     }
                 }
                 let direct_reply = args.action == "reply"
@@ -814,7 +816,8 @@ pub async fn execute_bot_tool(
                                 "replyingNow": !bots.active_conversations(&s.bot.id).is_empty(),
                             });
                             if group_binding.is_some() {
-                                row["inCurrentGroup"] = Value::Bool(group_member_ids.contains(&s.bot.id));
+                                row["inCurrentGroup"] =
+                                    Value::Bool(group_member_ids.contains(&s.bot.id));
                             }
                             row
                         })

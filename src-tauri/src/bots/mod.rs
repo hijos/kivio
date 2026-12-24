@@ -1058,10 +1058,7 @@ pub fn prepare_bot_turn_prompts(
             dynamic_parts.push(mentioned);
         }
     }
-    if let Ok(Some(binding)) = bots
-        .store
-        .find_group_seat_by_conversation(&conversation.id)
-    {
+    if let Ok(Some(binding)) = bots.store.find_group_seat_by_conversation(&conversation.id) {
         let room_title = binding.room.display_title(binding.thread_id.as_deref());
         dynamic_parts.push(format!(
             "[当前会话归属群聊房间「{room_title}」（group_id: `{}`）：你在该房间内代表「{}」与其他同群数字员工协同工作。]",

@@ -74,7 +74,7 @@ async function isWorkspaceEdit(toolName, input, cwd) {
     const root = await NodeFSP.realpath(launchCwd)
     if (cwd !== launchCwd && (await NodeFSP.realpath(cwd)) !== root) return false
     const target = resolveEditPath(input.path, cwd)
-    if (target === undefined || (!isInside(cwd, target) && !isInside(root, target))) return false
+    if (target === undefined) return false
     let candidate = target
     for (;;) {
       const real = await NodeFSP.realpath(candidate).catch(error => {

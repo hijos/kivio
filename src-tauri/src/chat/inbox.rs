@@ -499,7 +499,8 @@ pub(crate) fn visible_titles(
     Ok(super::storage::index_rows_by_id(app, ids)?
         .into_iter()
         .filter(|row| {
-            !row.archived && !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&row.id)
+            !row.archived
+                && !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&row.id)
         })
         .map(|row| (row.id, row.title))
         .collect())

@@ -854,7 +854,7 @@ mod tests {
         cached.models = fallback_models_from_pairs(claude.fallback_models);
         assert_eq!(
             cached_models_payload(claude, &cached, false)["initialModel"],
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
         cached.current_model = Some("custom-gateway".into());
         assert!(cached_models_payload(claude, &cached, false)["initialModel"].is_null());

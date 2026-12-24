@@ -1461,10 +1461,15 @@ mod tests {
         let machine_b = workspace.path().join("machine-b");
         let archive = workspace.path().join("machine-a.zip");
 
-        let a_att = machine_a.join("conversations/conv_cross_attachments");
+        let a_att = machine_a
+            .join("conversations")
+            .join("conv_cross_attachments");
         fs::create_dir_all(&a_att).unwrap();
         fs::write(a_att.join("report.pdf"), b"pdf-bytes").unwrap();
-        let embedded = format!("请看附件 [report]({}/report.pdf)", a_att.to_string_lossy());
+        let embedded = format!(
+            "请看附件 [report]({})",
+            a_att.join("report.pdf").to_string_lossy()
+        );
         let chat = serde_json::json!({
             "id": "conv_cross",
             "title": "跨机附件测试",
@@ -1478,7 +1483,7 @@ mod tests {
             ]
         });
         fs::write(
-            machine_a.join("conversations/conv_cross.json"),
+            machine_a.join("conversations").join("conv_cross.json"),
             serde_json::to_vec(&chat).unwrap(),
         )
         .unwrap();
@@ -1487,14 +1492,20 @@ mod tests {
         // First import into machine_b should import 1 conversation and rewrite embedded path.
         assert_eq!(prepare_merge(&machine_b, &archive).unwrap(), 1);
         restore_at_startup(&machine_b).unwrap();
-        let live_text =
-            fs::read_to_string(machine_b.join("conversations/conv_cross.json")).unwrap();
-        assert!(live_text.contains(
-            &machine_b
-                .join("conversations/conv_cross_attachments")
-                .to_string_lossy()
-                .to_string()
-        ));
+        let live_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(machine_b.join("conversations").join("conv_cross.json")).unwrap(),
+        )
+        .unwrap();
+        let live_content = live_json["messages"][0]["content"].as_str().unwrap();
+        let expected_b_att = machine_b
+            .join("conversations")
+            .join("conv_cross_attachments")
+            .join("report.pdf");
+        assert!(
+            live_content.contains(&expected_b_att.to_string_lossy().to_string()),
+            "expected rewritten attachment path `{}` in `{live_content}`",
+            expected_b_att.display()
+        );
 
         // Second import of the exact same ZIP must skip cleanly (0 new conversations, no duplicate copy).
         assert_eq!(prepare_merge(&machine_b, &archive).unwrap(), 0);

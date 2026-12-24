@@ -2226,7 +2226,9 @@ function UserMessageTextBubble({
                   key={index}
                   href={link[2]}
                   className="underline underline-offset-2"
-                  onFocus={() => setExpanded(true)}
+                  onFocus={(event) => {
+                    if (event.currentTarget.matches(':focus-visible')) setExpanded(true)
+                  }}
                   onClick={(event) => {
                     event.preventDefault()
                     if (!source || !requestChatQuoteSource(conversationId, source)) {
@@ -2239,7 +2241,18 @@ function UserMessageTextBubble({
               )
             }
             return link
-              ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
+              ? (
+                <a
+                  key={index}
+                  href={link[2]}
+                  className="underline underline-offset-2"
+                  onFocus={(event) => {
+                    if (event.currentTarget.matches(':focus-visible')) setExpanded(true)
+                  }}
+                >
+                  {link[1]}
+                </a>
+              )
               : <Fragment key={index}>{renderPart(part)}</Fragment>
           })
           : renderPart(displayText)}

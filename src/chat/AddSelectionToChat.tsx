@@ -27,6 +27,7 @@ function resolveSelectionRect(range: Range): DOMRect | null {
     const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0)
     if (rects.length > 0) return rects[rects.length - 1]
   }
+  if (typeof range.getBoundingClientRect !== 'function') return null
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return null
   return rect
@@ -91,12 +92,13 @@ export function AddSelectionToChat({ containerEl, conversationId, lang }: {
         setState(null)
         return
       }
-      const range = sel.getRangeAt(0).cloneRange()
-      const rect = resolveSelectionRect(range)
+      const selRange = sel.getRangeAt(0)
+      const rect = resolveSelectionRect(selRange)
       if (!rect) {
         setState(null)
         return
       }
+      const range = selRange.cloneRange()
       const sourceMessageId = inMessage.getAttribute('data-message-id') ?? undefined
       setState({
         text,

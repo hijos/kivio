@@ -2190,15 +2190,11 @@ Unknown adapter Tailscale:\r\n\
         };
 
         let eps = svc
-            .resolve_direct_endpoints(Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                3773,
-            )))
+            .resolve_direct_endpoints(Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3773)))
             .await;
         assert!(!eps.is_empty());
         assert_eq!(
-            eps[0].http_base_url,
-            "https://studio-mac.tail1a2b.ts.net/",
+            eps[0].http_base_url, "https://studio-mac.tail1a2b.ts.net/",
             "trusted-CA Tailscale Serve HTTPS must always come first: {eps:?}"
         );
         assert_eq!(eps[0].tls_fingerprint, None);
