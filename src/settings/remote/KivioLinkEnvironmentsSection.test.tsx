@@ -243,9 +243,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
 
     expect(screen.queryByRole('button', { name: /switch here/i })).toBeNull()
     expect(screen.queryByText('Active')).toBeNull()
-    expect(screen.queryByRole('button', { name: /remove cloud linux rig/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /hide cloud linux rig on this device/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /unlink cloud linux rig from account/i })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /device details for cloud linux rig/i }))
-    expect(screen.getByRole('button', { name: /remove cloud linux rig/i })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /hide cloud linux rig on this device/i })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /unlink cloud linux rig from account/i })).toBeTruthy()
     const pairDirectBtn = await screen.findByRole('button', { name: /pair directly/i })
     fireEvent.click(pairDirectBtn)
 

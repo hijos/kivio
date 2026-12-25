@@ -1293,17 +1293,52 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                     </ul>
                   </div>
                   {!isPrimary && (
-                    <div className="flex justify-end">
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        aria-label={zh ? `移除 ${entryLabel}` : `Remove ${entryLabel}`}
-                        disabled={busy}
-                        onClick={() => void runAction(() => registry.removeEnvironment(envId))}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                        {zh ? '移除设备' : 'Remove device'}
-                      </Button>
+                    <div className="flex flex-wrap justify-end gap-2">
+                      {hasKivioLinkRoute(entry) ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={zh ? `在本机隐藏 ${entryLabel}` : `Hide ${entryLabel} on this device`}
+                            disabled={busy}
+                            onClick={() => void runAction(() => registry.removeEnvironment(envId))}
+                          >
+                            {zh ? '在本机隐藏' : 'Hide on this device'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            aria-label={zh ? `从账号解绑 ${entryLabel}` : `Unlink ${entryLabel} from account`}
+                            disabled={busy || expired || offline}
+                            onClick={() =>
+                              void runAction(async () => {
+                                await registry.withCloudAccess((accessToken) =>
+                                  kivioLinkCloudApi.unlinkEnvironment({
+                                    relayUrl: runtime.cloudRelayUrl,
+                                    accessToken,
+                                    environmentId: envId,
+                                  }),
+                                )
+                                await registry.refreshCloudEnvironments()
+                              })
+                            }
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            {zh ? '从账号解绑' : 'Unlink from account'}
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          aria-label={zh ? `移除 ${entryLabel}` : `Remove ${entryLabel}`}
+                          disabled={busy}
+                          onClick={() => void runAction(() => registry.removeEnvironment(envId))}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                          {zh ? '移除设备' : 'Remove device'}
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1333,9 +1368,13 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
             >
               {hiddenCloudEnvironments.map((env) => {
                 const platform = env.descriptor?.platform
+                const version = env.descriptor?.serverVersion
+                const shortId = env.environmentId.slice(0, 8)
                 const metaParts = [
                   platform?.machine || platform?.os,
                   env.status === 'online' ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline'),
+                  version ? `v${version.replace(/^v/i, '')}` : null,
+                  shortId,
                 ].filter(Boolean)
                 return (
                   <li

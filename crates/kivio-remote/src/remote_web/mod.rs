@@ -145,15 +145,8 @@ impl RemoteWebGateway {
         let _ = isolated_test_mode;
         let app_data_dir = derive_app_data_dir(&root);
         let (auth, config) = AuthStore::load_or_init(&root)?;
-        let default_label = {
-            let host = auth::hostname();
-            let trimmed = host.trim();
-            if trimmed.is_empty() || trimmed == "host" {
-                "Kivio Host".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        };
+        let default_label =
+            default_environment_label(&auth::hostname(), kivio_host_core::is_dev_channel());
         let kivio_link = KivioLinkEngine::load(app_data_dir.clone(), default_label, shell)
             .map_err(AuthError::Storage)?;
         Ok(Self {
@@ -1331,6 +1324,20 @@ impl RemoteWebGateway {
     }
 }
 
+fn default_environment_label(raw_host: &str, dev_channel: bool) -> String {
+    let trimmed = raw_host.trim();
+    let base = if trimmed.is_empty() || trimmed == "host" {
+        "Kivio Host"
+    } else {
+        trimmed
+    };
+    if dev_channel && !base.to_ascii_lowercase().ends_with("(dev)") {
+        format!("{base} (Dev)")
+    } else {
+        base.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +1678,17 @@ mod tests {
         );
 
         let _ = gateway.stop().await;
+    }
+
+    #[test]
+    fn default_environment_label_marks_dev_channel_without_duplicating_suffix() {
+        assert_eq!(default_environment_label("ZMair", false), "ZMair");
+        assert_eq!(default_environment_label("ZMair", true), "ZMair (Dev)");
+        assert_eq!(
+            default_environment_label("ZMair (Dev)", true),
+            "ZMair (Dev)"
+        );
+        assert_eq!(default_environment_label("", false), "Kivio Host");
+        assert_eq!(default_environment_label("host", true), "Kivio Host (Dev)");
     }
 }

@@ -1896,6 +1896,12 @@ export class EnvironmentRegistry {
     for (const id of [...this.lastCloudPresence.keys()]) {
       if (!registered.has(id)) this.lastCloudPresence.delete(id)
     }
+    for (const id of [...this.removedRelayIds]) {
+      if (!registered.has(id)) {
+        this.removedRelayIds.delete(id)
+        changed = true
+      }
+    }
     for (const cloudEnv of listed) {
       if (this.platformManagedIds.has(cloudEnv.environmentId)) continue
       if (this.removedRelayIds.has(cloudEnv.environmentId)) continue

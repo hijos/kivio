@@ -532,30 +532,40 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
               onOpen={(environmentId, id) => onNavigate({ environmentId, kind: 'conversation', id })} />
           </div>}
           {!collab && <div key={JSON.stringify([tab, term])} className="dw-scroll custom-scrollbar">
-            {cloudInfo.hiddenCloudEnvironments.length > 0 ? (
-              <div className="dw-guidance">
-                <span className="min-w-0 truncate">
-                  {zh
-                    ? `有 ${cloudInfo.hiddenCloudEnvironments.length} 台同账号设备已被隐藏`
-                    : `${cloudInfo.hiddenCloudEnvironments.length} ${cloudInfo.hiddenCloudEnvironments.length === 1 ? 'device' : 'devices'} on your account hidden`}
-                </span>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={restoringHidden}
-                  onClick={() => {
-                    if (restoringHidden) return
-                    setRestoringHidden(true)
-                    const registry = getSharedEnvironmentRegistry()
-                    void (registry.adoptAllRemovedCloudEnvironments?.() ?? Promise.resolve())
-                      .catch(err => notifyError(err instanceof Error ? err.message : String(err)))
-                      .finally(() => setRestoringHidden(false))
-                  }}
-                >
-                  {zh ? '一键恢复显示' : 'Restore all'}
-                </Button>
-              </div>
-            ) : cloudInfo.remoteEntriesCount === 0 && (
+            {cloudInfo.hiddenCloudEnvironments.length > 0 ? (() => {
+              const hiddenCount = cloudInfo.hiddenCloudEnvironments.length
+              const onlineHiddenCount = cloudInfo.hiddenCloudEnvironments.filter(
+                env => env.status === 'online',
+              ).length
+              return (
+                <div className="dw-guidance">
+                  <span className="min-w-0 truncate">
+                    {zh
+                      ? onlineHiddenCount > 0
+                        ? `有 ${hiddenCount} 台同账号设备已被隐藏（${onlineHiddenCount} 台在线）`
+                        : `有 ${hiddenCount} 台同账号设备已被隐藏`
+                      : onlineHiddenCount > 0
+                        ? `${hiddenCount} ${hiddenCount === 1 ? 'device' : 'devices'} on your account hidden (${onlineHiddenCount} online)`
+                        : `${hiddenCount} ${hiddenCount === 1 ? 'device' : 'devices'} on your account hidden`}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={restoringHidden}
+                    onClick={() => {
+                      if (restoringHidden) return
+                      setRestoringHidden(true)
+                      const registry = getSharedEnvironmentRegistry()
+                      void (registry.adoptAllRemovedCloudEnvironments?.() ?? Promise.resolve())
+                        .catch(err => notifyError(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setRestoringHidden(false))
+                    }}
+                  >
+                    {zh ? '一键恢复显示' : 'Restore all'}
+                  </Button>
+                </div>
+              )
+            })() : cloudInfo.remoteEntriesCount === 0 && (
               <div className="dw-guidance">
                 <span className="min-w-0 truncate">
                   {cloudInfo.cloudUser

@@ -484,8 +484,8 @@ describe('Device workbench', () => {
     expect(outgoingApproval.className).not.toContain('truncate')
     const tooltip = outgoingApproval.closest('[title]')?.getAttribute('title') ?? ''
     expect(tooltip.match(/ABCD-1234/g)).toHaveLength(1)
-    // Hidden device guidance bar offers 1-click restore
-    expect(screen.getByText('有 1 台同账号设备已被隐藏')).toBeVisible()
+    // Hidden device guidance bar highlights online hidden devices and offers 1-click restore
+    expect(screen.getByText('有 1 台同账号设备已被隐藏（1 台在线）')).toBeVisible()
     fireEvent.click(button(/一键恢复显示/))
     expect(adoptAllRemovedCloudEnvironments).toHaveBeenCalledOnce()
 
