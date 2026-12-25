@@ -33,23 +33,40 @@ const {
   snapshotChatWindowGeometry,
 } = await import('./persistence')
 
-function makeMonitor(x: number, y: number, width: number, height: number, scaleFactor = 1): Monitor {
+function makePhysicalMonitor(
+  physicalX: number,
+  physicalY: number,
+  physicalWidth: number,
+  physicalHeight: number,
+  scaleFactor = 1,
+): Monitor {
   return {
-    name: `monitor-${x}`,
-    position: { x: x * scaleFactor, y: y * scaleFactor },
-    size: { width: width * scaleFactor, height: height * scaleFactor },
+    name: `monitor-${physicalX}`,
+    position: { x: physicalX, y: physicalY },
+    size: { width: physicalWidth, height: physicalHeight },
     workArea: {
-      position: { x: x * scaleFactor, y: y * scaleFactor },
-      size: { width: width * scaleFactor, height: height * scaleFactor },
+      position: { x: physicalX, y: physicalY },
+      size: { width: physicalWidth, height: physicalHeight },
     },
     scaleFactor,
   } as unknown as Monitor
+}
+
+function makeMonitor(x: number, y: number, width: number, height: number, scaleFactor = 1): Monitor {
+  return makePhysicalMonitor(
+    x * scaleFactor,
+    y * scaleFactor,
+    width * scaleFactor,
+    height * scaleFactor,
+    scaleFactor,
+  )
 }
 
 function makeFakeWindow(options: {
   visible?: boolean
   minimized?: boolean
   maximized?: boolean
+  fullscreen?: boolean
   scaleFactor?: number
   width: number
   height: number
@@ -64,6 +81,7 @@ function makeFakeWindow(options: {
     isVisible: vi.fn(async () => options.visible ?? true),
     isMinimized: vi.fn(async () => options.minimized ?? false),
     isMaximized: vi.fn(async () => options.maximized ?? false),
+    isFullscreen: vi.fn(async () => options.fullscreen ?? false),
     scaleFactor: vi.fn(async () => scale),
     innerSize: vi.fn(async () => ({
       width: options.width * scale,
@@ -188,6 +206,80 @@ describe('chat window geometry and maximized state persistence', () => {
     expect(reopened.setSize).toHaveBeenCalledWith(expect.objectContaining(CHAT_DEFAULT_SIZE))
     expect(reopened.center).toHaveBeenCalledOnce()
     expect(reopened.setPosition).not.toHaveBeenCalled()
+  })
+
+  it('matches the secondary monitor in physical space under mixed-DPI multi-monitor setups', async () => {
+    // Primary 3840x2120 @ 100% (logical x: 0..3840) + Right secondary 1920x1040 @ 150%
+    // (physical x: 3840..5760, whose divided logical x 2560..3840 overlaps primary 0..3840).
+    hoisted.monitors = [
+      makePhysicalMonitor(0, 0, 3840, 2120, 1),
+      makePhysicalMonitor(3840, 0, 1920, 1040, 1.5),
+    ]
+    rememberChatGeometry({ width: 1000, height: 600, x: 100, y: 80 })
+
+    const setSize = vi.fn(async () => {})
+    const setPosition = vi.fn(async () => {})
+    const center = vi.fn(async () => {})
+    const win = {
+      isVisible: vi.fn(async () => true),
+      isMinimized: vi.fn(async () => false),
+      isMaximized: vi.fn(async () => true),
+      isFullscreen: vi.fn(async () => false),
+      scaleFactor: vi.fn(async () => 1.5),
+      innerSize: vi.fn(async () => ({
+        width: 1920,
+        height: 1040,
+        toLogical: (sf: number) => ({ width: 1920 / sf, height: 1040 / sf }),
+      })),
+      outerPosition: vi.fn(async () => ({
+        x: 3832,
+        y: -8,
+        toLogical: (sf: number) => ({ x: 3832 / sf, y: -8 / sf }),
+      })),
+      setSize,
+      setPosition,
+      center,
+    } as unknown as Window
+
+    const snapshot = await snapshotChatWindowGeometry(win)
+    expect(snapshot).toEqual({
+      width: 1000,
+      height: 600,
+      x: 2700,
+      y: 47,
+      maximized: true,
+    })
+  })
+
+  it('does not reset user-chosen large normal bounds once maximized flag is already tracked', async () => {
+    rememberChatGeometry({ width: 1910, height: 1030, x: 4, y: 4, maximized: true })
+
+    const { win } = makeFakeWindow({
+      maximized: true,
+      width: 1920,
+      height: 1040,
+      x: -8,
+      y: -8,
+    })
+    const snapshot = await snapshotChatWindowGeometry(win)
+    expect(snapshot).toEqual({
+      width: 1910,
+      height: 1030,
+      x: 4,
+      y: 4,
+      maximized: true,
+    })
+  })
+
+  it('skips snapshotting hidden, minimized, or fullscreen windows', async () => {
+    const hidden = makeFakeWindow({ visible: false, maximized: false, width: 1280, height: 800, x: 0, y: 0 })
+    expect(await snapshotChatWindowGeometry(hidden.win)).toBeNull()
+
+    const minimized = makeFakeWindow({ minimized: true, maximized: false, width: 1280, height: 800, x: 0, y: 0 })
+    expect(await snapshotChatWindowGeometry(minimized.win)).toBeNull()
+
+    const fullscreen = makeFakeWindow({ fullscreen: true, maximized: false, width: 1920, height: 1080, x: 0, y: 0 })
+    expect(await snapshotChatWindowGeometry(fullscreen.win)).toBeNull()
   })
 
   it('treats a visible maximized window as visible placement', async () => {

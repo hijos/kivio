@@ -476,6 +476,15 @@ function intersectionArea(a: LogicalRect, b: LogicalRect): number {
   return width > 0 && height > 0 ? width * height : 0
 }
 
+function monitorPhysicalWorkAreaRect(monitor: tauriWindow.Monitor): LogicalRect {
+  return {
+    x: monitor.workArea.position.x,
+    y: monitor.workArea.position.y,
+    width: monitor.workArea.size.width,
+    height: monitor.workArea.size.height,
+  }
+}
+
 function monitorWorkAreaRect(monitor: tauriWindow.Monitor): LogicalRect {
   const scaleFactor = monitor.scaleFactor || 1
   return {
@@ -486,30 +495,39 @@ function monitorWorkAreaRect(monitor: tauriWindow.Monitor): LogicalRect {
   }
 }
 
-function findMonitorWorkAreaForRect(
-  rect: LogicalRect,
+function findMonitorWorkAreaForPhysicalRect(
+  physicalRect: LogicalRect,
   monitors: readonly tauriWindow.Monitor[],
 ): LogicalRect | null {
-  let best: LogicalRect | null = null
+  let best: tauriWindow.Monitor | null = null
   let bestArea = 0
   for (const monitor of monitors) {
-    const workArea = monitorWorkAreaRect(monitor)
-    const area = intersectionArea(rect, workArea)
+    const area = intersectionArea(physicalRect, monitorPhysicalWorkAreaRect(monitor))
     if (area > bestArea) {
       bestArea = area
-      best = workArea
+      best = monitor
     }
   }
-  return best
+  return best ? monitorWorkAreaRect(best) : null
 }
 
 const MAXIMIZED_POLLUTION_TOLERANCE = 16
 
-/** 识别被旧版最大化写入污染的“看似铺满屏幕”的普通尺寸，升级后自动自愈。 */
-function rectCoversWorkArea(rect: { width: number; height: number }, workArea: LogicalRect): boolean {
+/** 识别升级前旧版（尚无 maximized 字段）在最大化态误写入的假全屏普通尺寸，仅一次性自愈。 */
+function isLegacyMaximizedPollutedGeometry(
+  geometry: ChatWindowGeometry,
+  workArea: LogicalRect,
+): boolean {
+  if (geometry.maximized === true) return false
+  const coversSize = (
+    geometry.width >= workArea.width - MAXIMIZED_POLLUTION_TOLERANCE
+    && geometry.height >= workArea.height - MAXIMIZED_POLLUTION_TOLERANCE
+  )
+  if (!coversSize) return false
+  if (!geometryHasPosition(geometry)) return true
   return (
-    rect.width >= workArea.width - MAXIMIZED_POLLUTION_TOLERANCE
-    && rect.height >= workArea.height - MAXIMIZED_POLLUTION_TOLERANCE
+    Math.abs(geometry.x - workArea.x) <= MAXIMIZED_POLLUTION_TOLERANCE
+    && Math.abs(geometry.y - workArea.y) <= MAXIMIZED_POLLUTION_TOLERANCE
   )
 }
 
@@ -633,10 +651,12 @@ export async function isChatWindowPlacementVisible(win: Window): Promise<boolean
 
 export async function snapshotChatWindowGeometry(win: Window): Promise<ChatWindowGeometry | null> {
   try {
-    if (isWindows) {
-      const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()])
-      if (!visible || minimized) return null
-    }
+    const [visible, minimized, fullscreen] = await Promise.all([
+      win.isVisible(),
+      win.isMinimized(),
+      typeof win.isFullscreen === 'function' ? win.isFullscreen() : Promise.resolve(false),
+    ])
+    if (!visible || minimized || fullscreen) return null
 
     const [maximized, scaleFactor, size, position] = await Promise.all([
       win.isMaximized(),
@@ -661,19 +681,25 @@ export async function snapshotChatWindowGeometry(win: Window): Promise<ChatWindo
 
     // 最大化时保留普通态还原尺寸/位置，只把 maximized 记为 true：
     // 1. 不把全屏工作区尺寸覆盖进普通态，否则下次重开或点「还原」时会变成假最大化大窗；
-    // 2. 若在副屏直接最大化（或升级前已被旧版写入假全屏尺寸），则把普通态锚点对齐到当前显示器。
+    // 2. 若在副屏直接最大化（或升级前已被旧版写入假全屏尺寸），直接在物理像素空间定位当前显示器，
+    //    避免多显示器不同 DPI 缩放率下伪逻辑坐标重叠选错屏幕。
     const previous = readStoredChatGeometry()
     let workArea: LogicalRect | null = null
-    if (geometryHasPosition(liveGeometry)) {
+    if (
+      Number.isFinite(position.x)
+      && Number.isFinite(position.y)
+      && size.width > 0
+      && size.height > 0
+    ) {
       try {
         const monitors = await tauriWindow.availableMonitors()
         if (monitors.length > 0) {
-          workArea = findMonitorWorkAreaForRect(
+          workArea = findMonitorWorkAreaForPhysicalRect(
             {
-              x: liveGeometry.x,
-              y: liveGeometry.y,
-              width: liveGeometry.width,
-              height: liveGeometry.height,
+              x: position.x,
+              y: position.y,
+              width: size.width,
+              height: size.height,
             },
             monitors,
           )
@@ -684,7 +710,9 @@ export async function snapshotChatWindowGeometry(win: Window): Promise<ChatWindo
     }
 
     if (previous) {
-      const previousIsPolluted = workArea ? rectCoversWorkArea(previous, workArea) : false
+      const previousIsPolluted = workArea
+        ? isLegacyMaximizedPollutedGeometry(previous, workArea)
+        : false
       const previousOnSameMonitor = !workArea || (
         geometryHasPosition(previous)
         && intersectsEnough(

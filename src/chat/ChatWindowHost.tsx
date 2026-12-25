@@ -183,13 +183,15 @@ export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostP
     if (!isTauriRuntime() || usesNativeTitlebar) return
 
     let cancelled = false
+    let generation = 0
     const stops: Array<() => void> = []
     let timer: ReturnType<typeof setTimeout> | undefined
 
     const syncMaximized = async () => {
+      const gen = ++generation
       try {
         const next = await getCurrentWindow().isMaximized()
-        if (!cancelled) setMaximized(next)
+        if (!cancelled && gen === generation) setMaximized(next)
       } catch {
         // ignore
       }

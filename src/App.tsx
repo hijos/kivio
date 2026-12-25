@@ -468,17 +468,36 @@ function App() {
   }, [])
 
   const standbyGeometryRef = useRef(mode === 'remote-standby')
+  const geometryReadyRef = useRef(false)
   useLayoutEffect(() => {
-    if (mode === 'remote-standby') standbyGeometryRef.current = true
+    if (mode === 'remote-standby') {
+      standbyGeometryRef.current = true
+      geometryReadyRef.current = false
+    }
   }, [mode])
 
   const persistChatWindowGeometry = useCallback(async () => {
     if (!isTauriRuntime()) return
-    if (!isChatPath(hashPath()) || standbyGeometryRef.current) return
+    const path = hashPath()
+    if (
+      !geometryReadyRef.current
+      || !isChatPath(path)
+      || isChatPopoutPath(path)
+      || standbyGeometryRef.current
+    ) {
+      return
+    }
     try {
       const win = getCurrentWindow()
       const geometry = await snapshotChatWindowGeometry(win)
-      if (geometry && isChatPath(hashPath()) && !standbyGeometryRef.current) {
+      const latestPath = hashPath()
+      if (
+        geometry
+        && geometryReadyRef.current
+        && isChatPath(latestPath)
+        && !isChatPopoutPath(latestPath)
+        && !standbyGeometryRef.current
+      ) {
         rememberChatGeometry(geometry)
       }
     } catch (err) {
@@ -492,6 +511,7 @@ function App() {
       const win = getCurrentWindow()
       const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()])
       const fromStandby = standbyGeometryRef.current
+      const isPopout = isChatPopoutPath(hashPath())
       const placementVisible = visible && !minimized && !fromStandby
         ? await isChatWindowPlacementVisible(win)
         : false
@@ -500,13 +520,13 @@ function App() {
           await win.unminimize()
         }
         let shouldMaximize = false
-        if (!isChatPopoutPath(hashPath())) {
+        if (!isPopout) {
           const restored = await restoreChatWindowGeometry(win)
           shouldMaximize = restored.maximized
         }
         standbyGeometryRef.current = false
         if (shouldMaximize) {
-          // Windows 上对隐藏窗口调用 maximize()（SW_MAXIMIZE）可直接以最大化态显示且无普通态闪烁；
+          // 先标记最大化再显窗：Windows tao 会在 set_visible(true) 中直接发 SW_MAXIMIZE，无普通态闪烁；
           // 其余平台若 maximize() 未显窗或 showWindow() 清除了隐藏态最大化，再补齐 show/maximize。
           await win.maximize()
           if (!(await win.isVisible())) {
@@ -520,7 +540,10 @@ function App() {
         }
         await api.focusWindow()
       }
-      await persistChatWindowGeometry()
+      if (!isPopout) {
+        geometryReadyRef.current = true
+        await persistChatWindowGeometry()
+      }
     } catch (err) {
       console.error('[App] Failed to reveal chat window:', err)
     }
