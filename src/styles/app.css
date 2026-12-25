@@ -1,26 +1,14 @@
 /*
- * Canonical application stylesheet entry.
+ * Canonical standalone stylesheet entry (used by Playwright browser fixtures and performance harness).
  *
- * Imports intentionally follow the exact line order of the former monolithic index.css.
- * A domain can therefore own more than one numbered fragment when another domain appeared
- * between its rules. Reordering these imports is a cascade change and requires visual review.
+ * Production windows load `./core.css` at boot, `./workbench.css` in Chat / Popout / Lens / RemoteWebGate,
+ * and `./settings-03-tabs.css` inside SettingsShell / OnboardingShell.
  */
-@import "../index.css";
-/* Former index.css 205-500: cross-window surfaces, markdown primitives, scrollbars. */
-@import "./shared-surfaces.css";
-/* Former index.css 553-594: shared Translate/Lens effects and Chat host reset. */
-@import "./window-effects.css";
-/* Former index.css 595-3032: Chat-owned main window, composer, messages, and motion. */
+@import "./core.css";
 @import "./chat-01-main.css";
-/* Former index.css 3033-3639: Settings-owned embedded shell. */
 @import "./settings-01-embedded.css";
-/* Former index.css 3640-3875: Chat-owned titlebar and platform window controls. */
 @import "./chat-02-titlebar.css";
-/* Canonical shared atomic control styles (.kv-btn, .kv-input, .kv-select, .kv-toggle, .kv-checkbox, .kv-modal). */
-@import "./settings-controls.css";
-/* Former index.css 3876-8236: Settings-owned pages and dialogs. */
 @import "./settings-02-pages.css";
-/* Former index.css 8275-8401: Chat-owned selection and loading overlays. */
+@import "./settings-03-tabs.css";
 @import "./chat-03-overlays.css";
-/* Remote Web & mobile responsive layout (single owner for remote shell + <= 767px rules). */
 @import "./remote-mobile.css";

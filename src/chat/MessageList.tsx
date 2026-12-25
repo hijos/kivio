@@ -8,7 +8,7 @@ import { ForkWorktreeContext, type ForkWorktreeConfig } from './forkWorktreeCont
 import { notifyError } from '../components/appNoticeStore'
 import {
   memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type ComponentProps, type RefObject,
+  type ComponentProps,
 } from 'react'
 import { ChevronDown, CircleStop, GitFork, RotateCcw } from 'lucide-react'
 import {
@@ -23,32 +23,20 @@ import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, Conve
 import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './composer/QueuedMessages'
-import { isNativeTaskToolCall, isSubagentTimelineSegment, toolRecordId, userSteerId, userFollowUpId } from './segments'
+import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { MessagePromptSenderContext } from './messagePromptSender'
 import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './subagents/delegation'
-import {
-  botDirectMessageRef,
-  isRetiredBotRelay,
-  isRetiredBotRelayTitle,
-  parseBotDirectPromptHeader,
-  parseBotSystemTurnMessage,
-  parseBotWorkRequestId,
-} from '../api/botContracts'
-import { hasExplicitOrSubstantiveAnswer, messageBodyText } from './messageBody'
-import { kivioMcpInvocation } from './centers/kivioMcpTool'
+import { isRetiredBotRelayTitle } from '../api/botContracts'
+import { hasExplicitOrSubstantiveAnswer } from './messageBody'
 import {
   BotDirectReceiptOwners,
   BotDirectReplyTargets,
   BotWorkRequestTargets,
-  directMessageReceipt,
-  type BotWorkReplyReceiptData,
 } from './centers/mcpActionReceipts'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
-import { MessageNavigator } from './ChatMessageNavigator'
-import { ChatHeadingOutline } from './markdown/ChatHeadingOutline'
 import type { MarkdownOutlineSourceUpdate } from './ChatMarkdown'
 import type { MarkdownHeadingOutlineItem } from './markdown/markdownHeadingOutline'
 import { MessageContextMenu, type MessageMenuAnchor } from './MessageContextMenu'
@@ -63,7 +51,6 @@ import { ContextClearDivider } from './ContextClearDivider'
 import { resolveCompactionBoundaries, type CompactionBoundaryView } from './compactionBoundary'
 import { resolveClearBoundaries, type ContextClearBoundaryView } from './contextClearBoundary'
 import { hasAgentPlanText } from './subagents/agentPlan'
-import { artifactId } from './artifactPresentation'
 import { assistantTurnSpan, foldMessageGroups, isLastAssistantTurn, occupiedReplyModels } from './messageGroups'
 import {
   activeMessageNavigatorNodeId,
@@ -72,17 +59,13 @@ import {
   type MessageNavigatorNode,
 } from './messageNavigator'
 import { getSnapshot, useLiveStreamSnapshot, useStreamCoarse, useStreamSelector } from './streamingStore'
-import type { ConversationStreamSnapshot } from './conversationRuns'
 import { StreamStatusLine } from './StreamStatusLine'
 import { getActiveGroup, useLiveGroupStructureKey } from './groupStreamingStore'
 import { isNestedColumnInput, ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
 import { usePresence } from './dock/workspacePanelMotion'
 import {
-  chatMessageLayoutRevision,
   chatMessageReadingRevision,
   correctCachedChatRow,
-  estimateMessageRenderHeight,
-  estimateMessageRenderCost,
   getCachedRowMeasurement,
   layoutScopedVirtualKey,
   measureChatVirtualRow,
@@ -94,7 +77,7 @@ import {
   shouldAdjustChatItemSizeChange,
   unobservedChatRowSize,
 } from './messageListVirtualization'
-import { i18n, type I18n, type Lang } from '../components/i18n'
+import { i18n, type Lang } from '../components/i18n'
 import { isChatPerfProbeEnabled, measureChatSurface, recordChatPerfSample, useChatPerfRenderProbe } from './chatPerformanceProbe'
 import {
   beginMessageNavigationHydrate,
@@ -108,10 +91,36 @@ import { useLiveRowMeasurement } from './hooks/useLiveRowMeasurement'
 import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { useChatWidthLayout } from './hooks/useChatWidthLayout'
 import {
-  captureLiveReadingPosition, readingGroupRowKey, readingPositionKey, resolveChatReadingBlock,
+  captureLiveReadingPosition, readingPositionKey, resolveChatReadingBlock,
   recallChatReadingPosition, rememberChatReadingPosition, type ChatReadingBlock, type ChatReadingPosition,
 } from './chatReadingPosition'
 import { EMPTY_HISTORY_ARTIFACTS, EMPTY_HISTORY_DIRECTORY } from './conversationHistoryWindow'
+import {
+  ConnectedChatHeadingOutline,
+  ConnectedMessageNavigator,
+} from './messageNavigatorOverlay'
+import { createNavigatorOverlayStore } from './messageNavigatorOverlayStore'
+import {
+  appendInterruptionItem,
+  collectSentModelsByGroup,
+  computeEstimatedWorkDurationMs,
+  estimateSingleMessageMetrics,
+  measurementKey,
+  readingRowKey,
+  retainedHtmlIndexes,
+  rowRevision,
+  sameLiveStreamEdges,
+  selectLiveStreamEdges,
+  streamErrorDegraded,
+  syncVirtualizerDomPositions,
+  useSelectedRowKeys,
+  type CachedSettledTimelineProjection,
+  type HistoryRenderItem,
+  type LiveBubbleState,
+  type LiveRenderItem,
+  type RenderItem,
+} from './messageTimelineModel'
+import { projectBaseMessages, type CachedBaseMessageProjection } from './messageTimelineProjection'
 
 
 export interface AssistantStreamStats {
@@ -119,19 +128,6 @@ export interface AssistantStreamStats {
   tokensPerSec: number
   reasoningDurationMs?: number | null
   reasoningDurationMsBySegmentId?: Record<string, number>
-}
-
-type OutlineSourceRecord = {
-  ownerMessageId: string
-  sourceId: string
-  items: MarkdownHeadingOutlineItem[]
-}
-
-function sameOutlineItems(a: readonly MarkdownHeadingOutlineItem[], b: readonly MarkdownHeadingOutlineItem[]): boolean {
-  return a.length === b.length && a.every((item, index) => {
-    const other = b[index]
-    return item.anchorId === other.anchorId && item.title === other.title && item.depth === other.depth
-  })
 }
 
 export interface MessageListProps {
@@ -223,725 +219,9 @@ const NAVIGATOR_ALIGN_EPSILON_PX = 1
 const HEADING_NAVIGATOR_TOP_INSET_PX = 16
 // 布局稳定后尽早揭开；慢媒体或持续重排最多挡住已挂载的正文 2 秒。
 const OPEN_SETTLE_MAX_MS = 2_000
-const MAX_RETAINED_HTML_FRAMES = 2
 
-type CachedMessageEstimate = { width: number; cost: number; height: number }
-const estimatedMessageMetricsCache = new WeakMap<ChatMessage, CachedMessageEstimate>()
-
-function estimateSingleMessageMetrics(message: ChatMessage, width: number): CachedMessageEstimate {
-  const cached = estimatedMessageMetricsCache.get(message)
-  if (cached && cached.width === width) return cached
-  const textSegments = (message.segments ?? []).filter((segment) => segment.kind === 'text')
-  const texts = textSegments.length > 0
-    ? textSegments.map((segment) => segment.text ?? '')
-    : [message.content ?? '']
-  const toolCalls = message.tool_calls ?? message.toolCalls ?? []
-  const artifactCount = (message.artifacts ?? []).length
-    + toolCalls.reduce((sum, toolCall) => sum + (toolCall.artifacts ?? []).length, 0)
-  const cost = estimateMessageRenderCost({
-    texts,
-    toolCallCount: toolCalls.length,
-    timelineSegmentCount: (message.segments ?? []).length,
-    attachmentCount: (message.attachments ?? []).length,
-    artifactCount,
-  })
-  const height = estimateMessageRenderHeight({
-    texts,
-    width,
-    toolCallCount: toolCalls.length,
-    attachmentCount: (message.attachments ?? []).length,
-    artifactCount,
-  })
-  const computed = { width, cost, height }
-  estimatedMessageMetricsCache.set(message, computed)
-  return computed
-}
-
-type CachedSettledTimelineProjection = {
-  folded: ReturnType<typeof foldMessageGroups>
-  historyItems: HistoryRenderItem[]
-  hasGroupItems: boolean
-  measurementKeys: string[]
-  measurementRevision: string
-  renderIndexByKey: Map<string, number>
-  outlineRenderIndexByOwner: Map<string, number>
-  loadedNavigatorNodes: MessageNavigatorNode[]
-}
-
-type CachedBaseMessageProjection = {
-  botId: string | null
-  historyArtifacts: readonly ChatToolArtifact[]
-  messages: ChatMessage[]
-  messageIndexById: Map<string, number>
-  historyAssistantIds: string[]
-  historyGroupIds: string[]
-  hasSubagentWorkInHistory: boolean
-  botDirectReceiptOwners: Map<string, { messageId: string; toolId: string }>
-  botDirectReplyTargets: Map<string, { peerBotId?: string; peerName?: string }>
-  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>
-  conversationArtifactsById: Map<string, ChatToolArtifact>
-  settledAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
-  liveAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
-  settledTimeline?: CachedSettledTimelineProjection
-}
-type SingleMessageBaseFacts = {
-  hasSubagentTimeline: boolean
-  hasSubagentWork: boolean
-  isSubagentResult: boolean
-  isIrc: boolean
-  retiredInBotChat: boolean
-  retiredOutsideBotChat: boolean
-  incomingDirect: { messageId: string; senderBotId?: string; senderName?: string } | null
-  workRequest: {
-    reqId: string
-    alsoMessageId: boolean
-    target: { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }
-    isQuestion: boolean
-    sourceConversationId?: string
-    senderName: string
-    subject?: string
-  } | null
-  hasExplicitBotReply: boolean
-  hasCompletedNonEmptyAnswer: boolean
-  completedAnswerText?: string
-  directReceipts: Array<{ id: string; recipientBotId?: string; peerName?: string; silent: boolean; toolId: string }>
-  artifacts: Array<[string, ChatToolArtifact]>
-}
-const singleMessageBaseFactsCache = new WeakMap<ChatMessage, SingleMessageBaseFacts>()
-
-function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts {
-  const cached = singleMessageBaseFactsCache.get(message)
-  if (cached) return cached
-  const hasSubagentTimeline = Boolean(message.segments?.some(isSubagentTimelineSegment))
-  const isSubagentResult = message.role === 'assistant' && message.id.startsWith('subagent-result-')
-  const toolCalls = message.tool_calls ?? message.toolCalls ?? []
-  const hasSubagentWork = hasSubagentTimeline
-    || (message.role === 'assistant' && (isSubagentResult || toolCalls.some(isNativeTaskToolCall)))
-  const isIrc = Boolean(message.irc_message ?? message.ircMessage)
-
-  let retiredInBotChat = false
-  let retiredOutsideBotChat = false
-  let incomingDirect: SingleMessageBaseFacts['incomingDirect'] = null
-  let workRequest: SingleMessageBaseFacts['workRequest'] = null
-  let hasExplicitBotReply = false
-  let hasCompletedNonEmptyAnswer = false
-  let completedAnswerText: string | undefined
-
-  if (message.role === 'user') {
-    retiredInBotChat = isRetiredBotRelay(message.content, true)
-    retiredOutsideBotChat = isRetiredBotRelay(message.content, false)
-    const incoming = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)
-    if (incoming) {
-      const header = parseBotDirectPromptHeader(message.content)
-      incomingDirect = {
-        messageId: incoming.messageId,
-        senderBotId: incoming.senderBotId,
-        senderName: header?.senderName,
-      }
-    }
-    const systemTurn = parseBotSystemTurnMessage(message.content)
-    if (systemTurn?.kind === 'work_request') {
-      const reqId = parseBotWorkRequestId(message.content)
-        ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
-      if (reqId) {
-        workRequest = {
-          reqId,
-          alsoMessageId: message.id !== reqId && (message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')),
-          target: {
-            ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
-            senderName: systemTurn.senderName,
-            ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
-            ...(systemTurn.body ? { body: systemTurn.body } : {}),
-            ...(message.timestamp ? { createdAt: message.timestamp } : {}),
-          },
-          isQuestion: systemTurn.purpose === 'question',
-          sourceConversationId: systemTurn.sourceConversationId,
-          senderName: systemTurn.senderName,
-          ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
-        }
-      }
-    }
-  } else if (message.role === 'assistant') {
-    for (const tool of toolCalls) {
-      const call = kivioMcpInvocation(tool)
-      if (call?.name === 'bot_send' && call.args.action === 'reply') {
-        hasExplicitBotReply = true
-        break
-      }
-    }
-    const outcome = message.stream_outcome ?? message.streamOutcome
-    if (!outcome || outcome === 'completed') {
-      const text = messageBodyText(message).trim()
-      hasCompletedNonEmptyAnswer = text.length > 0 && text !== 'NO_REPLY'
-      if (hasCompletedNonEmptyAnswer) completedAnswerText = text
-    }
-  }
-
-  const directReceipts: SingleMessageBaseFacts['directReceipts'] = []
-  const artifacts: Array<[string, ChatToolArtifact]> = []
-  for (const tool of toolCalls) {
-    const receipt = directMessageReceipt(tool)
-    if (receipt) {
-      directReceipts.push({
-        id: receipt.reference.messageId,
-        recipientBotId: receipt.reference.recipientBotId,
-        peerName: receipt.peerName,
-        silent: Boolean(receipt.silent),
-        toolId: toolRecordId(tool),
-      })
-    }
-    for (const artifact of tool.artifacts ?? []) {
-      const id = artifactId(artifact)
-      if (id) artifacts.push([id, artifact])
-    }
-  }
-  for (const artifact of message.artifacts ?? []) {
-    const id = artifactId(artifact)
-    if (id) artifacts.push([id, artifact])
-  }
-
-  const computed: SingleMessageBaseFacts = {
-    hasSubagentTimeline,
-    hasSubagentWork,
-    isSubagentResult,
-    isIrc,
-    retiredInBotChat,
-    retiredOutsideBotChat,
-    incomingDirect,
-    workRequest,
-    hasExplicitBotReply,
-    hasCompletedNonEmptyAnswer,
-    ...(completedAnswerText ? { completedAnswerText } : {}),
-    directReceipts,
-    artifacts,
-  }
-  singleMessageBaseFactsCache.set(message, computed)
-  return computed
-}
-
-const EMPTY_NAVIGATOR_NODE_IDS: string[] = []
-const EMPTY_OUTLINE_ITEMS: MarkdownHeadingOutlineItem[] = []
-
-type NavigatorNavSnapshot = {
-  activeNavigatorNodeId: string | null
-  visibleNavigatorNodeIds: string[]
-}
-
-type NavigatorOutlineSnapshot = {
-  activeOutlineOwnerId: string | null
-  activeOutlineAnchorId: string | null
-  activeOutlineItems: MarkdownHeadingOutlineItem[]
-  hasHeadingNavigator: boolean
-}
-
-function createNavigatorOverlayStore() {
-  const navListeners = new Set<() => void>()
-  const outlineListeners = new Set<() => void>()
-  const outlineSources = new Map<string, OutlineSourceRecord>()
-  let outlineItemsByOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
-  let byAnchor = new Map<string, MarkdownHeadingOutlineItem>()
-  let lastBySource = new Map<string, MarkdownHeadingOutlineItem>()
-  let multiHeadingOwnerCount = 0
-  let navSnapshot: NavigatorNavSnapshot = {
-    activeNavigatorNodeId: null,
-    visibleNavigatorNodeIds: EMPTY_NAVIGATOR_NODE_IDS,
-  }
-  let outlineSnapshot: NavigatorOutlineSnapshot = {
-    activeOutlineOwnerId: null,
-    activeOutlineAnchorId: null,
-    activeOutlineItems: EMPTY_OUTLINE_ITEMS,
-    hasHeadingNavigator: false,
-  }
-
-  const emitNav = () => {
-    for (const listener of navListeners) listener()
-  }
-
-  const emitOutline = () => {
-    for (const listener of outlineListeners) listener()
-  }
-
-  const recomputeActiveOutline = (
-    ownerId: string | null,
-    anchorId: string | null,
-    forceEmit = false,
-  ) => {
-    const items = ownerId ? (outlineItemsByOwner.get(ownerId) ?? EMPTY_OUTLINE_ITEMS) : EMPTY_OUTLINE_ITEMS
-    const hasHeading = Boolean(ownerId && items.length >= 2)
-    if (
-      !forceEmit
-      && outlineSnapshot.activeOutlineOwnerId === ownerId
-      && outlineSnapshot.activeOutlineAnchorId === anchorId
-      && outlineSnapshot.activeOutlineItems === items
-      && outlineSnapshot.hasHeadingNavigator === hasHeading
-    ) {
-      return
-    }
-    outlineSnapshot = {
-      activeOutlineOwnerId: ownerId,
-      activeOutlineAnchorId: anchorId,
-      activeOutlineItems: items,
-      hasHeadingNavigator: hasHeading,
-    }
-    emitOutline()
-  }
-
-  const rebuildOutlineIndex = () => {
-    const nextByOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
-    for (const source of outlineSources.values()) {
-      const current = nextByOwner.get(source.ownerMessageId)
-      if (current) current.push(...source.items)
-      else nextByOwner.set(source.ownerMessageId, [...source.items])
-    }
-    const nextByAnchor = new Map<string, MarkdownHeadingOutlineItem>()
-    const nextLastBySource = new Map<string, MarkdownHeadingOutlineItem>()
-    let nextMultiCount = 0
-    for (const items of nextByOwner.values()) {
-      if (items.length >= 2) nextMultiCount++
-      for (const item of items) {
-        nextByAnchor.set(item.anchorId, item)
-        nextLastBySource.set(encodeURIComponent(item.sourceId), item)
-      }
-    }
-    outlineItemsByOwner = nextByOwner
-    byAnchor = nextByAnchor
-    lastBySource = nextLastBySource
-    multiHeadingOwnerCount = nextMultiCount
-    if (outlineSnapshot.activeOutlineOwnerId !== null) {
-      recomputeActiveOutline(outlineSnapshot.activeOutlineOwnerId, outlineSnapshot.activeOutlineAnchorId)
-    }
-  }
-
-  return {
-    subscribeNav(listener: () => void) {
-      navListeners.add(listener)
-      return () => { navListeners.delete(listener) }
-    },
-    subscribeOutline(listener: () => void) {
-      outlineListeners.add(listener)
-      return () => { outlineListeners.delete(listener) }
-    },
-    getNavSnapshot: () => navSnapshot,
-    getOutlineSnapshot: () => outlineSnapshot,
-    hasOutlineSources: () => outlineSources.size > 0,
-    hasMultiHeadingOwners: () => multiHeadingOwnerCount > 0,
-    getOutlineItemsForOwner: (ownerId: string) => outlineItemsByOwner.get(ownerId) ?? EMPTY_OUTLINE_ITEMS,
-    getHeadingByAnchor: (id: string) => byAnchor.get(id),
-    getLastHeadingByEncodedSource: (encoded: string) => lastBySource.get(encoded),
-    getActiveOutlineOwnerId: () => outlineSnapshot.activeOutlineOwnerId,
-    setActiveNavigatorNode(nodeId: string | null) {
-      if (navSnapshot.activeNavigatorNodeId === nodeId) return
-      navSnapshot = { ...navSnapshot, activeNavigatorNodeId: nodeId }
-      emitNav()
-    },
-    setVisibleNavigatorNodes(nodeIds: string[]) {
-      const prev = navSnapshot.visibleNavigatorNodeIds
-      if (prev.length === nodeIds.length && prev.every((id, index) => id === nodeIds[index])) return
-      navSnapshot = { ...navSnapshot, visibleNavigatorNodeIds: nodeIds.length === 0 ? EMPTY_NAVIGATOR_NODE_IDS : nodeIds }
-      emitNav()
-    },
-    setActiveOutline(ownerId: string | null, anchorId: string | null) {
-      recomputeActiveOutline(ownerId, anchorId)
-    },
-    setActiveOutlineAnchor(anchorId: string | null) {
-      recomputeActiveOutline(outlineSnapshot.activeOutlineOwnerId, anchorId)
-    },
-    updateOutlineSource(update: MarkdownOutlineSourceUpdate): boolean {
-      const existing = outlineSources.get(update.sourceId)
-      if (update.items == null) {
-        if (!existing) return false
-        outlineSources.delete(update.sourceId)
-        rebuildOutlineIndex()
-        return false
-      }
-      if (
-        existing
-        && existing.ownerMessageId === update.ownerMessageId
-        && sameOutlineItems(existing.items, update.items)
-      ) {
-        return false
-      }
-      outlineSources.set(update.sourceId, {
-        ownerMessageId: update.ownerMessageId,
-        sourceId: update.sourceId,
-        items: update.items,
-      })
-      rebuildOutlineIndex()
-      return multiHeadingOwnerCount > 0
-    },
-  }
-}
-
-type NavigatorOverlayStore = ReturnType<typeof createNavigatorOverlayStore>
-
-const ConnectedChatHeadingOutline = memo(function ConnectedChatHeadingOutline({
-  store,
-  listRootRef,
-  conversationId,
-  onNavigate,
-}: {
-  store: NavigatorOverlayStore
-  listRootRef: RefObject<HTMLDivElement | null>
-  conversationId: string | null | undefined
-  onNavigate: (item: MarkdownHeadingOutlineItem) => void
-}) {
-  const snap = useSyncExternalStore(store.subscribeOutline, store.getOutlineSnapshot)
-  useLayoutEffect(() => {
-    const el = listRootRef.current
-    if (!el) return
-    if (snap.hasHeadingNavigator) el.setAttribute('data-has-heading-navigator', 'true')
-    else el.removeAttribute('data-has-heading-navigator')
-    return () => { el.removeAttribute('data-has-heading-navigator') }
-  }, [listRootRef, snap.hasHeadingNavigator])
-  if (!snap.activeOutlineOwnerId || snap.activeOutlineItems.length < 2) return null
-  return (
-    <ChatHeadingOutline
-      conversationId={conversationId}
-      items={snap.activeOutlineItems}
-      activeAnchorId={snap.activeOutlineAnchorId}
-      onNavigate={onNavigate}
-    />
-  )
-})
-
-const ConnectedMessageNavigator = memo(function ConnectedMessageNavigator({
-  store,
-  nodes,
-  onBrowse,
-  onNavigate,
-}: {
-  store: NavigatorOverlayStore
-  nodes: MessageNavigatorNode[]
-  onBrowse: () => void
-  onNavigate: (node: MessageNavigatorNode) => void
-}) {
-  const snap = useSyncExternalStore(store.subscribeNav, store.getNavSnapshot)
-  return (
-    <MessageNavigator
-      nodes={nodes}
-      onBrowse={onBrowse}
-      activeNodeId={snap.activeNavigatorNodeId}
-      visibleNodeIds={snap.visibleNavigatorNodeIds}
-      onNavigate={onNavigate}
-    />
-  )
-})
-
-function syncVirtualizerDomPositions(
-  instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
-  sizerEl: HTMLDivElement | null,
-  tailWrapEl: HTMLDivElement | null,
-): void {
-  const totalPx = `${instance.getTotalSize()}px`
-  if (sizerEl && sizerEl.style.height !== totalPx) {
-    sizerEl.style.height = totalPx
-  }
-  const virtualItems = instance.getVirtualItems()
-  let fallbackByIndex: Map<number, HTMLElement> | null = null
-  for (const vItem of virtualItems) {
-    let el: HTMLElement | undefined = instance.elementsCache.get(vItem.key)
-    if (!(el instanceof HTMLElement) && tailWrapEl) {
-      if (!fallbackByIndex) {
-        fallbackByIndex = new Map()
-        for (let i = 0; i < tailWrapEl.children.length; i++) {
-          const child = tailWrapEl.children[i]
-          if (!(child instanceof HTMLElement)) continue
-          const rawIdx = child.dataset.chatRowIndex
-          if (rawIdx !== undefined) fallbackByIndex.set(Number(rawIdx), child)
-        }
-      }
-      el = fallbackByIndex.get(vItem.index)
-    }
-    if (el instanceof HTMLElement) {
-      const topPx = `${vItem.start}px`
-      if (el.style.top !== topPx) el.style.top = topPx
-    }
-  }
-}
-
-const baseMessageProjectionCache = new WeakMap<readonly ChatMessage[], CachedBaseMessageProjection>()
 const EMPTY_WORK_DISCLOSURE_MAP: ReadonlyMap<string, TurnWorkDisclosure> = new Map()
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
-
-// Read the committed DOM before the virtualizer removes departing rows. This
-// also sees a newly mounted iframe whose document has not finished loading.
-function retainedHtmlIndexes(
-  root: HTMLElement | null,
-  retention: { layoutKey: string; lastSeen: WeakMap<Element, number> },
-  indexByKey: ReadonlyMap<string, number>,
-  range: VirtualRange,
-) {
-  if (root?.dataset.chatLayoutKey !== retention.layoutKey) return []
-  const frames = root.getElementsByClassName('chat-published-html-frame')
-  const candidates: Array<{ index: number; count: number; seen: number }> = []
-  const now = performance.now()
-  for (let i = 0; i < frames.length;) {
-    const row = frames[i].closest<HTMLElement>('[data-chat-row-key]')
-    if (!row) { i++; continue }
-    const count = row.getElementsByClassName('chat-published-html-frame').length
-    i += count
-    const index = indexByKey.get(row.dataset.chatRowKey ?? '')
-    if (index === undefined || count > MAX_RETAINED_HTML_FRAMES) continue
-    const seen = index >= range.startIndex && index <= range.endIndex ? now : retention.lastSeen.get(row) ?? now
-    retention.lastSeen.set(row, seen)
-    candidates.push({ index, count, seen })
-  }
-  candidates.sort((a, b) => b.seen - a.seen)
-  let remaining = MAX_RETAINED_HTML_FRAMES
-  const retained: number[] = []
-  for (const { index, count } of candidates) {
-    if (count > remaining) continue
-    retained.push(index)
-    remaining -= count
-    if (!remaining) break
-  }
-  return retained
-}
-
-// Pin only rows the browser actually selected. A range can cross a gap
-// between two mounted windows and must never materialize the missing history.
-function useSelectedRowKeys(root: HTMLElement | null, layoutKey: string) {
-  const [selection, setSelection] = useState<{ layout: string; keys: string[] } | null>(null)
-  useEffect(() => {
-    if (!root) return
-    let last: string[] | undefined
-    const update = () => {
-      const current = document.getSelection()
-      const range = current && !current.isCollapsed && current.rangeCount ? current.getRangeAt(0) : null
-      const keys = range && range.intersectsNode(root)
-        ? [...root.querySelectorAll<HTMLElement>('[data-chat-row-key]')]
-          .filter(row => range.intersectsNode(row)).map(row => row.dataset.chatRowKey!)
-        : []
-      if (last && keys.length === last.length && keys.every((key, i) => key === last?.[i])) return
-      last = keys
-      setSelection(keys.length ? { layout: layoutKey, keys } : null)
-    }
-    document.addEventListener('selectionchange', update)
-    update()
-    return () => document.removeEventListener('selectionchange', update)
-  }, [root, layoutKey])
-  return selection?.layout === layoutKey ? selection.keys : null
-}
-
-// 历史窗口按行虚拟化，额外保留选区和最近使用的 HTML 页面。
-type HistoryRenderItem =
-  | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
-  | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[]; estimatedWorkDurationMs?: number }
-  | { kind: 'group'; key: string; groupId: string; messages: ChatMessage[] }
-  | { kind: 'agent-handoff'; key: string; handoff: NonNullable<Conversation['agent_handoffs']>[number]; pending: boolean }
-  | { kind: 'fork-origin'; key: string; sourceId: string; title: string }
-  | { kind: 'interruption'; key: string; message: ChatMessage }
-  | { kind: 'compaction-divider'; key: string; boundary: CompactionBoundaryView }
-  | { kind: 'compaction-summary'; key: string; boundary: CompactionBoundaryView }
-  | { kind: 'context-clear-divider'; key: string; boundary: ContextClearBoundaryView; animate: boolean }
-
-type LiveBubbleState = {
-  messageStreaming: boolean
-  markdownStreaming: boolean
-  /** 冻结帧里关掉思考态；是否正在思考由气泡自己从快照读。 */
-  reasoningLive: boolean
-}
-
-type LiveRenderItem =
-  | { kind: 'live-group'; key: string; groupId: string }
-  | {
-    kind: 'streaming'
-    key: string
-    /** 已知真实消息 id 时用它，右键菜单 / 导航能定位；行 key 仍是 liveRowKey。 */
-    messageId: string
-    live: LiveBubbleState
-  }
-
-type RenderItem = HistoryRenderItem | LiveRenderItem
-  | { kind: 'error'; key: 'error'; degraded?: DegradedAnswer; retryMessageId: string | null }
-
-function readingRowKey(item: RenderItem): string {
-  if (item.kind === 'message') return item.message.id
-  if (item.kind === 'streaming') return item.messageId
-  if (item.kind === 'group' || item.kind === 'live-group') return readingGroupRowKey(item.groupId)
-  return item.key
-}
-
-function rowRevision(item: RenderItem, messageRevision: (message: ChatMessage) => string): string {
-  if (item.kind === 'message') {
-    return `${readingRowKey(item)}:${messageRevision(item.message)}`
-  }
-  if (item.kind === 'group') {
-    return `${readingRowKey(item)}:${item.messages.map((message) => [
-      message.id,
-      message.provider_id ?? message.providerId ?? '',
-      message.model ?? '',
-      messageRevision(message),
-    ].join(':')).join('|')}`
-  }
-  return item.key
-}
-
-function measurementKey(item: RenderItem): string {
-  return rowRevision(item, chatMessageLayoutRevision)
-}
-
-function streamErrorDegraded(error: string, t: I18n): DegradedAnswer {
-  const normalized = error.toLowerCase()
-  const kind: DegradedAnswer['kind'] =
-    normalized.includes('stream_read_error')
-      || normalized.includes('timeout')
-      || normalized.includes('timed out')
-      || normalized.includes('deadline exceeded')
-      || normalized.includes('deadline_exceeded')
-      || normalized.includes('连接')
-      || normalized.includes('网络')
-      || normalized.includes('without terminal')
-      || normalized.includes('stream ended')
-      ? 'timeout'
-      : /\brate[\s_-]*limit(?:ed|ing|s)?(?=[^a-z0-9]|$)|\bquota\b|\b429\b|too many requests|tokens per min|限流|配额/.test(normalized)
-        ? 'rate_limited'
-        : /context(?:[ _-](?:length|window))?[ _-](?:exceeded|overflow|too long)|maximum context length|exceeds (?:the )?context window|prompt[_ ]too[_ ]long|上下文(?:长度)?(?:超出|超过|过长|超长)/.test(normalized)
-          ? 'context_overflow'
-          : 'unknown'
-  const reason = kind === 'timeout'
-    ? t.chatMsgStreamDisconnected
-    : t.chatMsgReplyFailed
-  return { kind, reason, detail: error, text: reason }
-}
-
-// R8（多模型一问多答）：多答组的「本次所发模型」列表，渲染在该组对应 user 消息顶部。
-type GroupModelLabel = { providerId: string | null; model: string | null }
-
-function collectSentModelsByGroup(
-  folded: ReturnType<typeof foldMessageGroups>,
-): Map<string, GroupModelLabel[]> {
-  const map = new Map<string, GroupModelLabel[]>()
-  for (const item of folded) {
-    if (item.type === 'group') {
-      map.set(
-        item.groupId,
-        item.messages.map((m) => ({
-          providerId: m.provider_id ?? m.providerId ?? null,
-          model: m.model ?? null,
-        })),
-      )
-    }
-  }
-  return map
-}
-
-function appendInterruptionItem(list: HistoryRenderItem[], message: ChatMessage): void {
-  const outcome = message.stream_outcome ?? message.streamOutcome
-  if (outcome === 'cancelled' || outcome === 'interrupted') {
-    list.push({ kind: 'interruption', key: `interrupted-${message.id}`, message })
-  }
-}
-
-function computeEstimatedWorkDurationMs(
-  message: ChatMessage,
-  previous: ChatMessage | undefined,
-  beforeGap?: ReadonlySet<string> | null,
-): number | undefined {
-  if (
-    message.role === 'assistant'
-    && message.run_duration_ms == null
-    && (message.run_entry ?? message.runEntry) === 'send'
-    && (message.stream_outcome ?? message.streamOutcome) === 'completed'
-    && previous?.role === 'user'
-    && previous.timestamp > 0
-    && !(previous.group_id ?? previous.groupId)
-    && !(previous.irc_message ?? previous.ircMessage)
-    && (!beforeGap || beforeGap.has(previous.id) === beforeGap.has(message.id))
-  ) {
-    const elapsed = (message.timestamp - previous.timestamp) * 1000
-    if (Number.isFinite(elapsed) && elapsed > 0) return elapsed
-  }
-  return undefined
-}
-
-// 列表本体只关心流式快照里「边沿才变」的这几项；正文逐帧变化由 MessageRowBubble 自己订阅。
-type LiveStreamEdges = { messageId: string | null; hasSubagentWork: boolean; injectionIds: string }
-
-let cachedLiveEdgeTools: {
-  toolCalls: ConversationStreamSnapshot['toolCalls']
-  hasTaskTool: boolean
-  injectionIds: string
-} | null = null
-let cachedLiveEdgeSegments: {
-  segments: ConversationStreamSnapshot['segments']
-  prefixHasSubagent: boolean
-  hasSubagent: boolean
-} | null = null
-
-function selectLiveStreamEdges(snapshot: ConversationStreamSnapshot): LiveStreamEdges {
-  let toolFacts = cachedLiveEdgeTools
-  if (!toolFacts || toolFacts.toolCalls !== snapshot.toolCalls) {
-    const injectionParts: string[] = []
-    let hasTaskTool = false
-    for (const tool of snapshot.toolCalls) {
-      if (!hasTaskTool && isNativeTaskToolCall(tool)) hasTaskTool = true
-      const steer = userSteerId(tool)
-      if (steer) injectionParts.push(steer)
-      const followUp = userFollowUpId(tool)
-      if (followUp) injectionParts.push(followUp)
-    }
-    toolFacts = {
-      toolCalls: snapshot.toolCalls,
-      hasTaskTool,
-      injectionIds: injectionParts.join('\0'),
-    }
-    cachedLiveEdgeTools = toolFacts
-  }
-
-  let hasSegmentSubagent = false
-  if (!toolFacts.hasTaskTool) {
-    const segs = snapshot.segments
-    const prev = cachedLiveEdgeSegments
-    if (prev && prev.segments === segs) {
-      hasSegmentSubagent = prev.hasSubagent
-    } else {
-      let prefixMatches = Boolean(prev && segs.length >= 2 && segs.length === prev.segments.length)
-      if (prefixMatches && prev) {
-        for (let i = 0; i < segs.length - 1; i++) {
-          if (segs[i] !== prev.segments[i]) {
-            prefixMatches = false
-            break
-          }
-        }
-      }
-      if (prefixMatches && prev) {
-        const prefixHasSubagent = prev.prefixHasSubagent
-        hasSegmentSubagent = prefixHasSubagent || isSubagentTimelineSegment(segs[segs.length - 1])
-        cachedLiveEdgeSegments = {
-          segments: segs,
-          prefixHasSubagent,
-          hasSubagent: hasSegmentSubagent,
-        }
-      } else {
-        let prefixHasSubagent = false
-        for (let i = 0; i < segs.length - 1; i++) {
-          if (isSubagentTimelineSegment(segs[i])) {
-            prefixHasSubagent = true
-            break
-          }
-        }
-        hasSegmentSubagent = prefixHasSubagent || (segs.length > 0 && isSubagentTimelineSegment(segs[segs.length - 1]))
-        cachedLiveEdgeSegments = {
-          segments: segs,
-          prefixHasSubagent,
-          hasSubagent: hasSegmentSubagent,
-        }
-      }
-    }
-  }
-
-  return {
-    messageId: snapshot.messageId ?? null,
-    hasSubagentWork: toolFacts.hasTaskTool || hasSegmentSubagent,
-    injectionIds: toolFacts.injectionIds,
-  }
-}
-
-function sameLiveStreamEdges(a: LiveStreamEdges, b: LiveStreamEdges): boolean {
-  return a.messageId === b.messageId && a.hasSubagentWork === b.hasSubagentWork
-    && a.injectionIds === b.injectionIds
-}
 
 /**
  * 历史行与流式行共用的气泡位置。两者必须是同一个组件类型：回答落库时 React 原地换 props，
@@ -1096,151 +376,10 @@ function MessageListBase({
   }, [completeDirectory, conversationId, historyRevision, paged, railInterest])
   // Subagent reports enter model context; their visible results live in task cards.
   // Match the reserved receipt identity, not quoted report text in ordinary messages.
-  const baseProjection = useMemo<CachedBaseMessageProjection>(() => {
-    const normalizedBotId = botId ?? null
-    const cached = baseMessageProjectionCache.get(storedMessages)
-    if (cached && cached.botId === normalizedBotId && cached.historyArtifacts === historyArtifacts) {
-      return cached
-    }
-    const inBotChat = Boolean(normalizedBotId)
-    const seenIncomingDirectIds = new Set<string>()
-    let hasSubagentWorkInHistory = false
-    const visibleMessages: ChatMessage[] = []
-    const visibleFacts: SingleMessageBaseFacts[] = []
-    for (const message of storedMessages) {
-      const facts = getSingleMessageBaseFacts(message)
-      if (!hasSubagentWorkInHistory && facts.hasSubagentWork) {
-        hasSubagentWorkInHistory = true
-      }
-      if (facts.isSubagentResult) continue
-      if (message.role === 'user') {
-        if (inBotChat ? facts.retiredInBotChat : facts.retiredOutsideBotChat) continue
-        const directId = facts.incomingDirect?.messageId
-        if (directId) {
-          if (seenIncomingDirectIds.has(directId)) continue
-          seenIncomingDirectIds.add(directId)
-        }
-      }
-      if (facts.isIrc && !facts.hasSubagentTimeline) continue
-      visibleMessages.push(message)
-      visibleFacts.push(facts)
-    }
-
-    const messageIndexById = new Map<string, number>()
-    const historyAssistantIds: string[] = []
-    const historyGroupIds: string[] = []
-    const seenHistoryGroupIds = new Set<string>()
-    const owners = new Map<string, { messageId: string; toolId: string }>()
-    const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
-    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>()
-    const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
-
-    const settledAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
-    const liveAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
-    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string; subject?: string } | null = null
-    let hasExplicitReply = false
-    let lastCompletedAnswerId: string | null = null
-    let lastCompletedAnswerText: string | undefined
-    let lastCompletedAnswerTimestamp: number | undefined
-    const flushQuestion = (includeSettledTail: boolean) => {
-      if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
-        const receipt: BotWorkReplyReceiptData = {
-          resource: 'bot-work-reply',
-          requestId: activeQuestion.requestId,
-          ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
-          targetConversationTitle: activeQuestion.senderName,
-          ...(activeQuestion.subject ? { subject: activeQuestion.subject } : {}),
-          ...(lastCompletedAnswerText ? { body: lastCompletedAnswerText } : {}),
-          ...(lastCompletedAnswerTimestamp ? { createdAt: lastCompletedAnswerTimestamp } : {}),
-        }
-        settledAutoWorkReplies.set(lastCompletedAnswerId, receipt)
-        if (!includeSettledTail) liveAutoWorkReplies.set(lastCompletedAnswerId, receipt)
-      }
-      activeQuestion = null
-      hasExplicitReply = false
-      lastCompletedAnswerId = null
-      lastCompletedAnswerText = undefined
-      lastCompletedAnswerTimestamp = undefined
-    }
-
-    for (let visibleIndex = 0; visibleIndex < visibleMessages.length; visibleIndex++) {
-      const message = visibleMessages[visibleIndex]
-      const facts = visibleFacts[visibleIndex]
-      messageIndexById.set(message.id, visibleIndex)
-      if (message.role === 'assistant') {
-        historyAssistantIds.push(message.id)
-        const groupId = message.group_id ?? message.groupId
-        if (groupId && !seenHistoryGroupIds.has(groupId)) {
-          seenHistoryGroupIds.add(groupId)
-          historyGroupIds.push(groupId)
-        }
-      }
-      if (message.role === 'user') {
-        flushQuestion(false)
-        if (facts.incomingDirect) {
-          replyTargets.set(facts.incomingDirect.messageId, {
-            peerBotId: facts.incomingDirect.senderBotId,
-            peerName: facts.incomingDirect.senderName,
-          })
-        }
-        if (facts.workRequest) {
-          workTargets.set(facts.workRequest.reqId, facts.workRequest.target)
-          if (facts.workRequest.alsoMessageId) {
-            workTargets.set(message.id, facts.workRequest.target)
-          }
-          if (facts.workRequest.isQuestion) {
-            activeQuestion = {
-              requestId: facts.workRequest.reqId,
-              sourceConversationId: facts.workRequest.sourceConversationId,
-              senderName: facts.workRequest.senderName,
-              ...(facts.workRequest.subject ? { subject: facts.workRequest.subject } : {}),
-            }
-          }
-        }
-      } else if (message.role === 'assistant' && activeQuestion) {
-        if (facts.hasExplicitBotReply) hasExplicitReply = true
-        if (facts.hasCompletedNonEmptyAnswer) {
-          lastCompletedAnswerId = message.id
-          lastCompletedAnswerText = facts.completedAnswerText
-          lastCompletedAnswerTimestamp = message.timestamp || undefined
-        }
-      }
-
-      for (const receipt of facts.directReceipts) {
-        if (!replyTargets.has(receipt.id)) {
-          replyTargets.set(receipt.id, {
-            peerBotId: receipt.recipientBotId,
-            peerName: receipt.peerName,
-          })
-        }
-        if (!receipt.silent && !owners.has(receipt.id)) {
-          owners.set(receipt.id, { messageId: message.id, toolId: receipt.toolId })
-        }
-      }
-      for (const [id, artifact] of facts.artifacts) {
-        artifacts.set(id, artifact)
-      }
-    }
-    flushQuestion(true)
-
-    const computed: CachedBaseMessageProjection = {
-      botId: normalizedBotId,
-      historyArtifacts,
-      messages: visibleMessages,
-      messageIndexById,
-      historyAssistantIds,
-      historyGroupIds,
-      hasSubagentWorkInHistory,
-      botDirectReceiptOwners: owners,
-      botDirectReplyTargets: replyTargets,
-      botWorkRequestTargets: workTargets,
-      conversationArtifactsById: artifacts,
-      settledAutoWorkReplies,
-      liveAutoWorkReplies,
-    }
-    baseMessageProjectionCache.set(storedMessages, computed)
-    return computed
-  }, [botId, historyArtifacts, storedMessages])
+  const baseProjection = useMemo<CachedBaseMessageProjection>(
+    () => projectBaseMessages(storedMessages, botId, historyArtifacts),
+    [botId, historyArtifacts, storedMessages],
+  )
   const {
     messages,
     botDirectReceiptOwners,

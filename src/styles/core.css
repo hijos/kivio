@@ -1,0 +1,11 @@
+/*
+ * Lightweight window foundation stylesheet (loaded synchronously at boot for all window roles,
+ * including the `#translator` popup window).
+ *
+ * Includes Tailwind v4 theme tokens, cross-window surfaces/scrollbars, frosted window effects,
+ * and canonical atomic controls (.kv-btn, .kv-input, .kv-select, .kv-toggle, .kv-modal).
+ */
+@import "../index.css";
+@import "./shared-surfaces.css";
+@import "./window-effects.css";
+@import "./settings-controls.css";

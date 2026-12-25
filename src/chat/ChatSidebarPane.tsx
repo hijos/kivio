@@ -1,6 +1,8 @@
-import { memo, Profiler, type ProfilerOnRenderCallback } from 'react'
-import { Sidebar, type SidebarProps } from './Sidebar'
+import { memo, Profiler, useSyncExternalStore, type ProfilerOnRenderCallback } from 'react'
+import { LangContext } from '../components/i18n'
 import { useConversationTransition } from './conversationTransitionStore'
+import { Sidebar, type SidebarProps } from './Sidebar'
+import type { SidebarProjectionStore } from './sidebarProjectionStore'
 
 export interface ChatSidebarPaneProps extends SidebarProps {
   onRender: ProfilerOnRenderCallback
@@ -22,5 +24,18 @@ export const ChatSidebarPane = memo(function ChatSidebarPane({ onRender, ...prop
         transitionConversationId={transition.targetConversationId ?? undefined}
       />
     </Profiler>
+  )
+})
+
+export const ConnectedChatSidebarPane = memo(function ConnectedChatSidebarPane({
+  store,
+}: {
+  store: SidebarProjectionStore
+}) {
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+  return (
+    <LangContext.Provider value={snapshot.lang}>
+      <ChatSidebarPane {...snapshot} />
+    </LangContext.Provider>
   )
 })

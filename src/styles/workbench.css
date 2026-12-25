@@ -1,0 +1,10 @@
+/*
+ * Workbench stylesheet loaded on demand by Chat, ChatPopout, Lens, and RemoteWebGate
+ * without re-importing `index.css` / Tailwind utilities (already provided by `core.css`).
+ */
+@import "./chat-01-main.css";
+@import "./settings-01-embedded.css";
+@import "./chat-02-titlebar.css";
+@import "./settings-02-pages.css";
+@import "./chat-03-overlays.css";
+@import "./remote-mobile.css";

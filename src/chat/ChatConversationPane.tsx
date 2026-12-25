@@ -1,5 +1,5 @@
 import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
-import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
+import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
@@ -9,6 +9,11 @@ import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import { conversationHash, getRouteConversationId } from './chatRoutes'
 import { awaitingConversationBody, useConversationTransition } from './conversationTransitionStore'
+import {
+  useWorkbenchComposerSlice,
+  useWorkbenchPaneSlice,
+  useWorkbenchTimelineSlice,
+} from './conversationWorkbenchStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './subagents/useBackgroundTaskWait'
 import { InputBar, type InputBarProps } from './InputBar'
@@ -17,14 +22,10 @@ import { KivioBlob, type KivioBlobHandle } from './KivioBlob'
 import { useEmptyHeroJab, useEmptyHeroLine } from './emptyHero'
 import { TypewriterText } from './TypewriterText'
 import { IconButton } from '../components/Button'
-import type { QueuedMessage } from './hooks/useMessageQueue'
 import type { MessageListProps } from './MessageList'
-import type { ChatImageViewerItem } from './imageViewer'
-import type { ChatHookPayload } from '../api/tauri'
 import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
 import { ConversationHandoffBanner } from './devices/ThreadHandoffModal'
-import type { Conversation } from './types'
 import { scheduleIdleTask } from './idleTask'
 
 let warmedTimeline: typeof import('./MessageList').MessageList | undefined
@@ -105,92 +106,90 @@ function EmptyHeroHeading({
   )
 }
 
-export interface ChatConversationPaneProps {
-  titlebarControls: ReactNode
-  usesNativeTitlebar: boolean
-  sidebarCollapsed: boolean
-  titlebarRowClass: string
-  titlebarMacInsetClass: string
-  onToggleSidebar: () => void
-  onNewConversation: () => void
-  protocolVersionMismatch: boolean
-  showEmptyHero: boolean
-  externalAgentId?: string | null
-  currentAssistantName: string | null
-  selectedProjectName: string | null
-  selectedSetName: string | null
-  inputBarProps: InputBarProps
-  messageListProps: MessageListProps
-  hookWarning: ChatHookPayload | null
-  currentConversationId: string | null
-  currentConversation?: Pick<Conversation, 'id' | 'title' | 'moved_to' | 'movedTo' | 'link_origin' | 'linkOrigin'> | null
-  onRetryConversation?: (requestId: number) => void
-  onReloadConversation?: (conversationId: string) => void
-  onDismissHookWarning: () => void
-  importedHistoryStale: boolean
-  pendingSlot: ReactNode
-  goalSlot?: ReactNode
-  queuedMessages: QueuedMessage[]
-  canInsertQueuedMessage: boolean
-  onInsertQueuedMessage: (id: string) => void
-  onRemoveQueuedMessage: (id: string) => void
-  onRestoreQueuedMessage: (messageId: string) => void
-  lang: Lang
-  imageViewerItem: ChatImageViewerItem | null
-  imageViewerToolbarInTitlebar?: boolean
-  imageViewerToolbarHost?: HTMLDivElement | null
-  onCloseImageViewer: () => void
-  onRender: ProfilerOnRenderCallback
-}
+const ConnectedHeroComposer = memo(function ConnectedHeroComposer() {
+  const { inputBarProps, goalSlot } = useWorkbenchComposerSlice()
+  return <InputBar {...inputBarProps} goalSlot={goalSlot} layout="inline" />
+})
+
+const ConnectedDockedComposer = memo(function ConnectedDockedComposer({
+  stopBackgroundWait,
+}: {
+  stopBackgroundWait: (() => void) | undefined
+}) {
+  const { inputBarProps, goalSlot, isMovedReadOnly } = useWorkbenchComposerSlice()
+  const effectiveProps = isMovedReadOnly ? { ...inputBarProps, disabled: true } : inputBarProps
+  return <InputBar {...effectiveProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+})
+
+const ConnectedTimeline = memo(function ConnectedTimeline({
+  waitingForBackgroundTasks,
+}: {
+  waitingForBackgroundTasks: boolean
+}) {
+  const {
+    messageListProps,
+    queuedMessages,
+    canInsertQueuedMessage,
+    onInsertQueuedMessage,
+    onRemoveQueuedMessage,
+    onRestoreQueuedMessage,
+  } = useWorkbenchTimelineSlice()
+  return (
+    <MessageList
+      {...messageListProps}
+      pendingInjections={queuedMessages}
+      canInsertQueuedMessage={canInsertQueuedMessage}
+      onInsertQueuedMessage={onInsertQueuedMessage}
+      onRemoveQueuedMessage={onRemoveQueuedMessage}
+      onRestoreQueuedMessage={onRestoreQueuedMessage}
+      waitingForBackgroundTasks={waitingForBackgroundTasks}
+    />
+  )
+})
 
 /**
  * 会话主区的完整渲染边界。
  *
- * Chat 只负责状态和路由协调；正文、空态、消息列表、审批槽和输入栏都在这里。
- * 侧栏/设置切换不再让 Chat.tsx 直接重建这段巨型 JSX。
+ * 通过 `ConversationWorkbenchContext` 的分片订阅（pane / timeline / composer）消除从 `Chat.tsx`
+ * 向下透传 150+ 字段的耦合：输入栏状态变化不会触发消息列表重渲，消息统计/正文更新也不会触发输入栏重渲。
  */
-export const ChatConversationPane = memo(function ChatConversationPane({
-  titlebarControls,
-  usesNativeTitlebar,
-  sidebarCollapsed,
-  titlebarRowClass,
-  titlebarMacInsetClass,
-  onToggleSidebar,
-  onNewConversation,
-  protocolVersionMismatch,
-  showEmptyHero,
-  externalAgentId,
-  currentAssistantName,
-  selectedProjectName,
-  selectedSetName,
-  inputBarProps,
-  messageListProps,
-  hookWarning,
-  currentConversationId,
-  currentConversation = null,
-  onRetryConversation,
-  onReloadConversation,
-  onDismissHookWarning,
-  importedHistoryStale,
-  pendingSlot,
-  goalSlot,
-  queuedMessages,
-  canInsertQueuedMessage,
-  onInsertQueuedMessage,
-  onRemoveQueuedMessage,
-  onRestoreQueuedMessage,
-  lang,
-  imageViewerItem,
-  imageViewerToolbarInTitlebar = false,
-  imageViewerToolbarHost = null,
-  onCloseImageViewer,
-  onRender,
-}: ChatConversationPaneProps) {
+export const ChatConversationPane = memo(function ChatConversationPane() {
+  const {
+    titlebarControls,
+    usesNativeTitlebar,
+    sidebarCollapsed,
+    titlebarRowClass,
+    titlebarMacInsetClass,
+    onToggleSidebar,
+    onNewConversation,
+    protocolVersionMismatch,
+    showEmptyHero,
+    externalAgentId,
+    currentAssistantName,
+    selectedProjectName,
+    selectedSetName,
+    draftOnlyComposer,
+    usesExternalRuntime,
+    onOpenConversation,
+    hookWarning,
+    currentConversationId,
+    currentConversation,
+    onRetryConversation,
+    onReloadConversation,
+    onDismissHookWarning,
+    importedHistoryStale,
+    pendingSlot,
+    lang,
+    imageViewerItem,
+    imageViewerToolbarInTitlebar,
+    imageViewerToolbarHost,
+    onCloseImageViewer,
+    onRender,
+  } = useWorkbenchPaneSlice()
+
   const transition = useConversationTransition()
   useEffect(() => scheduleIdleTask(() => { void loadTimeline() }, 400), [])
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
-  // 目标会话的数据到达前只遮挡消息内容区；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
-  // On an editor remount the route is already known before the routing effect starts its read.
   const awaitingConversation = awaitingConversationBody(transition, currentConversationId)
   const loadingTargetId = awaitingConversation
     ? (transition.targetConversationId ?? getRouteConversationId())
@@ -208,25 +207,22 @@ export const ChatConversationPane = memo(function ChatConversationPane({
       window.removeEventListener('online', resume)
     }
   }, [onRetryConversation, transition.requestId, transition.retryHint])
-  const syncStatus = !awaitingConversation && (inputBarProps.draftOnly || retry) && (
+  const syncStatus = !awaitingConversation && (draftOnlyComposer || retry) && (
     <ConversationLoadingState lang={lang} retained onRetry={retry} />
   )
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
-  const isMovedReadOnly = Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo)
   const noopSend = useCallback(() => false, [])
   const showLoadingInputBar = awaitingConversation && loadingTargetId !== null && !retry
   const loadingInputBarProps = useMemo<InputBarProps>(() => ({
     conversationId: loadingTargetId,
-    usesExternalRuntime: inputBarProps.usesExternalRuntime,
+    usesExternalRuntime,
     autoFocus: false,
     onSend: noopSend,
     disabled: true,
     draftOnly: true,
-  }), [loadingTargetId, inputBarProps.usesExternalRuntime, noopSend])
-  const effectiveInputBarProps = isMovedReadOnly
-    ? { ...inputBarProps, disabled: true }
-    : inputBarProps
+  }), [loadingTargetId, usesExternalRuntime, noopSend])
+
   return (
     <div className="chat-motion-pane-in chat-main-pane relative flex min-w-0 flex-1 flex-col">
       {usesNativeTitlebar && (
@@ -234,7 +230,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
           className={`chat-titlebar-row ${titlebarRowClass} min-w-0 gap-2 ${
             sidebarCollapsed
               ? `${titlebarMacInsetClass} chat-titlebar-row--collapsed-mac pr-3`
-              /* 右缩进与收起态和 Dock 工具栏一致（pr-3），Dock 开合按钮在各状态下位置不跳。 */
               : 'pl-6 pr-3'
           }`}
           data-tauri-drag-region
@@ -262,7 +257,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
       <BotDirectHistorySurface>
         <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
-          onOpenConversation={messageListProps.onOpenConversation} />
+          onOpenConversation={onOpenConversation} />
         <ConversationHandoffBanner
           conversation={awaitingConversation ? null : currentConversation}
           lang={lang}
@@ -291,7 +286,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
                 onAnimationEnd={() => setHeroComposerEntered(true)}
               >
                 {syncStatus}
-                <InputBar {...inputBarProps} goalSlot={goalSlot} layout="inline" />
+                <ConnectedHeroComposer />
               </div>
             </div>
           </div>
@@ -339,13 +334,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
                     <Suspense fallback={<MessageListLoading />}>
                       <Profiler id="MessageList" onRender={onRender}>
-                        {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
-                        <MessageList {...messageListProps} pendingInjections={queuedMessages}
-                          canInsertQueuedMessage={canInsertQueuedMessage}
-                          onInsertQueuedMessage={onInsertQueuedMessage}
-                          onRemoveQueuedMessage={onRemoveQueuedMessage}
-                          onRestoreQueuedMessage={onRestoreQueuedMessage}
-                          waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
+                        <ConnectedTimeline waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
                       </Profiler>
                     </Suspense>
                   </>
@@ -358,13 +347,13 @@ export const ChatConversationPane = memo(function ChatConversationPane({
               <DelegationPendingQuestionsBanner
                 conversationId={currentConversationId}
                 lang={lang}
-                onOpenConversation={messageListProps.onOpenConversation}
+                onOpenConversation={onOpenConversation}
               />
             )}
             {!awaitingConversation && pendingSlot}
             {!awaitingConversation && syncStatus}
             {!awaitingConversation ? (
-              <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+              <ConnectedDockedComposer stopBackgroundWait={stopBackgroundWait} />
             ) : showLoadingInputBar ? (
               <InputBar {...loadingInputBarProps} />
             ) : null}

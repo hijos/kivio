@@ -1,3 +1,4 @@
+import '../../styles/workbench.css'
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { getSettingsCached, subscribeSettings } from '../../api/settingsCache'

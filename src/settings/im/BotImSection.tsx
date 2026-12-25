@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Pencil, Plus, Settings2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import {
@@ -11,7 +11,6 @@ import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { Toggle } from '../public/controls'
-import { ImChannelModal } from './ImChannelModal'
 import { ImPlatformBadge, ImPlatformGlyph } from './ImPlatformIcon'
 import {
   imErrorMessage,
@@ -21,6 +20,24 @@ import {
   usePendingImPairings,
 } from './imStore'
 import './im.css'
+
+type ImChannelModalComponent = typeof import('./ImChannelModal').ImChannelModal
+let cachedImChannelModal: ImChannelModalComponent | null = null
+let loadingImChannelModal: Promise<ImChannelModalComponent> | null = null
+
+function loadImChannelModal(): Promise<ImChannelModalComponent> {
+  loadingImChannelModal ??= import('./ImChannelModal').then(
+    (module) => {
+      cachedImChannelModal = module.ImChannelModal
+      return module.ImChannelModal
+    },
+    (error) => {
+      loadingImChannelModal = null
+      throw error
+    },
+  )
+  return loadingImChannelModal
+}
 
 /**
  * Inline IM channels section inside `BotSettingsPanel.tsx` (1 Bot <-> N IM Channels).
@@ -38,9 +55,37 @@ export function BotImSection({ botId, lang }: { botId: string; lang: Lang }) {
   const { pairings } = usePendingImPairings(snapshot.pairings)
 
   const [modalOpen, setModalOpen] = useState(false)
+  const [loadedModal, setLoadedModal] = useState<ImChannelModalComponent | null>(() => cachedImChannelModal)
+  const ModalComponent = loadedModal ?? cachedImChannelModal
   const [editing, setEditing] = useState<ImChannelSummary | null>(null)
   const [defaultPlatform, setDefaultPlatform] = useState<ImPlatform>('feishu')
   const [busyId, setBusyId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (cachedImChannelModal) return
+    let active = true
+    void loadImChannelModal()
+      .then((next) => {
+        if (active) setLoadedModal(() => next)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!modalOpen || ModalComponent) return
+    let active = true
+    void loadImChannelModal()
+      .then((next) => {
+        if (active) setLoadedModal(() => next)
+      })
+      .catch((err) => notifyError(imErrorMessage(err, zh)))
+    return () => {
+      active = false
+    }
+  }, [ModalComponent, modalOpen, zh])
 
   const channels = useMemo(
     () => snapshot.channels.filter((c) => c.botId === botId),
@@ -200,15 +245,17 @@ export function BotImSection({ botId, lang }: { botId: string; lang: Lang }) {
         </div>
       )}
 
-      <ImChannelModal
-        open={modalOpen}
-        lang={lang}
-        bots={bots}
-        editing={editing}
-        defaultBotId={botId}
-        defaultPlatform={defaultPlatform}
-        onClose={() => setModalOpen(false)}
-      />
+      {modalOpen && ModalComponent && (
+        <ModalComponent
+          open={modalOpen}
+          lang={lang}
+          bots={bots}
+          editing={editing}
+          defaultBotId={botId}
+          defaultPlatform={defaultPlatform}
+          onClose={() => setModalOpen(false)}
+        />
+      )}
     </section>
   )
 }

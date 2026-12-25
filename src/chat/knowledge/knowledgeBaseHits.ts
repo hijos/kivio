@@ -3,18 +3,9 @@
 import type { ToolCallRecord } from '../types'
 import { canonicalToolName } from '../segments'
 import { kivioMcpInvocation, kivioMcpResult } from '../centers/kivioMcpTool'
+import type { KbHitView } from '../markdown/citationModel'
 
-export interface KbHitView {
-  n: number
-  citation?: string
-  kbId?: string
-  docId?: string
-  page?: number
-  docName: string
-  headingPath?: string
-  score: number
-  text: string
-}
+export type { KbHitView }
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)

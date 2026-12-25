@@ -1,3 +1,4 @@
+import './styles/workbench.css'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Cloud, KeyRound } from 'lucide-react'
 import { pruneBrowserPush } from './api/browserPush'

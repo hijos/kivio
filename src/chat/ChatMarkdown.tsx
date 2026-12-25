@@ -32,15 +32,15 @@ import { normalizeBotMentionsForMarkdown, resolveBotByRef, resolveBotInkColor, u
 import {
   normalizePluginMentionsForMarkdown,
   resolvePluginByRef,
-  useComposerPlugins,
+  useComposerPluginsSnapshot,
   type ComposerPluginItem,
-} from './composer/composerPluginsStore'
+} from './composer/composerPluginMentions'
 import {
   normalizeConversationMentionsForMarkdown,
   parseConversationMentionRef,
   resolveConversationMentionTitle,
   useComposerConversationsSnapshot,
-} from './composer/composerConversationsStore'
+} from './composer/composerConversationMentions'
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { OpenDelegatedConversation } from './subagents/delegation'
 import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './composer/slashCommands'
@@ -50,9 +50,15 @@ import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { decodeCodexFollowupPrompt } from './markdown/codexMarkdownDirectives'
-import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
+import {
+  citationKey,
+  citationMapsEqual,
+  isWebCitation,
+  remarkCitations,
+  type CitationKey,
+  type CitationView,
+} from './markdown/citationModel'
 import { citationPopoverPosition, type CitationPopoverPosition } from './markdown/citationPopover'
-import { isWebCitation } from './markdown/webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
 import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { isMessageNavigationEagerHydrate, remainingChatScrollQuietMs } from './messageNavigationStore'
@@ -1925,7 +1931,7 @@ function MarkdownAtInlineCode({
   fallbackProps: AstElementProps<'code'>
 }) {
   const { bots } = useBotsSnapshot()
-  const plugins = useComposerPlugins()
+  const plugins = useComposerPluginsSnapshot()
   const convRef = parseConversationMentionRef(trimmed)
   if (convRef) return <InlineConversationEntity conversationId={convRef.conversationId} fallbackTitle={convRef.title} />
   const bot = resolveBotByRef(bots, { name: trimmed })
@@ -2501,7 +2507,7 @@ function ChatMarkdownComponent({
   // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
   const visibleContent = useRevealedText(content, useContext(LiveRevealContext))
   const { bots } = useBotsSnapshot()
-  const plugins = useComposerPlugins()
+  const plugins = useComposerPluginsSnapshot()
   const effectiveContent = useMemo(
     () => (variant === 'reasoning'
       ? visibleContent

@@ -11,6 +11,7 @@ import {
 const CANONICAL_CONTROL_STYLE_OWNERS = new Set([
   'src/index.css',
   'src/styles/settings-02-pages.css',
+  'src/styles/settings-03-tabs.css',
   'src/styles/settings-controls.css',
   'src/styles/shared-surfaces.css',
   'src/styles/chat-01-main.css',

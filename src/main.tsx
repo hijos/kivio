@@ -1,7 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.tsx'
-import './styles/app.css'
+import './styles/core.css'
 import './browserDefaults'
 import { isTauriRuntime } from './api/tauri'
 import { startBackendSettingsSync } from './api/settingsCache'

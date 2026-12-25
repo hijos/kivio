@@ -6,17 +6,14 @@
 import type { ToolCallRecord } from '../types'
 import { canonicalToolName } from '../segments'
 import { kivioMcpInvocation, kivioMcpResult } from '../centers/kivioMcpTool'
+import {
+  hostOf,
+  isWebCitation,
+  type WebCitationRef,
+  type WebCitationView,
+} from './citationModel'
 
-export interface WebCitationView {
-  /** 卡片目录里的 1-based 编号（对应答案正文里的 `[n]` 角标）。 */
-  n: number
-  title: string
-  url: string
-  /** 去掉 `www.` 的域名，作展示与兜底标题。 */
-  host: string
-  snippet?: string
-  publishedDate?: string
-}
+export { hostOf, isWebCitation, type WebCitationRef, type WebCitationView }
 
 export interface WebSearchCardView {
   /** 实际使用的搜索服务名（内置=provider 标签，第三方=Tavily/Exa/…）。 */
@@ -40,15 +37,6 @@ function asStringArray(value: unknown): string[] {
   return value
     .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     .map((item) => item.trim())
-}
-
-/** URL → 展示域名（去 www.；解析失败原样返回，绝不 throw）。 */
-export function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '')
-  } catch {
-    return url
-  }
 }
 
 /** 解析 web_search 记录的卡片视图；非 web_search 记录或解析不到任何引用时返回 null。
@@ -83,12 +71,4 @@ export function webSearchCardView(toolCall: ToolCallRecord): WebSearchCardView |
     queries: asStringArray(structured.queries),
     citations,
   }
-}
-
-/** 引用视图的判别联合：知识库命中 vs 联网来源（ChatMarkdown 角标弹窗用）。 */
-export type WebCitationRef = WebCitationView & { kind: 'web' }
-
-/** 判断一条引用视图是不是联网来源（KB 命中没有 url 字段）。 */
-export function isWebCitation(view: unknown): view is WebCitationRef {
-  return Boolean(view && typeof view === 'object' && 'url' in (view as object))
 }

@@ -1,3 +1,4 @@
+import '../styles/settings-03-tabs.css'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Check } from 'lucide-react'
 import { isSettingsVersionConflict, type Settings, type SettingsVersion } from '../api/tauri'

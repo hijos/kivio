@@ -2,7 +2,7 @@ import { DeviceGlyph } from '../components/DeviceGlyph'
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
-import { memo, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '../api/environmentDialog'
 import { api } from '../api/tauri'
@@ -19,10 +19,15 @@ import { ChatSectionMenu } from './ChatSectionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
 import { ProjectDialog } from './ProjectDialog'
 import { ProjectCreateDialog, type ProjectCreateRequest } from './ProjectCreateDialog'
-import { CliImportDialog } from './CliImportDialog'
 import { SetContextMenu } from './SetContextMenu'
-import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
+
+const CliImportDialog = lazy(() =>
+  import('./CliImportDialog').then((module) => ({ default: module.CliImportDialog })),
+)
+const SetDialog = lazy(() =>
+  import('./SetDialog').then((module) => ({ default: module.SetDialog })),
+)
 import { getSettingsCached, peekSettingsSnapshot, subscribeSettings } from '../api/settingsCache'
 import {
   getSidebarExtensionShortcutMeta,
@@ -66,7 +71,10 @@ import { confirmDialog } from '../components/dialogQueue'
 import type { BotEndpoint } from './bots/crossDeviceDelivery'
 import { SidebarBotsSection } from './bots/SidebarBotsSection'
 import { useBotsSnapshot } from './bots/botsStore'
-import { ConversationSearchDialog } from './ConversationSearchDialog'
+
+const ConversationSearchDialog = lazy(() =>
+  import('./ConversationSearchDialog').then((module) => ({ default: module.ConversationSearchDialog })),
+)
 
 interface SidebarSessionSnapshot {
   conversations: ConversationListItem[]
@@ -2457,16 +2465,18 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       {importProject && (
-        <CliImportDialog
-          project={importProject}
-          onClose={() => setImportProject(null)}
-          onOpenConversation={(conversationId) => onSelectConversation(conversationId)}
-          onImported={(conversationIds) => {
-            void loadSidebarData({ silent: true })
-            // 导入多条时跳到第一条——总得落到某一条上，第一条是列表里最新的那个。
-            if (conversationIds[0]) onSelectConversation(conversationIds[0])
-          }}
-        />
+        <Suspense fallback={null}>
+          <CliImportDialog
+            project={importProject}
+            onClose={() => setImportProject(null)}
+            onOpenConversation={(conversationId) => onSelectConversation(conversationId)}
+            onImported={(conversationIds) => {
+              void loadSidebarData({ silent: true })
+              // 导入多条时跳到第一条——总得落到某一条上，第一条是列表里最新的那个。
+              if (conversationIds[0]) onSelectConversation(conversationIds[0])
+            }}
+          />
+        </Suspense>
       )}
 
       {dialogProject === null && (
@@ -2500,41 +2510,45 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       {dialogSet !== undefined && (
-        <SetDialog
-          set={dialogSet}
-          assistants={assistants}
-          saving={setDialogSaving}
-          error={setDialogError}
-          onSave={(name, systemPrompt, defaultAssistantId, color) =>
-            void handleSaveSet(name, systemPrompt, defaultAssistantId, color)
-          }
-          onClose={() => setDialogSet(undefined)}
-        />
+        <Suspense fallback={null}>
+          <SetDialog
+            set={dialogSet}
+            assistants={assistants}
+            saving={setDialogSaving}
+            error={setDialogError}
+            onSave={(name, systemPrompt, defaultAssistantId, color) =>
+              void handleSaveSet(name, systemPrompt, defaultAssistantId, color)
+            }
+            onClose={() => setDialogSet(undefined)}
+          />
+        </Suspense>
       )}
     </aside>
 
     {searchOpen && (
-      <ConversationSearchDialog
-        devices={directory.devices}
-        allDeviceIds={deviceOrder}
-        onNavigateDevice={onNavigateDevice}
-        conversations={visibleConversations}
-        currentConversationId={activeCurrentConversationId}
-        generatingConversationIds={effectiveGeneratingConversationIds}
-        waitingConversations={waitingConversations}
-        conversationRunMarks={conversationRunMarks}
-        scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
-        selectedProject={activeSelectedProject}
-        selectedSet={activeSelectedSet}
-        projects={projects}
-        sets={sets}
-        bots={bots}
-        onSelectConversation={onSelectConversation}
-        onOpenInPopout={onOpenInPopout}
-        onOpenSessionLibrary={openSessionLibraryFromSearch}
-        onSidebarMutated={() => void loadSidebarData({ silent: true })}
-        onClose={closeSearch}
-      />
+      <Suspense fallback={null}>
+        <ConversationSearchDialog
+          devices={directory.devices}
+          allDeviceIds={deviceOrder}
+          onNavigateDevice={onNavigateDevice}
+          conversations={visibleConversations}
+          currentConversationId={activeCurrentConversationId}
+          generatingConversationIds={effectiveGeneratingConversationIds}
+          waitingConversations={waitingConversations}
+          conversationRunMarks={conversationRunMarks}
+          scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
+          selectedProject={activeSelectedProject}
+          selectedSet={activeSelectedSet}
+          projects={projects}
+          sets={sets}
+          bots={bots}
+          onSelectConversation={onSelectConversation}
+          onOpenInPopout={onOpenInPopout}
+          onOpenSessionLibrary={openSessionLibraryFromSearch}
+          onSidebarMutated={() => void loadSidebarData({ silent: true })}
+          onClose={closeSearch}
+        />
+      </Suspense>
     )}
     </>
   )

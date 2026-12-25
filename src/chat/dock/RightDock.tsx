@@ -1,6 +1,6 @@
 // Right Dock 容器：tab 条（文件树 / Git / PR / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Terminal, X } from 'lucide-react'
 import { environmentReadScope, environmentView, subscribeEnvironmentView } from '../../api/environmentView'
@@ -18,12 +18,11 @@ import { BackgroundTasksPanel } from './BackgroundTasksPanel'
 import { useTerminalPreviewUrl } from './terminalPreview'
 import { PreviewPanel } from './PreviewPanel'
 import { SideAskPanel, type DockSideAskRequest } from './SideAskPanel'
-import { BotItemsPanel } from '../bots/BotItemsPanel'
-import { BotPagesPanel } from '../bots/BotPagesPanel'
-import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
-import { BotChatsPanel } from '../bots/BotChatsPanel'
-import { BotSettingsPanel } from '../bots/BotSettingsPanel'
 import { findBotById, useBotsSnapshot } from '../bots/botsStore'
+
+const BotDockPanels = lazy(() =>
+  import('./BotDockPanels').then((module) => ({ default: module.BotDockPanels })),
+)
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../subagents/AgentHub'
 import type { ChatMessage, ThinkingLevel } from '../types'
@@ -568,55 +567,20 @@ function WorkspaceDock({
       )}
 
       {botId && (
-        <>
-          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_items'}>
-            <BotItemsPanel
-              key={botId}
-              botId={botId}
-              active={open && shown === 'bot_items'}
-              lang={lang}
-              onOpenConversation={onOpenConversation}
-              onOpenSettings={() => chooseEntry('bot_settings')}
-            />
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_pages'}>
-            <BotPagesPanel
-              key={botId}
-              botId={botId}
-              active={open && shown === 'bot_pages'}
-              lang={lang}
-              onSendPrompt={onSendPrompt}
-            />
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_memory'}>
-            <BotSoulMemoryPanel
-              botId={botId}
-              active={open && shown === 'bot_memory'}
-              lang={lang}
-            />
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_chats'}>
-            <BotChatsPanel
-              key={botId}
-              botId={botId}
-              active={open && shown === 'bot_chats'}
-              currentConversationId={conversationId}
-              lang={lang}
-              onOpenConversation={onOpenConversation}
-            />
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_settings'}>
-            <BotSettingsPanel
-              key={botId}
-              botId={botId}
-              active={open && shown === 'bot_settings'}
-              lang={lang}
-              onBack={() => chooseEntry('bot_items')}
-              onBotUpdated={onBotUpdated}
-              onBotDeleted={onBotDeleted}
-            />
-          </div>
-        </>
+        <Suspense fallback={null}>
+          <BotDockPanels
+            botId={botId}
+            open={open}
+            shown={shown}
+            lang={lang}
+            conversationId={conversationId}
+            onOpenConversation={onOpenConversation}
+            onSendPrompt={onSendPrompt}
+            onChooseEntry={chooseEntry}
+            onBotUpdated={onBotUpdated}
+            onBotDeleted={onBotDeleted}
+          />
+        </Suspense>
       )}
 
       {projectId && workdir && (filesActive || gitActive || pullsActive || terminalActive) &&

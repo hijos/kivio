@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { FileIcon } from '../components/FileIcon'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { DefaultPluginIcon, McpIcon } from '../settings/public/icons'
-import type { ComposerPluginItem } from './composer/composerPluginsStore'
-import { matchBrandToken } from './segments'
+import type { ComposerPluginItem } from './composer/composerPluginMentions'
+import { matchBrandToken } from './toolBrandMatch'
 
 function semanticFileSample(name: string, slug?: string | null): string | null {
   const key = `${name} ${slug ?? ''}`.toLowerCase()

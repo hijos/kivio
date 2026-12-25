@@ -1,7 +1,8 @@
+import '../styles/settings-03-tabs.css'
 import { SidebarNavItem } from '../components/SidebarNavItem'
 import { ErrorNotice } from '../components/AppNotice'
 import { useModelDatabase } from '../data/useModelDatabase'
-import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode, type SetStateAction } from 'react'
+import { forwardRef, lazy, Suspense, useImperativeHandle, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode, type SetStateAction } from 'react'
 import {
   X, RefreshCw,
   ArrowLeft, Settings, SwatchBook, Command, Server, Box, SquareTerminal,
@@ -40,34 +41,58 @@ import { LangContext, useLocale, type Lang } from '../components/i18n'
 import { AgentIcon, KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
-import { ProviderModelsPicker } from './ProviderModelsPicker'
-import { ScreenshotTranslationSettings } from './ScreenshotTranslationSettings'
-import { UsageStatsPanel } from './UsageStatsPanel'
-import { UsageLimitsPanel } from './UsageLimitsPanel'
-import { RequestDebugPanel } from './RequestDebugPanel'
-import { ExternalAgentsSettings } from './ExternalAgentsSettings'
 import { HotkeysTab } from './tabs/HotkeysTab'
 import { LensTab } from './tabs/LensTab'
 import { MixerTab } from './tabs/MixerTab'
 import { TranslateTab } from './tabs/TranslateTab'
-import { MemoryTab } from './tabs/MemoryTab'
 import { ChatTab } from './tabs/ChatTab'
 import { ProvidersTab } from './tabs/ProvidersTab'
-import { HooksTab } from './tabs/HooksTab'
-import { ComputerControlTab } from './tabs/ComputerControlTab'
 import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup, SidebarExtensionShortcutsRow } from './tabs/GeneralTab'
 import type { CustomProxyDraft } from './tabs/GeneralTab'
 import { AppInfoGroup, UpdateGroup } from './tabs/AboutTab'
 import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
 import { useSettingsBackupController } from './useSettingsBackupController'
-import { BackupSection } from './BackupSection'
 import { CacheStorageSection } from './CacheStorageSection'
 import { useSettingsHotkeyRecorder, type HotkeyScopeKey } from './useSettingsHotkeyRecorder'
 import { useProviderModalController } from './useProviderModalController'
 import { useSettingsOnboardingController } from './useSettingsOnboardingController'
-import { ModelDetailDrawer } from './ModelDetailDrawer'
-import { ProviderModelTestModal } from './ProviderModelTestModal'
+
+import { ScreenshotTranslationSettings } from './ScreenshotTranslationSettings'
+
+const ProviderModelsPicker = lazy(() =>
+  import('./ProviderModelsPicker').then((m) => ({ default: m.ProviderModelsPicker })),
+)
+const UsageStatsPanel = lazy(() =>
+  import('./UsageStatsPanel').then((m) => ({ default: m.UsageStatsPanel })),
+)
+const UsageLimitsPanel = lazy(() =>
+  import('./UsageLimitsPanel').then((m) => ({ default: m.UsageLimitsPanel })),
+)
+const RequestDebugPanel = lazy(() =>
+  import('./RequestDebugPanel').then((m) => ({ default: m.RequestDebugPanel })),
+)
+const ExternalAgentsSettings = lazy(() =>
+  import('./ExternalAgentsSettings').then((m) => ({ default: m.ExternalAgentsSettings })),
+)
+const MemoryTab = lazy(() =>
+  import('./tabs/MemoryTab').then((m) => ({ default: m.MemoryTab })),
+)
+const HooksTab = lazy(() =>
+  import('./tabs/HooksTab').then((m) => ({ default: m.HooksTab })),
+)
+const ComputerControlTab = lazy(() =>
+  import('./tabs/ComputerControlTab').then((m) => ({ default: m.ComputerControlTab })),
+)
+const BackupSection = lazy(() =>
+  import('./BackupSection').then((m) => ({ default: m.BackupSection })),
+)
+const ModelDetailDrawer = lazy(() =>
+  import('./ModelDetailDrawer').then((m) => ({ default: m.ModelDetailDrawer })),
+)
+const ProviderModelTestModal = lazy(() =>
+  import('./ProviderModelTestModal').then((m) => ({ default: m.ProviderModelTestModal })),
+)
 import { Button } from '../components/Button'
 import { Modal } from '../components/Modal'
 import { hasActiveEscapeOverlay } from '../components/escapeStack'
@@ -82,10 +107,18 @@ import {
   SettingRow,
   SettingsGroup,
 } from './components'
-import { WebSearchPanel } from './WebSearchPanel'
-import { ImChannelsTab } from './im/ImChannelsTab'
-import { RemoteAccessTab } from './remote/RemoteAccessTab'
-import { KivioLinkEnvironmentsSection } from './remote/KivioLinkEnvironmentsSection'
+const WebSearchPanel = lazy(() =>
+  import('./WebSearchPanel').then((m) => ({ default: m.WebSearchPanel })),
+)
+const ImChannelsTab = lazy(() =>
+  import('./im/ImChannelsTab').then((m) => ({ default: m.ImChannelsTab })),
+)
+const RemoteAccessTab = lazy(() =>
+  import('./remote/RemoteAccessTab').then((m) => ({ default: m.RemoteAccessTab })),
+)
+const KivioLinkEnvironmentsSection = lazy(() =>
+  import('./remote/KivioLinkEnvironmentsSection').then((m) => ({ default: m.KivioLinkEnvironmentsSection })),
+)
 
 import type { SettingsTab } from './public/tabs'
 
@@ -1203,6 +1236,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
           <div
             className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isCenterTab ? ' kv-scroll--fill' : ''}${isCenterTab ? ' kv-scroll--plugins' : ''}`}
           >
+            <Suspense fallback={null}>
             {isLocalAdmin && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
             {activeTab === 'themes' && (
@@ -1528,6 +1562,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 </>
               )
             })()}
+            </Suspense>
           </div>
 
           <ErrorNotice message={editorView.conflicts.length > 0 ? (providerCatalog.error ? visibleSaveError : null) : visibleSaveError} />
@@ -1543,63 +1578,65 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
 
   const settingsModals = (
     <>
-      {modelPickerProvider && (
-        <ProviderModelsPicker
-          provider={modelPickerProvider}
-          lang={lang}
-          labels={{
-            title: lang === 'zh' ? '模型' : 'Models',
-            searchPlaceholder: lang === 'zh' ? '搜索模型 ID 或名称' : 'Search model ID or name',
-            fetchModels: t.fetchModels,
-            fetching: t.fetching,
-            addModel: t.addModel,
-            manualAddModel: t.manualAddModel,
-            noModels: lang === 'zh' ? '没有可用模型。点刷新重试，或手动添加。' : 'No models yet. Refresh or add one manually.',
-            noSearchResults: lang === 'zh' ? '没有匹配的模型' : 'No matching models',
-            enabled: lang === 'zh' ? '已启用' : 'On',
-            addAllModels: lang === 'zh' ? '添加当前列表中的全部模型' : 'Add all models in the current list',
-            close: lang === 'zh' ? '关闭' : 'Close',
-          }}
-          fetching={providerCatalog.fetchingProviderIds.has(modelPickerProvider.id)}
-          onClose={providerModals.closePicker}
-          onFetch={() => void providerCatalog.fetchModels(modelPickerProvider.id)}
-          onAdd={(model) => addEnabledModel(modelPickerProvider.id, model)}
-          onAddAll={(models) => addAllEnabledModels(modelPickerProvider.id, models)}
-          onRemove={(model) => removeEnabledModel(modelPickerProvider.id, model)}
-        />
-      )}
-      {/* 模型详情抽屉 */}
-      {drawerModel && settings && (
-        <ModelDetailDrawer
-          modelName={drawerModel.model}
-          provider={settings.providers.find(p => p.id === drawerModel.providerId)}
-          overrides={settings.providers.find(p => p.id === drawerModel.providerId)?.modelOverrides}
-          lang={lang}
-          onClose={providerModals.closeDrawer}
-          onSave={(modelName, info) => {
-            saveModelOverride(drawerModel.providerId, modelName, info)
-            providerModals.closeDrawer()
-          }}
-          onReset={(modelName) => resetModelOverride(drawerModel.providerId, modelName)}
-        />
-      )}
-      {modelTestProviderId && settings && (() => {
-        const p = settings.providers.find(pv => pv.id === modelTestProviderId)
-        if (!p) return null
-        return (
-          <ProviderModelTestModal
-            providerId={p.id}
-            baseUrl={p.baseUrl}
-            apiKeys={p.apiKeys}
-            disabledKeyIndices={p.disabledKeyIndices}
-            apiFormat={p.apiFormat}
-            request={p.request}
-            models={p.enabledModels}
+      <Suspense fallback={null}>
+        {modelPickerProvider && (
+          <ProviderModelsPicker
+            provider={modelPickerProvider}
             lang={lang}
-            onClose={providerModals.closeTest}
+            labels={{
+              title: lang === 'zh' ? '模型' : 'Models',
+              searchPlaceholder: lang === 'zh' ? '搜索模型 ID 或名称' : 'Search model ID or name',
+              fetchModels: t.fetchModels,
+              fetching: t.fetching,
+              addModel: t.addModel,
+              manualAddModel: t.manualAddModel,
+              noModels: lang === 'zh' ? '没有可用模型。点刷新重试，或手动添加。' : 'No models yet. Refresh or add one manually.',
+              noSearchResults: lang === 'zh' ? '没有匹配的模型' : 'No matching models',
+              enabled: lang === 'zh' ? '已启用' : 'On',
+              addAllModels: lang === 'zh' ? '添加当前列表中的全部模型' : 'Add all models in the current list',
+              close: lang === 'zh' ? '关闭' : 'Close',
+            }}
+            fetching={providerCatalog.fetchingProviderIds.has(modelPickerProvider.id)}
+            onClose={providerModals.closePicker}
+            onFetch={() => void providerCatalog.fetchModels(modelPickerProvider.id)}
+            onAdd={(model) => addEnabledModel(modelPickerProvider.id, model)}
+            onAddAll={(models) => addAllEnabledModels(modelPickerProvider.id, models)}
+            onRemove={(model) => removeEnabledModel(modelPickerProvider.id, model)}
           />
-        )
-      })()}
+        )}
+        {/* 模型详情抽屉 */}
+        {drawerModel && settings && (
+          <ModelDetailDrawer
+            modelName={drawerModel.model}
+            provider={settings.providers.find(p => p.id === drawerModel.providerId)}
+            overrides={settings.providers.find(p => p.id === drawerModel.providerId)?.modelOverrides}
+            lang={lang}
+            onClose={providerModals.closeDrawer}
+            onSave={(modelName, info) => {
+              saveModelOverride(drawerModel.providerId, modelName, info)
+              providerModals.closeDrawer()
+            }}
+            onReset={(modelName) => resetModelOverride(drawerModel.providerId, modelName)}
+          />
+        )}
+        {modelTestProviderId && settings && (() => {
+          const p = settings.providers.find(pv => pv.id === modelTestProviderId)
+          if (!p) return null
+          return (
+            <ProviderModelTestModal
+              providerId={p.id}
+              baseUrl={p.baseUrl}
+              apiKeys={p.apiKeys}
+              disabledKeyIndices={p.disabledKeyIndices}
+              apiFormat={p.apiFormat}
+              request={p.request}
+              models={p.enabledModels}
+              lang={lang}
+              onClose={providerModals.closeTest}
+            />
+          )
+        })()}
+      </Suspense>
       {/* 删除提供商确认弹窗 */}
       {confirmDeleteProviderId && (
         <Modal

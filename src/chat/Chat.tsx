@@ -1,6 +1,7 @@
+import '../styles/workbench.css'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { createPortal } from 'react-dom'
-import { memo, Profiler, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, memo, Profiler, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react'
 import { flushSync } from 'react-dom'
 import type { ConversationSelectionScope, ExtensionsNavItem } from './Sidebar'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
@@ -25,7 +26,7 @@ import { createConversationWindowStore } from './conversationWarmCache'
 import { EMPTY_HISTORY_DIRECTORY, isPartialConversation, mergeConversationMetadata } from './conversationHistoryWindow'
 import { keepNewerTodoState, patchTodoState } from './subagents/agentTodoState'
 import { keepNewerContextMeasurement } from './contextPanel'
-import { keepNewerConversationTitle, patchConversationTitle } from './conversationTitle'
+import { keepNewerConversationTitle } from './conversationTitle'
 import { forgetChatReadingPosition, readingWindowAnchor } from './chatReadingPosition'
 import { useTurnModelUpdates } from './hooks/useTurnModelUpdates'
 import { createChatExecutionOwner } from './chatExecutionOwner'
@@ -112,7 +113,6 @@ import {
 import {
   conversationLastMessageContent,
   optimisticConversationListItem,
-  patchOptimisticConversationTitle,
   pruneSettledOptimisticItems,
   settleOptimisticConversationListItems,
 } from './optimisticSidebar'
@@ -149,7 +149,7 @@ import {
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView, subscribeReadScope } from '../api/environmentView'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
-import { notifyError, publishNotice } from '../components/appNoticeStore'
+import { notifyError } from '../components/appNoticeStore'
 import type { SettingsShellHandle } from '../settings/public/shell'
 import { useChatUpdateExperience } from './hooks/useChatUpdateExperience'
 import { confirmDialog } from '../components/dialogQueue'
@@ -158,12 +158,25 @@ import { estimateTokens } from '../utils/tokens'
 import {
   forgetRememberedChatRoute,
 } from './persistence'
-import { RightDock } from './dock/RightDock'
 import { useProjectRepositories } from './dock/useProjectRepositories'
 import { useRightDock } from './hooks/useRightDock'
+import { scheduleIdleTask } from './idleTask'
+
+let warmedRightDock: typeof import('./dock/RightDock').RightDock | undefined
+const loadRightDock = () =>
+  import('./dock/RightDock').then((module) => {
+    warmedRightDock = module.RightDock
+    return { default: module.RightDock }
+  })
+const LazyRightDock = lazy(loadRightDock)
+
+function RightDockSlot(props: ComponentProps<typeof LazyRightDock>) {
+  const [DockComponent] = useState(() => warmedRightDock ?? LazyRightDock)
+  return <DockComponent {...props} />
+}
 import { hasActiveComposerForDraft, insertTextIntoComposer, mergeTextIntoComposerDraft } from './composerInsert'
 import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
-import { ChatDockTabContext, requestDockMarkdownPreview, requestDockSideAsk } from './dock/dockPreview'
+import { ChatDockTabContext, requestDockSideAsk } from './dock/dockPreview'
 import { clearSideAskSession, migrateSideAskSession, sideAskSessionKeyFor } from './dock/sideAskStore'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
@@ -183,14 +196,16 @@ import { GoalCard } from './subagents/GoalCard'
 import { composerGoal, useGoalDraft } from './subagents/goalPresentation'
 import { PopoutOccupiedPlaceholder } from './popout/PopoutOccupiedPlaceholder'
 import { emptyPopoutConversation, stripConversationMessages } from './popout/conversationStub'
-import {
-  findSubagentToolIndex,
-  isStreamTerminal,
-  mergeSubagentProgress,
-  messageToolCalls,
-} from './streamApply'
-import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
+import { useChatProtocolSubscriptions } from './hooks/useChatProtocolSubscriptions'
+import { createSidebarProjectionStore } from './sidebarProjectionStore'
+import {
+  useStabilizedWorkbenchSlices,
+  WorkbenchComposerContext,
+  WorkbenchPaneContext,
+  WorkbenchTimelineContext,
+} from './conversationWorkbenchStore'
+import type { ChatSidebarPaneProps } from './ChatSidebarPane'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContracts'
 
 type ChatView = import('./routeCodec').ChatView
@@ -1663,270 +1678,41 @@ const ChatEditor = memo(function ChatEditor({
       },
     }), [view, clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
 
-  useTauriEvent(api.onPeerReview, kind => {
-    const zh = uiLangRef.current === 'zh'
-    publishNotice({
-      id: 'peer-review',
-      tone: 'info',
-      message: kind === 'link' ? (zh ? '有设备连接请求待处理' : 'A device connection needs your approval')
-        : (zh ? '有跨设备任务待审阅' : 'A task from a linked device needs your review'),
-      actionLabel: zh ? '连接设置' : 'Connection settings',
-      onAction: handleOpenChatSettings,
-    })
-  }, [handleOpenChatSettings])
-  useTauriEvent(api.onChatProtocolIssue, ({ issue, conversationId, missingRunIds }) => {
-    if (issue === 'version_mismatch') {
-      setProtocolVersionMismatch(true)
-      return
-    }
-    if (issue !== 'resync_required' || !conversationId) return
-    if (missingRunIds?.length) {
-      for (const runId of missingRunIds) {
-        interactionInbox.observe({ kind: 'runTerminal', conversationId, runId })
-      }
-      const nowIdle = executionOwner.retireMissingRuns(conversationId, missingRunIds)
-      if (nowIdle) {
-        markConversationCompacting(conversationId, false)
-        settleStreamingPreview(conversationId)
-      }
-      syncGeneratingConversationIds()
-    }
-    if (
-      conversationId === currentConversationIdRef.current
-      && resumingIdRef.current !== conversationId
-      && !popoutOwner.owns(conversationId)
-    ) {
-      void reloadConversation(conversationId, { force: true })
-    }
-  }, [executionOwner, interactionInbox, markConversationCompacting, popoutOwner, reloadConversation, settleStreamingPreview, syncGeneratingConversationIds])
-
-  useTauriEvent(api.onChatProtocolReset, () => {
-    if (view !== environmentView()) return
-    refreshSidebar()
-    const activeId = currentConversationIdRef.current
-    if (activeId && !popoutOwner.owns(activeId)) {
-      void chatApi.syncConversation(activeId).catch(() => {})
-    }
-  }, [chatApi, popoutOwner, refreshSidebar, view])
-
-  useTauriEvent(api.onScheduledTasksChanged, ({ run }) => {
-    refreshSidebar()
-    if (!run) return
-    const conversationId = run.conversationId
-    if (
-      run.status === 'running'
-      && conversationId
-      && conversationId === currentConversationIdRef.current
-      && resumingIdRef.current !== conversationId
-      && !popoutOwner.owns(conversationId)
-    ) {
-      void reloadConversation(conversationId, { force: true })
-    }
-  }, [popoutOwner, refreshSidebar, reloadConversation])
-
-  useTauriEvent(api.onChatStream, (payload) => {
-      const poppedOut = popoutOwner.owns(payload.conversationId)
-      // Popout ownership hides main-window display only. Execution identity
-      // continues tracking every arm across ownership changes.
-      const result = streamLifecycleOwner.receive(payload, { project: !poppedOut })
-      const terminal = isStreamTerminal(payload)
-      if (terminal) {
-        interactionInbox.observe({
-          kind: 'runTerminal', conversationId: payload.conversationId, runId: payload.runId,
-        })
-      } else if (payload.type === 'stream_attempt_discarded' && payload.toolIds.length > 0 && result.kind !== 'ignored') {
-        interactionInbox.observe({
-          kind: 'attemptDiscarded',
-          conversationId: payload.conversationId,
-          runId: payload.runId,
-          toolIds: payload.toolIds,
-        })
-      }
-      if (result.kind === 'ignored') return
-      if (!poppedOut && result.kind === 'started') {
-        interactionInbox.observe({
-          kind: 'runStarted', conversationId: payload.conversationId, runId: payload.runId,
-        })
-        if (payload.snapshotPendingInteractions) {
-          interactionInbox.reconcileRun(payload.conversationId, payload.runId, payload.snapshotPendingInteractions)
-        }
-        if (
-          result.external
-          && payload.conversationId === currentConversationIdRef.current
-          && resumingIdRef.current !== payload.conversationId
-        ) {
-          void reloadConversation(payload.conversationId, { force: true })
-        }
-      }
-      if (terminal || result.kind === 'started') syncGeneratingConversationIds()
-      if (result.kind === 'ready') finishExternalStreamingRun(result)
-  }, [finishExternalStreamingRun, interactionInbox, popoutOwner, reloadConversation, streamLifecycleOwner, syncGeneratingConversationIds])
-
-  useTauriEvent(api.onChatTodo, (payload) => {
-    const currentConversationId = currentConversationIdRef.current
-    if (!currentConversationId || payload.conversationId !== currentConversationId) {
-      return
-    }
-    patchAgentTodoState(payload.todoState, payload.revision)
-  }, [patchAgentTodoState])
-
-  useTauriEvent(api.onChatPlan, (payload) => {
-    const currentConversationId = currentConversationIdRef.current
-    if (!currentConversationId || payload.conversationId !== currentConversationId) {
-      return
-    }
-    patchAgentPlanState(payload.planState)
-  }, [patchAgentPlanState])
-
-  useTauriEvent(api.onChatGoal, (payload) => {
-    const currentConversationId = currentConversationIdRef.current
-    if (!currentConversationId || payload.conversationId !== currentConversationId) return
-    patchGoalState(payload.goalState)
-  }, [patchGoalState])
-
-  useTauriEvent(api.onChatTitle, ({ conversationId, revision, title }) => {
-    if (currentConversationIdRef.current === conversationId && resumingIdRef.current !== conversationId) {
-      setCurrentConversation((previous) => (
-        previous && previous.id === conversationId
-          ? patchConversationTitle(previous, title, revision)
-          : previous
-      ))
-    }
-    setOptimisticSidebarConversations((items) =>
-      patchOptimisticConversationTitle(items, conversationId, title))
-    refreshSidebar()
-  }, [refreshSidebar])
-
-  const refreshAgentMessages = useCallback((id: string) => {
-    if (id !== currentConversationIdRef.current || popoutOwner.owns(id)) return
-    const lease = captureConversationNavigation()
-    void readDisplayWindow(id).then(updated => {
-      if (isCurrentConversationNavigation(lease) && !popoutOwner.owns(id)) applyConversationIfCurrent(id, updated)
-    }).catch(error => console.error('Failed to refresh agent messages:', error))
-  }, [applyConversationIfCurrent, popoutOwner, readDisplayWindow])
-  useTauriEvent(api.onChatSubagentIrc, message => {
-    if (!message.observation) refreshAgentMessages(message.conversationId)
-  }, [refreshAgentMessages])
-  useTauriEvent(api.onChatSubagentActivity, refreshAgentMessages, [refreshAgentMessages])
-  useTauriEvent(
-    api.onChatConversationUpdated ?? (() => Promise.resolve(() => {})),
-    ({ conversationId, revision }) => {
-      warmConversationCache.forget(conversationId)
-      if (
-        conversationId !== currentConversationIdRef.current
-        || popoutOwner.owns(conversationId)
-        || resumingIdRef.current === conversationId
-        || executionOwner.snapshot(conversationId).inFlight
-      ) {
-        return
-      }
-      if ((currentConversationRef.current?.revision ?? 0) < revision) {
-        refreshAgentMessages(conversationId)
-      }
-    },
-    [executionOwner, popoutOwner, refreshAgentMessages, warmConversationCache],
-  )
-
-  useTauriEvent(api.onChatHook, (payload) => {
-    const currentConversationId = currentConversationIdRef.current
-    if (!currentConversationId || payload.conversationId !== currentConversationId) {
-      return
-    }
-    setHookWarning(payload)
-  }, [])
-
-  useTauriEvent(api.onChatTool, (payload) => {
-      if (popoutOwner.owns(payload.conversationId)) return
-      if (!executionOwner.allowsStreamPayload(payload)) return
-      // 忽略 invoke 结束后的迟到 tool 事件，否则会重新 setStreaming(true) 卡死输入栏。
-      if (!executionOwner.snapshot(payload.conversationId).inFlight) return
-      if (!executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
-      const result = previewOwner.projectDisplay({ kind: 'tool', payload })
-      if (!result.accepted) return
-      // 插话卡到了 = 那条「立刻引导」真的进了模型历史，现在才把它从队列里摘掉。
-      // （在此之前它一直留着，好让「没赶上轮次边界」退化成运行结束后的自动发送。）
-      if (result.confirmedQueueMessageId) {
-        queueCommands.confirm(payload.conversationId, result.confirmedQueueMessageId)
-      }
-  }, [executionOwner, previewOwner, queueCommands])
-
-  useTauriEvent(api.onChatQueuedTextsRestored, (payload) => {
-    if (popoutOwner.owns(payload.conversationId)) return
-    queueCommands.restoreClearedQueue(payload.conversationId, payload.texts)
+  useChatProtocolSubscriptions({
+    view,
+    chatApi,
+    uiLangRef,
+    currentConversationIdRef,
+    currentConversationRef,
+    resumingIdRef,
+    executionOwner,
+    popoutOwner,
+    streamLifecycleOwner,
+    previewOwner,
+    interactionInbox,
+    warmConversationCache,
+    queueCommands,
+    onOpenChatSettings: handleOpenChatSettings,
+    setProtocolVersionMismatch,
+    markConversationCompacting,
+    settleStreamingPreview,
+    syncGeneratingConversationIds,
+    reloadConversation,
+    refreshSidebar,
+    finishExternalStreamingRun,
+    patchAgentTodoState,
+    patchAgentPlanState,
+    patchGoalState,
+    setCurrentConversation,
+    setOptimisticSidebarConversations,
+    readDisplayWindow,
+    applyConversationIfCurrent,
+    setHookWarning,
   })
-
-  // Live sub-agent progress is merged onto its spawning tool card.
-  // 流状态行的瞬态一行字（上游重试等）：写进会话流快照，StreamStatusLine 每秒读。
-  // 清除有两条路：后端显式 note=null，或正文/思考恢复流动（onChatStream 的 delta 分支）。
-  useTauriEvent(api.onChatStatusNote, (payload) => {
-    if (popoutOwner.owns(payload.conversationId)) return
-    if (!executionOwner.snapshot(payload.conversationId).inFlight) return
-    if (!executionOwner.allowsStreamPayload(payload)) return
-    if (!executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
-    previewOwner.projectDisplay({ kind: 'status', payload })
-  })
-
-  useTauriEvent(api.onChatSubagent, (payload) => {
-      // An older spawn can still report while a newer parent run is active.
-      const inFlight = executionOwner.snapshot(payload.parentConversationId).inFlight
-      const matchesPreview = inFlight && previewOwner.matchesSubagent(payload)
-      if (inFlight && matchesPreview
-        && executionOwner.allowsStreamPayload({ conversationId: payload.parentConversationId, runId: payload.parentRunId })
-        && executionOwner.observe({ kind: 'runEvent', conversationId: payload.parentConversationId, runId: payload.parentRunId })
-        && previewOwner.projectDisplay({ kind: 'subagent', payload }).accepted) return
-      if (currentConversationIdRef.current !== payload.parentConversationId) return
-      setCurrentConversation((prev) => {
-        if (!prev || prev.id !== payload.parentConversationId) return prev
-        let changed = false
-        const messages = prev.messages.map((message) => {
-          const tools = messageToolCalls(message)
-          const index = payload.parentToolCallId && payload.externalSessionId === undefined
-            ? tools.findIndex(item => item.id === payload.parentToolCallId)
-            : inFlight ? -1 : findSubagentToolIndex(tools, payload)
-          if (index < 0) return message
-          changed = true
-          const nextTools = tools.map((item, i) => (
-            i === index ? mergeSubagentProgress(item, payload) : item
-          ))
-          return { ...message, toolCalls: nextTools, tool_calls: nextTools }
-        })
-        return changed ? { ...prev, messages } : prev
-      })
-  }, [executionOwner, previewOwner])
-
-  useTauriEvent(api.onChatUserPrompt, (payload) => {
-      if (popoutOwner.owns(payload.conversationId)) return
-      if (!executionOwner.snapshot(payload.conversationId).inFlight) return
-      if (!executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
-      if (executionOwner.allowsStreamPayload(payload)) previewOwner.projectDisplay({ kind: 'userPrompt', payload })
-      // 同时排进「输入框上方」那张面板的队列：消息流里的那条只是痕迹，真正作答在面板上。
-      interactionInbox.observe({ kind: 'userPromptRequested', payload })
-  }, [executionOwner, interactionInbox, previewOwner])
-
-  useTauriEvent(api.onChatUserPromptResolved, (payload) => {
-    interactionInbox.observe({ kind: 'userAnswered', ...payload })
-  }, [interactionInbox])
 
   /** 本地答复成功后立即收起；上游撤回也经同一个队列入口清理。 */
   const dismissPendingUserPrompt = useCallback((conversationId: string, runId: string, interactionId: string) => {
     interactionInbox.observe({ kind: 'userAnswered', conversationId, runId, interactionId })
-  }, [interactionInbox])
-
-  useTauriEvent(api.onChatToolConfirm, (payload) => {
-    if (popoutOwner.owns(payload.conversationId)) return
-    if (!executionOwner.snapshot(payload.conversationId).inFlight) return
-    if (!executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
-    const queued = interactionInbox.observe({ kind: 'toolRequested', payload })
-    if (queued && currentConversationIdRef.current === payload.conversationId) {
-      // 计划卡一出现就在右侧栏摊开整份计划 —— 卡片上那块小灰框读不完。
-      if (isPlanApproval(payload) && payload.argumentsPreview?.trim()) {
-        requestDockMarkdownPreview({ title: '计划', text: payload.argumentsPreview })
-      }
-    }
-  }, [executionOwner, interactionInbox, popoutOwner])
-
-  useTauriEvent(api.onChatToolConfirmWithdraw, (payload) => {
-    interactionInbox.observe({ kind: 'toolWithdrawn', ...payload })
   }, [interactionInbox])
 
   const resolvePendingToolConfirm = useCallback(async (
@@ -1935,17 +1721,6 @@ const ChatEditor = memo(function ChatEditor({
     always = false,
     permissionMode: string | null = null,
   ): Promise<boolean> => interactionInbox.respondTool({ interactionId, approved, always, permissionMode }), [interactionInbox])
-
-  useTauriEvent(api.onChatSessionConsent, (payload) => {
-    if (popoutOwner.owns(payload.conversationId)) return
-    if (!executionOwner.snapshot(payload.conversationId).inFlight) return
-    if (!executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
-    interactionInbox.observe({ kind: 'consentRequested', payload })
-  }, [executionOwner, interactionInbox, popoutOwner])
-
-  useTauriEvent(api.onChatSessionConsentResolved, (payload) => {
-    interactionInbox.observe({ kind: 'consentResolved', ...payload })
-  }, [interactionInbox])
 
   const resolvePendingSessionConsent = useCallback((granted: boolean): Promise<boolean> => (
     interactionInbox.respondConsent(granted)
@@ -3613,6 +3388,10 @@ const ChatEditor = memo(function ChatEditor({
   // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
   const [dockMounted, setDockMounted] = useState(showConversationDock)
   if (showConversationDock && !dockMounted) setDockMounted(true)
+  useEffect(() => {
+    if (warmedRightDock || dockMounted) return
+    return scheduleIdleTask(() => { void loadRightDock().catch(() => {}) }, 600)
+  }, [dockMounted])
   const mobileDrawerVisible = useMobileSidebarDrawer({
     isMobileViewport,
     sidebarCollapsed,
@@ -3630,6 +3409,108 @@ const ChatEditor = memo(function ChatEditor({
       : `${sidebarCollapsed || settingsPanelActive ? 0 : 1}${showConversationDock && dockOpen ? 1 : 0}`,
     chatView,
   )
+  const sidebarSnapshot: ChatSidebarPaneProps = {
+    onRender: onChatPerfProfiler,
+    lang: uiLang,
+    ownerEnvironmentId: view.environmentId,
+    currentConversationId: currentConversation?.id,
+    generatingConversationIds,
+    waitingConversations: interactionSnapshot.waitingConversations,
+    conversationRunMarks,
+    optimisticConversations: optimisticSidebarConversations,
+    openConversation: openSidebarConversation,
+    createProjectRef,
+    selectedProject,
+    onSelectProject: handleSidebarSelectProject,
+    selectedSet,
+    onSelectSet: handleSidebarSelectSet,
+    onSelectConversation: handleSidebarSelectConversation,
+    onOpenDevices: view.environmentId ? openDevices : undefined,
+    onNavigateDevice: view.environmentId ? navigateDevice : undefined,
+    onNewConversation: handleSidebarNewConversation,
+    onOpenInPopout: supportsPopouts ? handleOpenConversationPopout : undefined,
+    onConversationDeleted: handleSidebarConversationDeleted,
+    onForceDropConversation: handleSidebarForceDropConversation,
+    onConversationsLoaded: handleSidebarConversationsLoaded,
+    onOpenExtensionsItem: handleSidebarOpenExtensionsItem,
+    onOpenSettings: handleSidebarOpenSettings,
+    onSelectLang: handleSidebarSelectLang,
+    onOpenUsage: handleSidebarOpenUsage,
+    settingsActive: settingsPanelActive,
+    extensionsActive,
+    collapsed: sidebarCollapsed || settingsPanelActive,
+    onToggleCollapsed: handleCollapseSidebar,
+    width: sidebarWidth,
+    onWidthChange: handleSidebarWidthChange,
+    refreshKey: sidebarRefreshKey,
+    profileRefreshKey: sidebarProfileRefreshKey,
+    searchOpen,
+    onSearchOpenChange: handleSidebarSearchOpenChange,
+  }
+  const [sidebarStore] = useState(() => createSidebarProjectionStore(sidebarSnapshot))
+
+  const goalSlot = !resuming && visibleGoal ? (
+    <GoalCard
+      goal={visibleGoal}
+      onEdit={handleEditGoal}
+      onPause={handlePauseGoal}
+      onResume={handleResumeGoal}
+      onCancel={handleCancelGoal}
+    />
+  ) : null
+
+  const workbench = useStabilizedWorkbenchSlices({
+    pane: {
+      titlebarControls: conversationTitlebarControls,
+      usesNativeTitlebar,
+      sidebarCollapsed,
+      titlebarRowClass: chatTitlebarRowClass,
+      titlebarMacInsetClass: chatTitlebarMacInsetClass,
+      onToggleSidebar: handleTitlebarToggleSidebar,
+      onNewConversation: handleTitlebarNewConversation,
+      protocolVersionMismatch,
+      showEmptyHero,
+      externalAgentId: usesExternalRuntime ? activeAgentRuntime.externalAgentId : null,
+      currentAssistantName: currentAssistantSnapshot?.name ?? null,
+      selectedProjectName: selectedProject?.name ?? null,
+      selectedSetName: selectedSet?.name ?? null,
+      draftOnlyComposer: Boolean(inputBarProps.draftOnly),
+      usesExternalRuntime: Boolean(inputBarProps.usesExternalRuntime),
+      onOpenConversation: messageListProps.onOpenConversation,
+      hookWarning,
+      currentConversationId: currentConversation?.id ?? null,
+      currentConversation,
+      onRetryConversation: navigation.retryConversation,
+      onReloadConversation: handleReloadConversation,
+      onDismissHookWarning: handleDismissHookWarning,
+      importedHistoryStale,
+      pendingSlot: resuming ? null : pendingSlot,
+      lang: uiLang,
+      imageViewerItem: activeImageViewerItem,
+      imageViewerToolbarInTitlebar: !usesNativeTitlebar,
+      imageViewerToolbarHost: usesNativeTitlebar ? null : imageViewerToolbarHost,
+      onCloseImageViewer: handleCloseImageViewer,
+      onRender: onChatPerfProfiler,
+    },
+    timeline: {
+      messageListProps,
+      queuedMessages: resuming ? NO_QUEUED_MESSAGES : currentQueuedMessages,
+      canInsertQueuedMessage: canSteerCurrentConversation || !currentConversation || !generatingConversationIds.has(currentConversation.id),
+      onInsertQueuedMessage: handleInsertQueuedMessage,
+      onRemoveQueuedMessage: handleRemoveQueuedMessage,
+      onRestoreQueuedMessage: handleRestoreQueuedMessage,
+    },
+    composer: {
+      inputBarProps,
+      goalSlot,
+      isMovedReadOnly: Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo),
+    },
+  })
+
+  useLayoutEffect(() => {
+    sidebarStore.setSnapshot(sidebarSnapshot)
+  })
+
   return (
     <LangContext.Provider value={uiLang}>
     <ChatSidebarBinding
@@ -3637,42 +3518,7 @@ const ChatEditor = memo(function ChatEditor({
       drawerOpen={mobileDrawerVisible}
       hidden={chatView === 'onboarding'}
       showTab={dock.showTab}
-      onRender={onChatPerfProfiler}
-      lang={uiLang}
-      ownerEnvironmentId={view.environmentId}
-      currentConversationId={currentConversation?.id}
-      generatingConversationIds={generatingConversationIds}
-      waitingConversations={interactionSnapshot.waitingConversations}
-      conversationRunMarks={conversationRunMarks}
-      optimisticConversations={optimisticSidebarConversations}
-      openConversation={openSidebarConversation}
-      createProjectRef={createProjectRef}
-      selectedProject={selectedProject}
-      onSelectProject={handleSidebarSelectProject}
-      selectedSet={selectedSet}
-      onSelectSet={handleSidebarSelectSet}
-      onSelectConversation={handleSidebarSelectConversation}
-      onOpenDevices={view.environmentId ? openDevices : undefined}
-      onNavigateDevice={view.environmentId ? navigateDevice : undefined}
-      onNewConversation={handleSidebarNewConversation}
-      onOpenInPopout={supportsPopouts ? handleOpenConversationPopout : undefined}
-      onConversationDeleted={handleSidebarConversationDeleted}
-      onForceDropConversation={handleSidebarForceDropConversation}
-      onConversationsLoaded={handleSidebarConversationsLoaded}
-      onOpenExtensionsItem={handleSidebarOpenExtensionsItem}
-      onOpenSettings={handleSidebarOpenSettings}
-      onSelectLang={handleSidebarSelectLang}
-      onOpenUsage={handleSidebarOpenUsage}
-      settingsActive={settingsPanelActive}
-      extensionsActive={extensionsActive}
-      collapsed={sidebarCollapsed || settingsPanelActive}
-      onToggleCollapsed={handleCollapseSidebar}
-      width={sidebarWidth}
-      onWidthChange={handleSidebarWidthChange}
-      refreshKey={sidebarRefreshKey}
-      profileRefreshKey={sidebarProfileRefreshKey}
-      searchOpen={searchOpen}
-      onSearchOpenChange={handleSidebarSearchOpenChange}
+      store={sidebarStore}
     />
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
@@ -3773,56 +3619,19 @@ const ChatEditor = memo(function ChatEditor({
             onNewConversation={handleTitlebarNewConversation}
           />
         ) : (
-          <ChatConversationPane
-            titlebarControls={conversationTitlebarControls}
-            usesNativeTitlebar={usesNativeTitlebar}
-            sidebarCollapsed={sidebarCollapsed}
-            titlebarRowClass={chatTitlebarRowClass}
-            titlebarMacInsetClass={chatTitlebarMacInsetClass}
-            onToggleSidebar={handleTitlebarToggleSidebar}
-            onNewConversation={handleTitlebarNewConversation}
-            protocolVersionMismatch={protocolVersionMismatch}
-            showEmptyHero={showEmptyHero}
-            externalAgentId={usesExternalRuntime ? activeAgentRuntime.externalAgentId : null}
-            currentAssistantName={currentAssistantSnapshot?.name ?? null}
-            selectedProjectName={selectedProject?.name ?? null}
-            selectedSetName={selectedSet?.name ?? null}
-            inputBarProps={inputBarProps}
-            messageListProps={messageListProps}
-            hookWarning={hookWarning}
-            currentConversationId={currentConversation?.id ?? null}
-            currentConversation={currentConversation}
-            onRetryConversation={navigation.retryConversation}
-            onReloadConversation={handleReloadConversation}
-            onDismissHookWarning={handleDismissHookWarning}
-            importedHistoryStale={importedHistoryStale}
-            pendingSlot={resuming ? null : pendingSlot}
-            goalSlot={!resuming && visibleGoal ? (
-              <GoalCard
-                goal={visibleGoal}
-                onEdit={handleEditGoal}
-                onPause={handlePauseGoal}
-                onResume={handleResumeGoal}
-                onCancel={handleCancelGoal}
-              />
-            ) : null}
-            queuedMessages={resuming ? NO_QUEUED_MESSAGES : currentQueuedMessages}
-            canInsertQueuedMessage={canSteerCurrentConversation || !currentConversation || !generatingConversationIds.has(currentConversation.id)}
-            onInsertQueuedMessage={handleInsertQueuedMessage}
-            onRemoveQueuedMessage={handleRemoveQueuedMessage}
-            onRestoreQueuedMessage={handleRestoreQueuedMessage}
-            lang={uiLang}
-            imageViewerItem={activeImageViewerItem}
-            imageViewerToolbarInTitlebar={!usesNativeTitlebar}
-            imageViewerToolbarHost={usesNativeTitlebar ? null : imageViewerToolbarHost}
-            onCloseImageViewer={handleCloseImageViewer}
-            onRender={onChatPerfProfiler}
-          />
+          <WorkbenchPaneContext.Provider value={workbench.pane}>
+            <WorkbenchTimelineContext.Provider value={workbench.timeline}>
+              <WorkbenchComposerContext.Provider value={workbench.composer}>
+                <ChatConversationPane />
+              </WorkbenchComposerContext.Provider>
+            </WorkbenchTimelineContext.Provider>
+          </WorkbenchPaneContext.Provider>
         )}
         </ChatRouteKeepAlive>
         {dockMounted && (
           <div className="contents">
-            <RightDock
+            <Suspense fallback={null}>
+            <RightDockSlot
               key={readScope}
               open={showConversationDock && dockOpen}
               toolbarInTitlebar={!usesNativeTitlebar}
@@ -3873,6 +3682,7 @@ const ChatEditor = memo(function ChatEditor({
               onInsertMention={dock.insertMention}
               onRevealInTree={dock.revealInTree}
             />
+            </Suspense>
           </div>
         )}
     </BotDirectHistoryProvider>
