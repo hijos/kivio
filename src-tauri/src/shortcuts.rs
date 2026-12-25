@@ -1096,7 +1096,7 @@ pub(crate) fn send_paste_shortcut() {
 }
 
 /// 恢复并聚焦已有 Chat 窗口。
-fn reveal_chat_window(_app: &AppHandle, window: &WebviewWindow) {
+fn reveal_chat_window(_app: &AppHandle, window: &WebviewWindow, restore_maximized: bool) {
     #[cfg(target_os = "macos")]
     set_macos_regular_activation_policy(_app);
 
@@ -1104,7 +1104,17 @@ fn reveal_chat_window(_app: &AppHandle, window: &WebviewWindow) {
         let _ = window.unminimize();
     }
 
-    let _ = window.show();
+    if restore_maximized {
+        let _ = window.maximize();
+        if !window.is_visible().ok().unwrap_or(false) {
+            let _ = window.show();
+        }
+        if !window.is_maximized().ok().unwrap_or(false) {
+            let _ = window.maximize();
+        }
+    } else {
+        let _ = window.show();
+    }
     let _ = window.set_focus();
 
     #[cfg(target_os = "macos")]
@@ -1200,6 +1210,10 @@ fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
         forget_frontmost_app(st.frontmost_apps().translator());
     }
     let existing_window = app.get_webview_window("chat");
+    let was_maximized = existing_window
+        .as_ref()
+        .and_then(|window| window.is_maximized().ok())
+        .unwrap_or(false);
     let window = match route {
         Some(route) => crate::windows::ensure_chat_window_with_hash(app, route)?,
         None => ensure_chat_window(app)?,
@@ -1227,7 +1241,7 @@ fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
         );
         let _ = app.emit_to("chat", "chat-open-request", ());
         if !was_standby {
-            reveal_chat_window(app, &window);
+            reveal_chat_window(app, &window, was_maximized);
         }
     } else {
         // 首次创建保持 hidden：前端在 useLayoutEffect 里恢复几何后再 show，避免默认尺寸闪一下。
@@ -1263,6 +1277,10 @@ fn open_settings_route(app: &AppHandle, route: &str) -> Result<(), String> {
         forget_frontmost_app(st.frontmost_apps().translator());
     }
     let existing_window = app.get_webview_window("chat");
+    let was_maximized = existing_window
+        .as_ref()
+        .and_then(|window| window.is_maximized().ok())
+        .unwrap_or(false);
     let window = ensure_chat_window_with_hash(app, route)?;
     apply_chat_window_chrome(&window);
     crate::windows::apply_chat_window_min_size(&window, false);
@@ -1280,7 +1298,7 @@ fn open_settings_route(app: &AppHandle, route: &str) -> Result<(), String> {
             let _ = app.emit_to("chat", "open-settings", ());
         }
         if !was_standby {
-            reveal_chat_window(app, &window);
+            reveal_chat_window(app, &window, was_maximized);
         }
     } else {
         // 首次创建保持 hidden：前端在 useLayoutEffect 里恢复几何后再 show，避免默认尺寸闪一下。

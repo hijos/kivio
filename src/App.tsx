@@ -499,11 +499,25 @@ function App() {
         if (minimized) {
           await win.unminimize()
         }
+        let shouldMaximize = false
         if (!isChatPopoutPath(hashPath())) {
-          await restoreChatWindowGeometry(win)
+          const restored = await restoreChatWindowGeometry(win)
+          shouldMaximize = restored.maximized
         }
         standbyGeometryRef.current = false
-        await api.showWindow()
+        if (shouldMaximize) {
+          // Windows 上对隐藏窗口调用 maximize()（SW_MAXIMIZE）可直接以最大化态显示且无普通态闪烁；
+          // 其余平台若 maximize() 未显窗或 showWindow() 清除了隐藏态最大化，再补齐 show/maximize。
+          await win.maximize()
+          if (!(await win.isVisible())) {
+            await api.showWindow()
+          }
+          if (!(await win.isMaximized())) {
+            await win.maximize()
+          }
+        } else {
+          await api.showWindow()
+        }
         await api.focusWindow()
       }
       await persistChatWindowGeometry()

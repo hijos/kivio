@@ -7,6 +7,7 @@ type ResizeEvent = { payload: { width: number; height: number } }
 const native = vi.hoisted(() => ({
   maximized: false,
   resizeHandlers: [] as Array<(event: ResizeEvent) => void>,
+  focusHandlers: [] as Array<(event: { payload: boolean }) => void>,
   toggle: vi.fn(),
 }))
 
@@ -26,7 +27,10 @@ vi.mock('@tauri-apps/api/window', () => ({
       native.resizeHandlers.push(handler)
       return () => { native.resizeHandlers = native.resizeHandlers.filter(cb => cb !== handler) }
     },
-    onFocusChanged: async () => () => {},
+    onFocusChanged: async (handler: (event: { payload: boolean }) => void) => {
+      native.focusHandlers.push(handler)
+      return () => { native.focusHandlers = native.focusHandlers.filter(cb => cb !== handler) }
+    },
   }),
 }))
 
@@ -46,6 +50,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   native.maximized = false
   native.resizeHandlers = []
+  native.focusHandlers = []
   native.toggle.mockReset().mockImplementation(async () => {
     native.maximized = !native.maximized
     native.resizeHandlers.forEach(handler => handler({ payload: { width: 1280, height: 800 } }))
@@ -75,5 +80,17 @@ it('reflects native maximize events and switches back after restoring with the b
 it('shows restore immediately when opened in an already maximized window', async () => {
   native.maximized = true
   await renderControls()
+  expect(screen.getByRole('button', { name: '还原窗口' })).toBeVisible()
+})
+
+it('resyncs maximized state when a hidden window is refocused after reopen', async () => {
+  await renderControls()
+  expect(screen.getByRole('button', { name: '最大化' })).toBeVisible()
+
+  await act(async () => {
+    native.maximized = true
+    native.focusHandlers.forEach(handler => handler({ payload: true }))
+    await Promise.resolve()
+  })
   expect(screen.getByRole('button', { name: '还原窗口' })).toBeVisible()
 })
