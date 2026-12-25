@@ -1469,9 +1469,14 @@ fn spawn_open_command(target: &Path, kind: &str, mode: &str) -> Result<(), Strin
         .map_err(|e| format!("系统打开失败（xdg-open）：{e}"))
 }
 
-/// The caller must resolve and validate the file before revealing it.
+/// The caller must resolve and validate the file or directory before revealing it.
 pub(crate) fn reveal_file_in_manager(target: &Path) -> Result<(), String> {
     spawn_open_command(target, "file", "reveal")
+}
+
+/// The caller must resolve and validate the directory before opening it.
+pub(crate) fn open_dir_in_manager(target: &Path) -> Result<(), String> {
+    spawn_open_command(target, "dir", "open")
 }
 
 fn fs_open_path_impl(

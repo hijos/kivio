@@ -3097,6 +3097,36 @@ fn resolve_antigravity_config_model_id(chosen: &str, catalog: &AcpModelCatalog) 
         .map(|option| option.id.clone())
 }
 
+fn antigravity_args_specify_log_file(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--log-file"
+            || arg.starts_with("--log-file=")
+            || arg == "--cli_log_file"
+            || arg.starts_with("--cli_log_file=")
+    })
+}
+
+/// Insert Antigravity's per-process `--log-file <path>` flag *after* the `acp` subcommand.
+/// `agy` rejects `--cli_log_file` before `acp` (`flags provided but not defined: -cli_log_file`),
+/// whereas `agy acp --log-file <path>` is accepted by the `acp` subcommand parser across versions.
+fn build_acp_spawn_args(
+    args: &[String],
+    antigravity_log_path: Option<&std::ffi::OsStr>,
+) -> Vec<std::ffi::OsString> {
+    let mut resolved = Vec::with_capacity(args.len() + 2);
+    if let (Some(first), Some(log_path)) = (args.first(), antigravity_log_path) {
+        if first == "acp" {
+            resolved.push(std::ffi::OsString::from(first));
+            resolved.push(std::ffi::OsString::from("--log-file"));
+            resolved.push(log_path.to_os_string());
+            resolved.extend(args[1..].iter().map(std::ffi::OsString::from));
+            return resolved;
+        }
+    }
+    resolved.extend(args.iter().map(std::ffi::OsString::from));
+    resolved
+}
+
 /// 会话模式（OpenCode 的 build / plan）。T3 `AcpSessionRuntime.setMode` 同款：优先
 /// `category:"mode"` 的 select configOption（也兼容缺失 type），否则 ACP v1 的
 /// `modes` → `session/set_mode`。只发 CLI 自报过的取值：其他 ACP CLI 的 sandbox 档
@@ -3468,25 +3498,25 @@ impl AcpSession {
         if antigravity {
             command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             if args.first().map(String::as_str) == Some("acp")
-                && !args
-                    .iter()
-                    .any(|arg| arg == "--log-file" || arg == "--cli_log_file")
+                && !antigravity_args_specify_log_file(args)
             {
                 if let Ok(file) = tempfile::Builder::new()
                     .prefix("kivio-agy-acp-")
                     .suffix(".log")
                     .tempfile()
                 {
-                    let temp_path = file.into_temp_path();
-                    command.arg("--cli_log_file").arg(temp_path.as_os_str());
-                    antigravity_log_file = Some(temp_path);
+                    antigravity_log_file = Some(file.into_temp_path());
                 }
             }
         }
+        let spawn_args = build_acp_spawn_args(
+            args,
+            antigravity_log_file.as_ref().map(|path| path.as_os_str()),
+        );
         crate::spawn::bypass_loopback_proxy(&mut command);
         let mut child = crate::spawn::AgentChild::spawn(
             command
-                .args(args)
+                .args(&spawn_args)
                 .current_dir(cwd)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -11736,6 +11766,49 @@ rl.on("line", (line) => {
         assert_eq!(opts[1].label, "Gemini 4 Neon");
         assert_eq!(opts[2].label, "Gemini 4 Neon (gemini-4-neon-preview)");
         assert_eq!(opts[3].label, "Orchestrator (Neon)");
+    }
+
+    #[test]
+    fn antigravity_acp_spawn_args_places_log_file_after_acp_subcommand() {
+        let base = vec![
+            "acp".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ];
+        assert!(!antigravity_args_specify_log_file(&base));
+
+        let with_log = build_acp_spawn_args(&base, Some(std::ffi::OsStr::new("/tmp/agy.log")));
+        let rendered: Vec<String> = with_log
+            .iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "acp",
+                "--log-file",
+                "/tmp/agy.log",
+                "--dangerously-skip-permissions",
+            ]
+        );
+
+        let without_log = build_acp_spawn_args(&base, None);
+        assert_eq!(
+            without_log,
+            vec![
+                std::ffi::OsString::from("acp"),
+                std::ffi::OsString::from("--dangerously-skip-permissions"),
+            ]
+        );
+
+        assert!(antigravity_args_specify_log_file(&[
+            "acp".to_string(),
+            "--log-file=/tmp/custom.log".to_string(),
+        ]));
+        assert!(antigravity_args_specify_log_file(&[
+            "acp".to_string(),
+            "--cli_log_file".to_string(),
+            "/tmp/custom.log".to_string(),
+        ]));
     }
 
     #[test]

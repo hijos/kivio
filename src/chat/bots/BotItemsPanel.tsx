@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -29,6 +29,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { AutomationMeta } from '../../api/automationContracts'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { api } from '../../api/tauri'
 import type {
@@ -368,8 +369,9 @@ function ItemLinksRow({
   homePath?: string
   onOpenConversation?: (id: string) => void
 }) {
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
   if (links.length === 0) return null
-  const remoteWeb = isRemoteWebSession()
+  const canOpenLocalPath = env.primaryLocal && !isRemoteWebSession()
   return (
     <div className="flex flex-wrap gap-1.5">
       {links.map((link, idx) => {
@@ -385,7 +387,7 @@ function ItemLinksRow({
           <ExternalLink size={11} className="shrink-0 text-[var(--text-muted)]" />
         )
         const label = link.label || link.ref
-        if (link.kind === 'file' && remoteWeb) {
+        if (link.kind === 'file' && !canOpenLocalPath) {
           return (
             <span
               key={`${link.kind}-${link.ref}-${idx}`}
@@ -769,7 +771,8 @@ export function BotItemsPanel({
   onOpenSettings?: () => void
 }) {
   const zh = lang === 'zh'
-  const remoteWeb = isRemoteWebSession()
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const canOpenLocalPath = env.primaryLocal && !isRemoteWebSession()
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
   const scheduledState = useScheduledTasks()
@@ -1212,7 +1215,7 @@ export function BotItemsPanel({
               <Copy strokeWidth={1.75} />
               {zh ? '复制家目录路径' : 'Copy Home Path'}
             </button>
-            {!remoteWeb && (
+            {canOpenLocalPath && (
               <button
                 type="button"
                 role="menuitem"

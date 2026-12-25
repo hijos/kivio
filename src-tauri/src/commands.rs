@@ -798,13 +798,40 @@ fn ensure_openable_extension(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `file://` URL / 绝对路径 / 相对路径 → 存在性校验过的本地文件路径（不检查可执行扩展名）。
+/// macOS 上以目录形式存在但 `open` 会执行/安装的包扩展名（与 `EXECUTABLE_LOCAL_EXTENSIONS` 一起拦截）。
+const EXECUTABLE_BUNDLE_DIR_EXTENSIONS: &[&str] = &[
+    "prefpane", "plugin", "kext", "scptd", "bundle", "appex", "xpc", "saver", "wdgt",
+];
+
+/// 目录打开闸门：普通文件夹允许用系统文件管理器打开，但拒绝可执行/安装包 bundle（如 `.app`、`.pkg`）。
+fn ensure_openable_dir(path: &std::path::Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ext.is_empty()
+        && (EXECUTABLE_LOCAL_EXTENSIONS.contains(&ext.as_str())
+            || EXECUTABLE_BUNDLE_DIR_EXTENSIONS.contains(&ext.as_str()))
+    {
+        return Err(format!(
+            "为安全起见不直接打开这种目录（系统可能将其当作可执行包）：{}",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+/// `file://` URL / 绝对路径 / 相对路径 → 存在性校验过的本地文件或目录路径（不检查可执行扩展名）。
 ///
 /// `base` 是相对路径的解析基准（会话工作目录）。给不出 base 时相对路径一律拒绝——猜一个
 /// base 只会开错文件。给了 base 也要挡住 `../../` 逃逸：href 来自模型输出。
-fn resolve_existing_local_file_path(
+fn resolve_existing_local_path(
     href: &str,
     base: Option<&std::path::Path>,
+    allow_dir: bool,
 ) -> Result<PathBuf, String> {
     let href = href.trim();
     let raw = if href
@@ -824,7 +851,7 @@ fn resolve_existing_local_file_path(
     } else {
         let base = base.ok_or_else(|| "无法定位这个相对路径对应的文件".to_string())?;
         let joined = base.join(&raw);
-        // 逃逸检查放在存在性之前：canonicalize 要求文件真在，失败就当不存在处理。
+        // 逃逸检查放在存在性之前：canonicalize 要求目标真在，失败就当不存在处理。
         let real = joined
             .canonicalize()
             .map_err(|_| "文件不存在".to_string())?;
@@ -836,10 +863,18 @@ fn resolve_existing_local_file_path(
         }
         real
     };
-    if !path.is_file() {
-        return Err("文件不存在".to_string());
+    if path.is_file() || (allow_dir && path.is_dir()) {
+        Ok(path)
+    } else {
+        Err("文件不存在".to_string())
     }
-    Ok(path)
+}
+
+fn resolve_existing_local_file_path(
+    href: &str,
+    base: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    resolve_existing_local_path(href, base, false)
 }
 
 /// `file://` URL / 绝对路径 / 相对路径 → 允许交给默认程序打开的本地文件路径。
@@ -849,6 +884,20 @@ fn local_file_path_from_href(
 ) -> Result<PathBuf, String> {
     let path = resolve_existing_local_file_path(href, base)?;
     ensure_openable_extension(&path)?;
+    Ok(path)
+}
+
+/// `file://` URL / 绝对路径 / 相对路径 → 允许交给系统打开的本地文件或普通目录。
+fn local_open_target_from_href(
+    href: &str,
+    base: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    let path = resolve_existing_local_path(href, base, true)?;
+    if path.is_dir() {
+        ensure_openable_dir(&path)?;
+    } else {
+        ensure_openable_extension(&path)?;
+    }
     Ok(path)
 }
 
@@ -894,7 +943,11 @@ pub(crate) async fn open_local_file(
     conversation_id: Option<String>,
 ) -> Result<(), String> {
     let desktop = app.desktop()?;
-    let path = resolve_local_file_link(app.clone(), &href, conversation_id).await?;
+    let base = resolve_local_file_base(app.clone(), &href, conversation_id).await;
+    let path = local_open_target_from_href(&href, base.as_deref())?;
+    if path.is_dir() {
+        return crate::dock::fs::open_dir_in_manager(&path);
+    }
     let path_str = crate::dock::fs::shell_path_string(&path)?;
     desktop
         .shell()
@@ -911,8 +964,8 @@ pub(crate) async fn reveal_local_file(
 ) -> Result<(), String> {
     app.desktop()?;
     let base = resolve_local_file_base(app, &path, conversation_id).await;
-    // 在文件管理器中定位不会执行文件，因此不按可执行扩展名拦截脚本或无扩展名文件。
-    let path = resolve_existing_local_file_path(&path, base.as_deref())?;
+    // 在文件管理器中定位不会执行文件，因此不按可执行扩展名拦截脚本、无扩展名文件或目录。
+    let path = resolve_existing_local_path(&path, base.as_deref(), true)?;
     crate::dock::fs::reveal_file_in_manager(&path)
 }
 
@@ -1691,6 +1744,7 @@ mod tests {
     use super::connection_test_url_and_body;
     use super::dedup_preserve_order;
     use super::local_file_path_from_href;
+    use super::local_open_target_from_href;
     use super::parse_model_list_ids;
     use super::resolve_existing_local_file_path;
     use super::CONNECTION_TEST_MAX_OUTPUT_TOKENS;
@@ -2001,6 +2055,30 @@ mod tests {
         // 存在性：白名单内但文件不存在。
         assert!(
             local_file_path_from_href(dir.join("missing.html").to_str().unwrap(), None).is_err()
+        );
+
+        // 普通目录（如 Bot 家目录、skills/）允许打开，但 macOS 可执行 bundle 目录仍拒。
+        let bot_dir = dir.join("bots").join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        assert_eq!(
+            local_open_target_from_href(bot_dir.to_str().unwrap(), None).unwrap(),
+            bot_dir
+        );
+        assert_eq!(
+            local_open_target_from_href("bots/bot", Some(&dir)).unwrap(),
+            bot_dir.canonicalize().unwrap()
+        );
+        let bundles_dir = dir.join("bundles");
+        for bundle_name in ["Evil.app", "Install.pkg", "Auto.workflow", "Tool.prefPane"] {
+            let bundle = bundles_dir.join(bundle_name);
+            std::fs::create_dir_all(&bundle).unwrap();
+            assert!(
+                local_open_target_from_href(bundle.to_str().unwrap(), None).is_err(),
+                "{bundle_name} 目录包可能被系统执行，必须拒"
+            );
+        }
+        assert!(
+            local_open_target_from_href(dir.join("missing-dir").to_str().unwrap(), None).is_err()
         );
 
         std::fs::remove_dir_all(&dir).ok();

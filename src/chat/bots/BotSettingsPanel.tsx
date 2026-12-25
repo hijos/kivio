@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, Sparkles, Trash2, X } from 'lucide-react'
 import { api, isTauriRuntime, type Settings } from '../../api/tauri'
 import { getSettingsCached, peekSettings, subscribeSettings } from '../../api/settingsCache'
@@ -19,6 +19,7 @@ import { BotAvatarEditor } from './BotAvatar'
 import { BotImSection } from '../../settings/public/im'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { BotUsageSection } from './BotUsageSection'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { BotVaultSection } from './BotVaultSection'
 import { SmoothCollapse } from './SmoothCollapse'
@@ -41,6 +42,8 @@ export function BotSettingsPanel({
 }) {
   const zh = lang === 'zh'
   const remoteWeb = isRemoteWebSession()
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const canOpenLocalPath = env.primaryLocal && !remoteWeb
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
@@ -423,7 +426,7 @@ export function BotSettingsPanel({
                 <span className="kv-bot-meta-chip">{bot.exclusiveSkills?.length ?? 0}</span>
               )}
             </span>
-            {!remoteWeb && <Button
+            {canOpenLocalPath && <Button
               size="sm"
               variant="ghost"
               onClick={() =>
@@ -449,7 +452,7 @@ export function BotSettingsPanel({
                   <button
                     key={skill.id}
                     type="button"
-                    disabled={remoteWeb}
+                    disabled={!canOpenLocalPath}
                     onClick={() =>
                       void api
                         .openLocalFile(skill.path)
@@ -709,7 +712,7 @@ export function BotSettingsPanel({
                 {copiedPath ? <Check size={12} className="text-success" /> : <Copy size={12} />}
                 <span>{copiedPath ? (zh ? '已复制' : 'Copied') : zh ? '复制路径' : 'Copy Path'}</span>
               </Button>
-              {!remoteWeb && <Button
+              {canOpenLocalPath && <Button
                 size="sm"
                 variant="ghost"
                 onClick={() =>
